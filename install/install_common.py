@@ -5,6 +5,7 @@ from __future__ import annotations
 import grp
 import hashlib
 import os
+import platform
 import pwd
 import re
 import shutil
@@ -18,6 +19,9 @@ from typing import IO
 
 class InstallError(ValueError):
     """An installation precondition failed."""
+
+
+GUEST_NAME = r"[a-z](?:[a-z0-9-]{0,10}[a-z0-9])?"
 
 
 class HttpsRedirects(urllib.request.HTTPRedirectHandler):
@@ -74,6 +78,13 @@ def guard_operator() -> None:
         raise InstallError(
             "Run as an ordinary operator on Linux. The installer invokes sudo as needed."
         )
+
+
+def require_ubuntu(*supported: str) -> None:
+    release = platform.freedesktop_os_release()
+    if release.get("ID") != "ubuntu" or release.get("VERSION_ID") not in supported:
+        versions = ", ".join(supported)
+        raise InstallError(f"Run this installer on Ubuntu {versions}.")
 
 
 def initialize_account(user: str, group: str, home: Path) -> None:

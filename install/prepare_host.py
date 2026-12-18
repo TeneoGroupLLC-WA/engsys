@@ -18,11 +18,13 @@ from tempfile import TemporaryDirectory
 from xml.sax.saxutils import escape
 
 from .install_common import (
+    GUEST_NAME,
     InstallError,
     command,
     download,
     guard_operator,
     initialize_account,
+    require_ubuntu,
     setting,
     settings,
 )
@@ -95,7 +97,7 @@ def load(path: Path) -> Pilot:
         raise InstallError("Choose a private /24 for the isolated guest network.")
     config = Pilot(
         mount,
-        setting(values, "ENGSYS_GUEST_NAME", r"[a-z][a-z0-9-]{0,11}"),
+        setting(values, "ENGSYS_GUEST_NAME", GUEST_NAME),
         setting(values, "ENGSYS_RUNNER_USER", account),
         setting(values, "ENGSYS_RUNNER_GROUP", account),
         setting(values, "ENGSYS_GUEST_ADMIN", account),
@@ -104,7 +106,11 @@ def load(path: Path) -> Pilot:
         int(setting(values, "ENGSYS_GUEST_MEMORY_MIB", r"[1-9][0-9]{3,4}")),
         int(setting(values, "ENGSYS_GUEST_VCPUS", r"[1-9][0-9]?")),
     )
-    if config.admin in {"root", config.service_user} or config.service_user == "root":
+    if (
+        config.admin in {"root", config.service_user}
+        or config.service_user == "root"
+        or config.service_group == "root"
+    ):
         raise InstallError("Use distinct non-root operator and runner identities.")
     return config
 
@@ -135,6 +141,11 @@ def require_storage(config: Pilot, expected_uuid: str | None = None) -> str:
     ):
         raise InstallError(
             "The configured directory must be a separate writable ext4 block-device mount."
+        )
+    mount_stat = config.mount.stat()
+    if mount_stat.st_uid != 0 or mount_stat.st_mode & 0o022:
+        raise InstallError(
+            "The dedicated filesystem root must be root-owned and writable by root only."
         )
     if expected_uuid is not None and info.get("uuid") != expected_uuid:
         raise InstallError("The mounted filesystem UUID does not match the operator-approved disk.")
@@ -262,11 +273,20 @@ def cloud_image(directory: Path) -> Path:
     return image
 
 
-def prepare(config: Pilot, key: str, uplink: str, blocked: tuple[str, ...], staging: Path) -> None:
+def prepare(
+    config: Pilot,
+    key: str,
+    uplink: str,
+    blocked: tuple[str, ...],
+    staging: Path,
+    disk_uuid: str,
+) -> None:
     command("sudo", "-v")
     command("apt-get", "update", sudo=True)
     command("apt-get", "install", "-y", *PACKAGES, sudo=True)
     command("/usr/bin/python3", "-c", KVM_PROBE, sudo=True)
+    if "ubuntu24.04" not in command("virt-install", "--osinfo", "list", capture=True).split():
+        raise InstallError("The installed osinfo database must include Ubuntu 24.04.")
     if config.directory.exists():
         raise InstallError(
             f"{config.directory} already exists. Check the previous install before retrying."
@@ -291,6 +311,7 @@ def prepare(config: Pilot, key: str, uplink: str, blocked: tuple[str, ...], stag
     rules = staging / "firewall.nft"
     rules.write_text(firewall(config, uplink, blocked), encoding="utf-8")
     command("nft", "--check", "--file", str(rules), sudo=True)
+    require_storage(config, disk_uuid)
     home = config.mount / "service-home"
     initialize_account(config.service_user, config.service_group, home)
     command(
@@ -368,6 +389,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         guard_operator()
+        require_ubuntu("24.04", "26.04")
         config = load(args.env_file)
         if platform.machine() != "x86_64" or not Path("/dev/kvm").exists():
             raise InstallError("The pilot requires x86-64 and an exposed /dev/kvm device.")
@@ -385,7 +407,7 @@ def main() -> int:
             key = args.ssh_public_key.read_text(encoding="utf-8").strip()
             lock_down_guest(config, key)
             with TemporaryDirectory(prefix="engsys-install-") as directory:
-                prepare(config, key, uplink, blocked, Path(directory))
+                prepare(config, key, uplink, blocked, Path(directory), args.disk_uuid)
         elif args.resume:
             policy = config.directory / "firewall.nft"
             if not policy.is_file() or policy.read_text(encoding="utf-8") != firewall(

@@ -1,9 +1,12 @@
 import hashlib
+import io
 import ipaddress
 import json
+import os
 import subprocess
 import sys
 import tarfile
+from http.client import HTTPMessage
 from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -56,6 +59,60 @@ def test_sha256_is_exact(tmp_path):
         common.download("http://example.invalid/asset", path)
 
 
+@pytest.mark.parametrize(
+    ("platform", "uid", "permitted"),
+    [
+        ("linux", 1000, True),
+        ("linux2", 1, True),
+        ("linux", 0, False),
+        ("darwin", 1000, False),
+    ],
+)
+def test_installers_require_unprivileged_linux_operator(monkeypatch, platform, uid, permitted):
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    if permitted:
+        common.guard_operator()
+    else:
+        with pytest.raises(common.InstallError, match="ordinary operator on Linux"):
+            common.guard_operator()
+
+
+def test_download_enforces_transport_and_optional_digest(tmp_path, monkeypatch):
+    target = tmp_path / "asset"
+    requests = []
+    url = "https://example.invalid/release"
+    data = b"verified binary"
+
+    def open_url(actual_url, *, timeout):
+        requests.append((actual_url, timeout))
+        return io.BytesIO(data)
+
+    def opener(handler):
+        assert type(handler) is common.HttpsRedirects
+        return SimpleNamespace(open=open_url)
+
+    monkeypatch.setattr(common.urllib.request, "build_opener", opener)
+    common.download(url, target)
+    assert target.read_bytes() == data
+    common.download(url, target, hashlib.sha256(data).hexdigest())
+    with pytest.raises(common.InstallError, match="SHA-256 verification failed"):
+        common.download(url, target, hashlib.sha256(b"invalid").hexdigest())
+    assert requests == [(url, 60)] * 3
+
+
+def test_redirects_check_scheme_before_reissuing_request():
+    handler = common.HttpsRedirects()
+    request = common.urllib.request.Request("https://example.invalid/release")
+    body = io.BytesIO()
+    headers = HTTPMessage()
+    url = "https://downloads.example.invalid/release"
+    assert handler.redirect_request(request, body, 302, "Found", headers, url).full_url == url
+    for url in ("http://example.invalid", "file:///tmp/example"):
+        with pytest.raises(common.InstallError, match="redirected away from HTTPS"):
+            handler.redirect_request(request, body, 302, "Found", headers, url)
+
+
 def test_command_elevates_arguments_without_shell_or_stdin_in_argv(monkeypatch):
     def run(argv, **options):
         assert argv == ("sudo", "--", "example", "arg with spaces")
@@ -101,7 +158,14 @@ def test_account_creation_and_privilege_guard(pilot, monkeypatch):
     monkeypatch.setattr(common.os, "getgrouplist", lambda *_args: [302])
     common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
     assert calls[0] == ("groupadd", "--system", pilot.service_group)
-    assert calls[1][-3:] == (
+    assert calls[1] == (
+        "useradd",
+        "--system",
+        "--gid",
+        "test-runner",
+        "--home-dir",
+        str(pilot.mount),
+        "--shell",
         "/usr/sbin/nologin",
         "--no-create-home",
         pilot.service_user,
@@ -109,6 +173,38 @@ def test_account_creation_and_privilege_guard(pilot, monkeypatch):
     monkeypatch.setattr(common.os, "getgrouplist", lambda *_args: [302, 998])
     with pytest.raises(common.InstallError, match="dedicated service identity"):
         common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"pw_uid": 0},
+        {"pw_gid": 1},
+        {"pw_dir": "/"},
+        {"pw_shell": "/bin/bash"},
+        {"gr_gid": 0},
+    ],
+)
+def test_refuses_existing_account_that_fails_any_isolation_check(pilot, attributes, monkeypatch):
+    record = {"pw_uid": 303, "pw_gid": 302, "pw_dir": str(pilot.mount), "pw_shell": "/bin/false"}
+    gr_gid = attributes.get("gr_gid", 302)
+    monkeypatch.setattr(common.grp, "getgrnam", lambda group: SimpleNamespace(gr_gid=gr_gid))
+    monkeypatch.setattr(
+        common.pwd, "getpwnam", lambda user: SimpleNamespace(**(record | attributes))
+    )
+    monkeypatch.setattr(os, "getgrouplist", lambda *_args: [302])
+    with pytest.raises(common.InstallError, match="runner group cannot|dedicated service identity"):
+        common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+
+
+def test_command_without_sudo_returns_no_stdout(monkeypatch):
+    def run(argv, **options):
+        assert argv == ("example", "argument")
+        assert options == {"check": True, "text": True, "input": None, "stdout": None}
+        return SimpleNamespace(stdout=None)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert common.command("example", "argument") == ""
 
 
 def test_storage_requires_new_mount_and_matching_uuid(pilot, monkeypatch):
@@ -124,7 +220,9 @@ def test_storage_requires_new_mount_and_matching_uuid(pilot, monkeypatch):
 
     def stat(path, *args, **kwargs):
         return (
-            SimpleNamespace(st_dev=902) if path == pilot.mount else original(path, *args, **kwargs)
+            SimpleNamespace(st_dev=902, st_uid=0, st_mode=0o755)
+            if path == pilot.mount
+            else original(path, *args, **kwargs)
         )
 
     monkeypatch.setattr(Path, "stat", stat)
@@ -147,7 +245,14 @@ def test_route_overlap_and_generated_network_guards(pilot, monkeypatch):
         {"dst": "default", "dev": "eth0"},
         {"dst": "203.0.113.0/24", "dev": "lan0"},
     ]
-    monkeypatch.setattr(host, "command", lambda *_args, **_kw: json.dumps(routes))
+
+    def routing_command(*args, **options):
+        assert args == ("ip", "-j", "-4", "route", "show", "table", "main")
+        assert options == {"capture": True}
+        return json.dumps(routes)
+
+    routes.append({"dst": "10.99.0.0/24", "dev": "br-test-pilot"})
+    monkeypatch.setattr(host, "command", routing_command)
     uplink, blocked = host.host_routes(pilot)
     assert uplink == "eth0" and "203.0.113.0/24" in blocked
     rules = host.firewall(pilot, uplink, blocked)
@@ -155,6 +260,12 @@ def test_route_overlap_and_generated_network_guards(pilot, monkeypatch):
     assert 'iifname "br-test-pilot" oifname != "eth0" drop' in rules
     assert "tcp dport { 80, 443 } accept" in rules
     assert 'oifname "br-test-pilot" drop' in rules
+    assert rules.startswith("destroy table inet engsys_test_pilot\ntable inet engsys_test_pilot {")
+    assert 'iifname "br-test-pilot" udp sport 68 udp dport 67 accept' in rules
+    assert 'iifname "br-test-pilot" ip daddr 10.99.0.1 udp dport 53 accept' in rules
+    assert 'iifname "br-test-pilot" ip daddr 10.99.0.1 tcp dport 53 accept' in rules
+    block = 'iifname "br-test-pilot" ip daddr { ' + ", ".join(blocked) + " } drop"
+    assert block in rules and rules.index(block) < rules.index("tcp dport { 80, 443 }")
     with pytest.raises(common.InstallError, match="safely"):
         host.firewall(pilot, 'bad"name', blocked)
     routes.append({"dst": "10.99.0.0/24", "dev": "lan0"})
@@ -163,6 +274,19 @@ def test_route_overlap_and_generated_network_guards(pilot, monkeypatch):
     xml = ElementTree.fromstring(host.network_xml(pilot))
     assert xml.find("./ip/dhcp/host").attrib["ip"] == "10.99.0.10"
     assert xml.find("./forward").attrib["mode"] == "nat"
+    assert xml.find("./bridge").attrib == {"name": "br-test-pilot", "stp": "on", "delay": "0"}
+    assert xml.find("./ip").attrib == {"address": "10.99.0.1", "prefix": "24"}
+    assert xml.find("./ip/dhcp/host").attrib == {
+        "name": "test-pilot",
+        "ip": "10.99.0.10",
+        "mac": host.guest_mac("test-pilot"),
+    }
+    assert xml.findtext("./name") == "test-pilot"
+
+
+def test_mac_is_stable_and_uses_the_qemu_prefix():
+    assert host.guest_mac("pilot-a") == "52:54:00:16:88:2e"
+    assert host.guest_mac("pilot-b") == "52:54:00:be:4e:fb"
 
 
 def test_cloud_config_has_only_authorized_operator_and_guest_marker(pilot):
@@ -170,26 +294,32 @@ def test_cloud_config_has_only_authorized_operator_and_guest_marker(pilot):
     assert "ssh_pwauth: false" in source and "disable_root: true" in source
     assert '"ssh-ed25519 YWJj"' in source and "test-comment" not in source
     assert "path: /etc/engsys/pilot-guest" in source and "content: test-pilot" in source
+    assert "hostname: test-pilot" in source and "name: test-admin" in source
+    assert "owner: root:root" in source and "permissions: '0644'" in source
+    assert "lock_passwd: true" in source and "shell: /bin/bash" in source
+    assert "sudo: 'ALL=(ALL) NOPASSWD:ALL'" in source
     with pytest.raises(common.InstallError, match="public key"):
         host.lock_down_guest(pilot, "ssh-ed25519 YWJj\nnew line")
 
 
 def test_prepare_checks_firewall_before_starting_network_or_vm(pilot, tmp_path, monkeypatch):
-    observed, accounts = [], []
+    observed, accounts, mounts = [], [], []
     stage = tmp_path / "staging"
     stage.mkdir()
 
     def command(*args, **options):
         observed.append((args, options))
-        return ""
+        return "ubuntu22.04\nubuntu24.04\n" if args == ("virt-install", "--osinfo", "list") else ""
 
     monkeypatch.setattr(host, "command", command)
     monkeypatch.setattr(host, "cloud_image", lambda directory: directory / "verified-image")
     monkeypatch.setattr(host, "initialize_account", lambda *args: accounts.append(args))
-    host.prepare(pilot, "ssh-ed25519 YWJj", "eth0", ("10.0.0.0/8",), stage)
+    monkeypatch.setattr(host, "require_storage", lambda *args: mounts.append(args))
+    host.prepare(pilot, "ssh-ed25519 YWJj", "eth0", ("10.0.0.0/8",), stage, TEST_DISK_UUID)
     home, guest = pilot.mount / "service-home", pilot.mount / "test-pilot"
     disk, seed = guest / "root.qcow2", guest / "seed.iso"
     assert accounts == [("test-runner", "test-runner", home)]
+    assert mounts == [(pilot, TEST_DISK_UUID)]
     assert observed[0] == (("sudo", "-v"), {})
     elevated = {"sudo": True}
     inventory = elevated | {"capture": True}
@@ -197,6 +327,7 @@ def test_prepare_checks_firewall_before_starting_network_or_vm(pilot, tmp_path, 
         (("apt-get", "update"), elevated),
         (("apt-get", "install", "-y", *host.PACKAGES), elevated),
         (("/usr/bin/python3", "-c", host.KVM_PROBE), elevated),
+        (("virt-install", "--osinfo", "list"), {"capture": True}),
         (("virsh", "-c", "qemu:///system", "list", "--all", "--name"), inventory),
         (("virsh", "-c", "qemu:///system", "net-list", "--all", "--name"), inventory),
         (("nft", "--check", "--file", str(stage / "firewall.nft")), elevated),
@@ -521,6 +652,7 @@ def test_host_configuration_loads_every_setting(pilot_env):
 @pytest.fixture
 def host_cli(pilot_env, pilot, monkeypatch):
     monkeypatch.setattr(host, "guard_operator", lambda: None)
+    monkeypatch.setattr(host, "require_ubuntu", lambda *versions: versions == ("24.04", "26.04"))
     monkeypatch.setattr(host, "load", lambda path: pilot if path == pilot_env else None)
     monkeypatch.setattr(host.platform, "machine", lambda: "x86_64")
     original = Path.exists
@@ -559,8 +691,8 @@ def test_host_cli_preview_and_apply(host_cli, pilot, tmp_path, capsys):
     assert invoke(*args, "--ssh-public-key", str(key)) == 0
     assert events[-2] == (pilot, TEST_DISK_UUID)
     assert events[-1][:4] == (pilot, "ssh-ed25519 YWJj", "eth0", blocked)
-    assert events[-1][-1].name.startswith("engsys-install-")
-    assert not events[-1][-1].exists()
+    assert events[-1][4].name.startswith("engsys-install-")
+    assert not events[-1][4].exists() and events[-1][5] == TEST_DISK_UUID
 
 
 @pytest.mark.parametrize("already_active", [False, True])
@@ -636,6 +768,7 @@ def test_cloud_image_requires_matching_signed_manifest(tmp_path, monkeypatch):
 @pytest.fixture
 def guest_cli(pilot_env, monkeypatch):
     monkeypatch.setattr(runner, "guard_operator", lambda: None)
+    monkeypatch.setattr(runner, "require_ubuntu", lambda *versions: versions == ("24.04",))
     monkeypatch.setattr(runner.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(runner, "require_guest", lambda name: name == "test-pilot")
     resolve = Path.resolve
@@ -697,3 +830,93 @@ def test_guest_rejects_unsafe_configuration(guest_cli, pilot_env, before, after,
     invoke, calls = guest_cli
     assert invoke() == 1 and not calls
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "release",
+    [
+        {"ID": "ubuntu", "VERSION_ID": "22.04"},
+        {"ID": "debian", "VERSION_ID": "24.04"},
+        {"ID": "ubuntu"},
+    ],
+)
+def test_release_validation_rejects_unsupported_hosts(release, monkeypatch):
+    monkeypatch.setattr(common.platform, "freedesktop_os_release", lambda: release)
+    with pytest.raises(common.InstallError, match=r"Ubuntu 24\.04, 26\.04"):
+        common.require_ubuntu("24.04", "26.04")
+
+
+@pytest.mark.parametrize("version", ("24.04", "26.04"))
+def test_release_validation_accepts_supported_hosts(version, monkeypatch):
+    monkeypatch.setattr(
+        common.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu", "VERSION_ID": version}
+    )
+    common.require_ubuntu("24.04", "26.04")
+
+
+@pytest.mark.parametrize(
+    ("changes", "device", "uid", "mode", "free", "failure"),
+    [
+        ({"target": "/srv/wrong"}, 902, 0, 0o755, 128, "writable ext4"),
+        ({"fstype": "xfs"}, 902, 0, 0o755, 128, "writable ext4"),
+        ({"source": "volume"}, 902, 0, 0o755, 128, "writable ext4"),
+        ({}, 902, 1000, 0o755, 128, "root-owned"),
+        ({}, 902, 0, 0o775, 128, "root-owned"),
+        ({}, 902, 0, 0o757, 128, "root-owned"),
+        ({}, 902, 0, 0o755, 63, "too small"),
+        ({}, 902, 0, 0o755, 64, None),
+    ],
+)
+def test_storage_check_rejects_each_unsafe_mount(
+    pilot, monkeypatch, changes, device, uid, mode, free, failure
+):
+    mount = {
+        "target": str(pilot.mount),
+        "source": "/dev/example",
+        "fstype": "ext4",
+        "options": "rw,nodev,nosuid",
+        "uuid": TEST_DISK_UUID,
+    } | changes
+
+    def find_mount(*args, **options):
+        assert args == (
+            "findmnt",
+            "--json",
+            "--mountpoint",
+            str(pilot.mount),
+            "--output",
+            "TARGET,SOURCE,FSTYPE,OPTIONS,UUID",
+        )
+        assert options == {"capture": True}
+        return json.dumps({"filesystems": [mount]})
+
+    original = Path.stat
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda path, *args, **kwargs: (
+            SimpleNamespace(st_dev=device, st_uid=uid, st_mode=mode)
+            if path == pilot.mount
+            else original(path, *args, **kwargs)
+        ),
+    )
+    monkeypatch.setattr(host, "command", find_mount)
+    monkeypatch.setattr(host.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free << 30))
+    if failure:
+        with pytest.raises(common.InstallError, match=failure):
+            host.require_storage(pilot, TEST_DISK_UUID)
+    else:
+        assert host.require_storage(pilot, TEST_DISK_UUID) == "/dev/example"
+
+
+def test_route_selection_refuses_ambiguous_uplinks(pilot, monkeypatch):
+    routes = [
+        {"dst": "default", "dev": "eth0"},
+        {"dst": "default", "dev": "eth1"},
+    ]
+    monkeypatch.setattr(host, "command", lambda *args, **kwargs: json.dumps(routes))
+    with pytest.raises(common.InstallError, match="exactly one IPv4"):
+        host.host_routes(pilot)
+    routes.clear()
+    with pytest.raises(common.InstallError, match="exactly one IPv4"):
+        host.host_routes(pilot)

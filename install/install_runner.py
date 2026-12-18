@@ -15,11 +15,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .install_common import (
+    GUEST_NAME,
     InstallError,
     command,
     download,
     guard_operator,
     initialize_account,
+    require_ubuntu,
     setting,
     settings,
 )
@@ -54,7 +56,7 @@ def require_guest(name: str, marker: Path = GUEST_MARKER) -> None:
 
 
 def runner_service(user: str, group: str, home: Path, days: int, size: int) -> str:
-    # The runner interprets LOGSIZE in MiB. Round up to a whole page and retain by age.
+    # The runner interprets LOGSIZE in MiB. Round up and retain by age.
     mib = (size + (1 << 20) - 1) >> 20
     return f"""[Unit]
 Description=Isolated engsys GitHub Actions runner
@@ -228,8 +230,9 @@ def main() -> int:
         guard_operator()
         values = settings(args.env_file)
         account = r"[a-z_][a-z0-9_-]{0,30}"
-        vm = setting(values, "ENGSYS_GUEST_NAME", r"[a-z][a-z0-9-]{0,11}")
+        vm = setting(values, "ENGSYS_GUEST_NAME", GUEST_NAME)
         require_guest(vm)
+        require_ubuntu("24.04")
         if platform.machine() != "x86_64":
             raise InstallError("The pinned pilot runner and scanner are Linux x86-64 builds.")
         user = setting(values, "ENGSYS_RUNNER_USER", account)
