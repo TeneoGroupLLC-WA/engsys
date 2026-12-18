@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import sys
+import tomllib
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +30,8 @@ from .scope import SOURCE_DIRS, changed_sources
 from .workspace import checkout_identity, git, snapshot, snapshot_commit
 
 Invoke = Callable[[Path, tuple[str, ...]], int]
-MUTATION_INTERNALS = (b"MUTANT_UNDER_TEST", b"mutmut", b"mutants/", b".meta")
+MUTATION_INTERNALS = (b"MUTANT_UNDER_TEST", b"mutmut", b"mutants/")
+METADATA_SUFFIX = re.compile(rb"\.meta\b")
 
 
 @dataclass(frozen=True)
@@ -75,13 +77,29 @@ def check_identity(root: Path, scope: str, base: str | None) -> Identity:
     return replace(identity, revision=revision)
 
 
+def check_engine_settings(workspace: Path) -> None:
+    expected = {
+        "source_paths": [path.as_posix() for path in SOURCE_DIRS],
+        "pytest_add_cli_args_test_selection": ["tests"],
+        "also_copy": ["pyproject.toml", ".env.example"],
+        "pytest_add_cli_args": ["-p", "no:cacheprovider"],
+    }
+    try:
+        data = tomllib.loads((workspace / "pyproject.toml").read_text(encoding="utf-8"))
+        settings = data["tool"]["mutmut"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise EvidenceError("A valid mutation engine configuration is required.") from error
+    if settings != expected:
+        raise EvidenceError("Mutation engine configuration differs from the pilot settings.")
+
+
 def check_test_sources(workspace: Path) -> None:
     paths = set((workspace / "tests").rglob("*")) | set(workspace.rglob("conftest.py"))
     for path in sorted(paths):
         if not path.is_file():
             continue
         source = path.read_bytes()
-        if any(token in source for token in MUTATION_INTERNALS):
+        if METADATA_SUFFIX.search(source) or any(token in source for token in MUTATION_INTERNALS):
             raise EvidenceError(
                 f"Mutation test inputs must not reference engine internals: "
                 f"{path.relative_to(workspace)}."
@@ -102,6 +120,7 @@ def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards:
         snapshot_commit(root, workspace, revision)
 
     check_test_sources(workspace)
+    check_engine_settings(workspace)
     selected = None if base is None else changed_sources(root, base, revision, scope)
     if selected is None:
         selected = {

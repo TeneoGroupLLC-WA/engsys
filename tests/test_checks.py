@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_config import VALID
-from test_scope_mutation import commit
+from test_scope_mutation import commit, initialize_mutation_checkout
 
 from engsys import cli, mutation
 from engsys.evidence import MUTATION_STATES, EvidenceError, read_json, write_json
@@ -285,7 +285,7 @@ def mutation_checkout(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     source = root / "src" / "engsys" / "example.py"
     source.parent.mkdir(parents=True)
-    git(root, "init", "-q")
+    initialize_mutation_checkout(root)
     source.write_text("def adjust(value):\n    return value + 1\n")
     base = commit(root)
     monkeypatch.chdir(root)

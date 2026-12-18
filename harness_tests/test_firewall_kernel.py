@@ -4,10 +4,11 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from install.firewall import policies
+from install import firewall
 
 
 def test_legacy_restore_accepts_pilot_rules_without_committing(tmp_path):
@@ -15,18 +16,10 @@ def test_legacy_restore_accepts_pilot_rules_without_committing(tmp_path):
     if sys.platform != "linux" or not all(shutil.which(name) for name in ("unshare", *binaries)):
         pytest.skip("Linux user/network namespaces and both legacy restore tools are required.")
     env = os.environ | {"XTABLES_LOCKFILE": str(tmp_path / "xtables.lock")}
-    rules = policies(
-        "example",
-        "br-example",
-        "10.99.0.10",
-        "10.99.0.1",
-        "eth0",
-        ("10.0.0.0/8",),
-    )
-    for binary, policy in zip(binaries, rules, strict=True):
-        command = ("unshare", "--user", "--map-root-user", "--net", binary, "--test", "--noflush")
+    namespace = ("unshare", "--user", "--map-root-user", "--net")
+    for binary in binaries:
         baseline = subprocess.run(
-            command,
+            (*namespace, binary, "--test", "--noflush"),
             input="*filter\nCOMMIT\n",
             env=env,
             text=True,
@@ -38,12 +31,22 @@ def test_legacy_restore_accepts_pilot_rules_without_committing(tmp_path):
                 "Legacy restore unavailable in a private network namespace: "
                 + baseline.stderr.strip()
             )
-        result = subprocess.run(
-            command,
-            input=policy,
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert result.returncode == 0, result.stderr
+    exercise = """\
+import runpy
+import sys
+
+guard = runpy.run_path(sys.argv[1])
+policies = guard["policies"](
+    "example", "br-example", "10.99.0.10", "10.99.0.1", "eth0", ("10.0.0.0/8",)
+)
+for binary, rules in zip(("iptables", "ip6tables"), policies, strict=True):
+    guard["apply_rules"](binary, "example", rules, test=True)
+"""
+    result = subprocess.run(
+        (*namespace, sys.executable, "-I", "-c", exercise, str(Path(firewall.__file__).resolve())),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

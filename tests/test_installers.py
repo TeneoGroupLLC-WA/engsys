@@ -175,10 +175,14 @@ def identities(pilot, monkeypatch, tmp_path):
                 state.users[pilot.service_user] = user
             case ("install", "-d"):
                 assert args[2:-1] == ("-m", "0755", "-o", "root", "-g", "root")
-                Path(args[-1]).mkdir(exist_ok=True)
+                directory = Path(args[-1])
+                directory.mkdir(exist_ok=True)
+                directory.chmod(0o755)
             case ("install", "-m"):
                 assert args[2:-2] == ("0644", "-o", "root", "-g", "root")
-                shutil.copyfile(args[-2], args[-1])
+                receipt = Path(args[-1])
+                shutil.copyfile(args[-2], receipt)
+                receipt.chmod(0o644)
             case _:
                 pytest.fail(f"Unexpected command {args}")
 

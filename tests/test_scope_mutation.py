@@ -1,6 +1,7 @@
 import subprocess
 from dataclasses import asdict, replace
 from pathlib import Path
+from shutil import copyfile
 from stat import S_IXUSR
 
 import pytest
@@ -34,11 +35,16 @@ def commit(root):
     return git(root, "rev-parse", "HEAD").decode().strip()
 
 
+def initialize_mutation_checkout(root):
+    git(root, "init", "-q")
+    copyfile(Path(__file__).resolve().parents[1] / "pyproject.toml", root / "pyproject.toml")
+
+
 @pytest.fixture
 def history(tmp_path):
     root = tmp_path / "repository"
     (root / SOURCE).mkdir(parents=True)
-    git(root, "init", "-q")
+    initialize_mutation_checkout(root)
     source = root / SOURCE / "sample.py"
     source.write_bytes(FIRST)
     (root / SOURCE / "deleted.py").write_bytes(FIRST)
@@ -121,7 +127,7 @@ def test_scope_selects_the_correct_class_method(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     (root / SOURCE).mkdir(parents=True)
     path = root / SOURCE / "example.py"
-    git(root, "init", "-q")
+    initialize_mutation_checkout(root)
     before = (
         "class One:\n    def run(self, x):\n        return x + 2\n\n"
         "class Two:\n    def run(self, x):\n        return x + 3\n"
@@ -170,13 +176,20 @@ def test_plan_uses_changed_functions_and_binds_revisions(tmp_path, history, monk
 def test_local_full_plan_works_without_a_commit(tmp_path, monkeypatch):
     root = tmp_path / "empty-history"
     (root / SOURCE).mkdir(parents=True)
-    git(root, "init", "-q")
+    initialize_mutation_checkout(root)
     (root / SOURCE / "sample.py").write_bytes(FIRST)
     monkeypatch.delenv("GITHUB_SHA", raising=False)
     plan = make_plan(root, tmp_path / "worktree", "full", None, 1)
     assert set(plan.catalog) == {"src/engsys/sample.py"}
     assert plan.scope == "full" and plan.shards[0]
     assert len(plan.revision) == 64 and plan.revision == plan.identity.revision
+
+
+def test_local_plan_requires_engine_configuration(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    git(tmp_path, "init", "-q")
+    with pytest.raises(EvidenceError, match="valid mutation engine configuration"):
+        make_plan(tmp_path, tmp_path / "snapshot", "full", None, 1)
 
 
 def sample_plan(shards):
@@ -233,25 +246,25 @@ def test_run_uses_isolated_workers_and_propagates_failure(tmp_path, history, mon
     root, base, head = history
     monkeypatch.setenv("GITHUB_SHA", head)
     plan = make_plan(root, tmp_path / "plan", "functions", base, 2)
-    workspaces = []
+    requests = {}
 
     def execute(workspace, args):
         assert args[:3] == ("run", "--max-children", "1")
-        assert workspace != root and workspace not in workspaces
-        workspaces.append(workspace)
+        assert workspace != root and workspace not in requests
+        requests[workspace] = args[3:]
         assert (workspace / SOURCE / "sample.py").read_bytes() == SECOND
-        assert tuple(args[3:]) in plan.shards
         return 0
 
     def outcome(workspace, actual_plan, index):
-        assert workspace in workspaces and actual_plan == plan
+        assert actual_plan == plan
+        assert requests[workspace] == plan.shards[index]
         return Fragment(plan.digest(), index, dict.fromkeys(plan.shards[index], "survived"))
 
     monkeypatch.setattr(mutation, "read_fragment", outcome)
     result = run(root, "functions", base, 2, 2, execute)
     assert mutation_result(result, plan.identity, plan.scope, plan.base).evaluate(85)[0] is False
     assert result["total"] == result["survived"] == len(sum(plan.shards, ()))
-    assert len(workspaces) == 2 and all(not workspace.exists() for workspace in workspaces)
+    assert len(requests) == 2 and all(not workspace.exists() for workspace in requests)
     with pytest.raises(EvidenceError, match="Parallelism"):
         run(root, "functions", base, 2, 3, execute)
     with pytest.raises(EvidenceError, match="exit code 4"):
