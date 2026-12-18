@@ -26,7 +26,9 @@ def checkout_identity(root: Path) -> Identity:
         *root.glob("install/**/*.py"),
         *root.glob("tests/**/*.py"),
     ]
-    files.extend(root / name for name in ("pyproject.toml", "uv.lock", ".python-version"))
+    files.extend(
+        root / name for name in ("pyproject.toml", "uv.lock", ".python-version", ".env.example")
+    )
     for path in sorted(files):
         if path.is_symlink() or not path.resolve().is_relative_to(root):
             raise EvidenceError("Coverage inputs must stay inside the checkout.")

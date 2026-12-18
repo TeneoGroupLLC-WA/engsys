@@ -47,7 +47,7 @@ def history(tmp_path):
     source.write_bytes(SECOND)
     (root / SOURCE / "new.py").write_bytes(FIRST)
     (root / SOURCE / "new.py").chmod(0o755)
-    (root / SOURCE / "deleted.py").unlink()
+
     (root / SOURCE / "reference.txt").touch()
     head = commit(root)
     return root, base, head
@@ -59,7 +59,7 @@ def history(tmp_path):
         (FIRST, SECOND, {("", "alpha")}),
         (FIRST, FIRST + b"# unrelated comment\n", set()),
         (FIRST, b"LIMIT=5\n" + FIRST, None),
-        (FIRST, b"def alpha(x):\n    return x\n", {("", "alpha")}),
+        (FIRST, b"def alpha(x):\n    return x\n", None),
         (FIRST, b"@decorator\n" + FIRST, {("", "alpha")}),
         (
             b"class A:\n    async def run(self):\n        return 1\n",
@@ -93,7 +93,7 @@ def test_git_scope_and_immutable_snapshot(tmp_path, history):
     snapshot_commit(root, copied, head)
     assert (copied / sample).read_bytes() == SECOND
     assert (copied / new).stat().st_mode & S_IXUSR
-    assert not (copied / SOURCE / "deleted.py").exists()
+    assert (copied / SOURCE / "deleted.py").read_bytes() == FIRST
     with pytest.raises(subprocess.CalledProcessError):
         changed_sources(root, head, base, "files")
 
@@ -196,7 +196,8 @@ def test_local_full_plan_works_without_a_commit(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_SHA", raising=False)
     plan = make_plan(root, tmp_path / "worktree", "full", None, 1)
     assert set(plan.catalog) == {"src/engsys/sample.py"}
-    assert plan.scope == "full" and plan.revision == "worktree" and plan.shards[0]
+    assert plan.scope == "full" and plan.shards[0]
+    assert len(plan.revision) == 64 and plan.revision == plan.identity.revision
 
 
 def sample_plan(shards):
@@ -219,7 +220,8 @@ def test_merge_scores_the_same_regardless_of_partition():
         two,
         [Fragment(two.digest(), 1, {"b": "timeout"}), Fragment(two.digest(), 0, {"a": "killed"})],
     )
-    assert mutation_result(report_one) == mutation_result(report_two)
+    expected = (one.identity, one.scope, one.base)
+    assert mutation_result(report_one, *expected) == mutation_result(report_two, *expected)
     assert report_one["killed"] == report_two["timeout"] == 1
     assert report_two["total"] == 2
     assert report_two["plan"] == two.digest()
@@ -256,6 +258,8 @@ def test_read_fragment_rejects_drift_and_mutants_without_outcome(tmp_path):
         ({"a": None, "b": None}, "no completed result"),
         ({"a": True, "b": None}, "no completed result"),
         ({"a": 34, "b": None}, "Unexpected mutant status: skipped"),
+        ({"a": 2, "b": None}, "Unexpected mutant status: check_was_interrupted_by_user"),
+        ({"a": -15, "b": None}, "Unexpected mutant exit code: -15"),
     ]:
         write_json(path, {"exit_code_by_key": codes})
         with pytest.raises(EvidenceError, match=message):
@@ -283,10 +287,22 @@ def test_run_uses_isolated_workers_and_propagates_failure(tmp_path, history, mon
         return 0
 
     result = run(root, "functions", base, 2, 2, execute)
-    assert mutation_result(result).evaluate(85)[0] is True
+    assert mutation_result(result, plan.identity, plan.scope, plan.base).evaluate(85)[0] is True
     assert result["total"] == result["killed"] == len(sum(plan.shards, ()))
     assert len(workspaces) == 2 and all(not workspace.exists() for workspace in workspaces)
     with pytest.raises(EvidenceError, match="Parallelism"):
         run(root, "functions", base, 2, 3, execute)
     with pytest.raises(EvidenceError, match="exit code 4"):
         run(root, "functions", base, 1, 1, lambda *args: 4)
+
+
+@pytest.mark.parametrize("widening", ["deletion", ".env.example"])
+def test_scope_widens_for_removed_modules_and_example_config(history, widening):
+    root, _, before = history
+    if widening == "deletion":
+        (root / SOURCE / "deleted.py").unlink()
+    else:
+        (root / widening).write_text("ENGSYS_TEST=value\n")
+    after = commit(root)
+    assert changed_sources(root, before, after, "functions") is None
+    assert changed_sources(root, before, after, "files") is None

@@ -13,6 +13,7 @@ from xml.etree import ElementTree
 
 import pytest
 
+from install import firewall
 from install import install_common as common
 from install import install_runner as runner
 from install import prepare_host as host
@@ -35,15 +36,23 @@ def pilot(tmp_path):
 
 def test_settings_only_accept_plain_unique_values(tmp_path):
     path = tmp_path / "settings"
-    path.write_text("# settings\nENGSYS_VALUE=abc\n")
-    assert common.settings(path) == {"ENGSYS_VALUE": "abc"}
+    path.write_text("# settings\nENGSYS_VALUE=abc\nENGSYS_OPTIONAL=\n")
+    path.chmod(0o600)
+    assert common.settings(path) == {"ENGSYS_VALUE": "abc", "ENGSYS_OPTIONAL": ""}
+    path.chmod(0o620)
+    with pytest.raises(common.InstallError, match="owner-only"):
+        common.settings(path)
+    path.chmod(0o600)
     for text in (
         "ENGSYS_VALUE=$(whoami)",
         "ENGSYS_VALUE=x\nENGSYS_VALUE=y",
         "export ENGSYS_VALUE=x",
     ):
         path.write_text(text)
-        with pytest.raises(common.InstallError, match="Invalid or duplicate"):
+        with pytest.raises(
+            common.InstallError,
+            match="Invalid configuration assignment|Duplicate configuration key",
+        ):
             common.settings(path)
     with pytest.raises(common.InstallError, match="Set a valid ENGSYS_TEST"):
         common.setting({}, "ENGSYS_TEST", ".+")
@@ -133,7 +142,7 @@ def test_command_elevates_arguments_without_shell_or_stdin_in_argv(monkeypatch):
 
 def test_account_creation_and_privilege_guard(pilot, monkeypatch):
     calls = []
-    entry = SimpleNamespace(gr_gid=302)
+    entry = SimpleNamespace(gr_gid=302, gr_mem=[])
     account = SimpleNamespace(
         pw_uid=303, pw_gid=302, pw_dir=str(pilot.mount), pw_shell="/usr/sbin/nologin"
     )
@@ -154,6 +163,9 @@ def test_account_creation_and_privilege_guard(pilot, monkeypatch):
 
     monkeypatch.setattr(common.grp, "getgrnam", group)
     monkeypatch.setattr(common.pwd, "getpwnam", user)
+    monkeypatch.setattr(
+        common.pwd, "getpwall", lambda: [SimpleNamespace(pw_gid=302, pw_name="test-runner")]
+    )
     monkeypatch.setattr(common, "command", command)
     monkeypatch.setattr(common.os, "getgrouplist", lambda *_args: [302])
     common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
@@ -188,10 +200,13 @@ def test_account_creation_and_privilege_guard(pilot, monkeypatch):
 def test_refuses_existing_account_that_fails_any_isolation_check(pilot, attributes, monkeypatch):
     record = {"pw_uid": 303, "pw_gid": 302, "pw_dir": str(pilot.mount), "pw_shell": "/bin/false"}
     gr_gid = attributes.get("gr_gid", 302)
-    monkeypatch.setattr(common.grp, "getgrnam", lambda group: SimpleNamespace(gr_gid=gr_gid))
+    monkeypatch.setattr(
+        common.grp, "getgrnam", lambda group: SimpleNamespace(gr_gid=gr_gid, gr_mem=[])
+    )
     monkeypatch.setattr(
         common.pwd, "getpwnam", lambda user: SimpleNamespace(**(record | attributes))
     )
+    monkeypatch.setattr(common.pwd, "getpwall", lambda: [])
     monkeypatch.setattr(os, "getgrouplist", lambda *_args: [302])
     with pytest.raises(common.InstallError, match="runner group cannot|dedicated service identity"):
         common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
@@ -255,19 +270,11 @@ def test_route_overlap_and_generated_network_guards(pilot, monkeypatch):
     monkeypatch.setattr(host, "command", routing_command)
     uplink, blocked = host.host_routes(pilot)
     assert uplink == "eth0" and "203.0.113.0/24" in blocked
-    rules = host.firewall(pilot, uplink, blocked)
-    assert 'iifname "br-test-pilot" meta nfproto ipv6 drop' in rules
-    assert 'iifname "br-test-pilot" oifname != "eth0" drop' in rules
-    assert "tcp dport { 80, 443 } accept" in rules
-    assert 'oifname "br-test-pilot" drop' in rules
-    assert rules.startswith("destroy table inet engsys_test_pilot\ntable inet engsys_test_pilot {")
-    assert 'iifname "br-test-pilot" udp sport 68 udp dport 67 accept' in rules
-    assert 'iifname "br-test-pilot" ip daddr 10.99.0.1 udp dport 53 accept' in rules
-    assert 'iifname "br-test-pilot" ip daddr 10.99.0.1 tcp dport 53 accept' in rules
-    block = 'iifname "br-test-pilot" ip daddr { ' + ", ".join(blocked) + " } drop"
-    assert block in rules and rules.index(block) < rules.index("tcp dport { 80, 443 }")
-    with pytest.raises(common.InstallError, match="safely"):
-        host.firewall(pilot, 'bad"name', blocked)
+    rules, ipv6 = json.loads(host.firewall_policy(pilot, uplink, blocked))
+    assert "-A eg-test-pilot-forward -i br-test-pilot -d 203.0.113.0/24 -j DROP" in rules
+    assert "-A eg-test-pilot-forward -o br-test-pilot -j DROP" in ipv6
+    with pytest.raises(ValueError, match="safely"):
+        host.firewall_policy(pilot, 'bad"name', blocked)
     routes.append({"dst": "10.99.0.0/24", "dev": "lan0"})
     with pytest.raises(common.InstallError, match="overlaps"):
         host.host_routes(pilot)
@@ -309,7 +316,11 @@ def test_prepare_checks_firewall_before_starting_network_or_vm(pilot, tmp_path, 
 
     def command(*args, **options):
         observed.append((args, options))
-        return "ubuntu22.04\nubuntu24.04\n" if args == ("virt-install", "--osinfo", "list") else ""
+        if args == ("virt-install", "--osinfo", "list"):
+            return "ubuntu22.04\nubuntu24.04\n"
+        if args[:2] == ("systemctl", "list-units"):
+            return "libvirtd.service loaded active running\n"
+        return ""
 
     monkeypatch.setattr(host, "command", command)
     monkeypatch.setattr(host, "cloud_image", lambda directory: directory / "verified-image")
@@ -330,7 +341,51 @@ def test_prepare_checks_firewall_before_starting_network_or_vm(pilot, tmp_path, 
         (("virt-install", "--osinfo", "list"), {"capture": True}),
         (("virsh", "-c", "qemu:///system", "list", "--all", "--name"), inventory),
         (("virsh", "-c", "qemu:///system", "net-list", "--all", "--name"), inventory),
-        (("nft", "--check", "--file", str(stage / "firewall.nft")), elevated),
+        (("install", "-d", "-m", "0755", "/etc/engsys", "/etc/libvirt/hooks/qemu.d"), elevated),
+        (
+            (
+                "install",
+                "-m",
+                "0644",
+                str(stage / "firewall.json"),
+                "/etc/engsys/test-pilot.firewall.json",
+            ),
+            elevated,
+        ),
+        (
+            (
+                "install",
+                "-m",
+                "0755",
+                str(Path(firewall.__file__).resolve()),
+                "/etc/libvirt/hooks/qemu.d/50-engsys-test-pilot",
+            ),
+            elevated,
+        ),
+        (
+            (
+                "/etc/libvirt/hooks/qemu.d/50-engsys-test-pilot",
+                "test-pilot",
+                "prepare",
+                "begin",
+                "-",
+            ),
+            elevated,
+        ),
+        (
+            (
+                "systemctl",
+                "list-units",
+                "--type=service",
+                "--state=active",
+                "--plain",
+                "--no-legend",
+                "libvirtd.service",
+                "virtqemud.service",
+            ),
+            {"capture": True},
+        ),
+        (("systemctl", "try-restart", "libvirtd.service"), elevated),
         (
             ("install", "-d", "-m", "0750", "-o", "test-runner", "-g", "test-runner", str(home)),
             elevated,
@@ -345,11 +400,6 @@ def test_prepare_checks_firewall_before_starting_network_or_vm(pilot, tmp_path, 
             ("cloud-localds", str(seed), str(stage / "user-data"), str(stage / "meta-data")),
             elevated,
         ),
-        (
-            ("install", "-m", "0644", str(stage / "firewall.nft"), str(guest / "firewall.nft")),
-            elevated,
-        ),
-        (("nft", "--file", str(guest / "firewall.nft")), elevated),
         (("virsh", "-c", "qemu:///system", "net-define", str(stage / "network.xml")), elevated),
         (("virsh", "-c", "qemu:///system", "net-start", "test-pilot"), elevated),
         (
@@ -411,7 +461,7 @@ def test_guest_service_uses_unprivileged_identity_and_native_log_rotation(tmp_pa
         "Group=ci-group",
         f"WorkingDirectory={tmp_path}",
         f"ExecStart={tmp_path}/bin/runsvc.sh",
-        f"Environment=HOME={tmp_path}",
+        f"Environment=HOME={tmp_path}/_work/_home",
         "Environment=PATH=/usr/local/bin:/usr/bin:/bin",
         "Environment=RUNNER_LOGSIZE=10",
         "Environment=WORKER_LOGSIZE=10",
@@ -420,9 +470,10 @@ def test_guest_service_uses_unprivileged_identity_and_native_log_rotation(tmp_pa
         "LogNamespace=engsys",
         "NoNewPrivileges=true",
         "PrivateTmp=true",
+        "PrivateDevices=true",
         "ProtectHome=true",
         "ProtectSystem=strict",
-        f"ReadWritePaths={tmp_path}",
+        f"ReadWritePaths={tmp_path}/_work {tmp_path}/_diag",
         "UMask=0077",
         "Restart=on-failure",
         "RestartSec=10s",
@@ -554,6 +605,25 @@ def test_guest_install_keeps_registration_token_out_of_arguments(tmp_path, monke
             ),
             {"stdin": token},
         ),
+        (("chown", "-R", "--no-dereference", "root:ci", str(home)), elevated),
+        (("chmod", "-R", "g=rX,o=", str(home)), elevated),
+        (
+            (
+                "install",
+                "-d",
+                "-m",
+                "0700",
+                "-o",
+                "ci",
+                "-g",
+                "ci",
+                str(home / "_work"),
+                str(home / "_work" / "_home"),
+                str(home / "_diag"),
+            ),
+            elevated,
+        ),
+        (("chown", "-R", "--no-dereference", "ci:ci", str(home / "_diag")), elevated),
         (("install", "-d", "-m", "0755", journal_dir), elevated),
         (
             (
@@ -584,6 +654,7 @@ def test_guest_install_keeps_registration_token_out_of_arguments(tmp_path, monke
 def test_guest_cli_stops_before_registering_on_host(tmp_path, monkeypatch, capsys):
     path = tmp_path / "pilot.env"
     path.write_text("ENGSYS_GUEST_NAME=pilot\n")
+    path.chmod(0o600)
     monkeypatch.setattr(sys, "argv", ["install_runner.py", "--env-file", str(path), "--apply"])
     monkeypatch.setattr(runner, "guard_operator", lambda: None)
     monkeypatch.setattr(
@@ -611,11 +682,12 @@ def pilot_env(tmp_path):
         "ENGSYS_GUEST_RUNNER_HOME=/var/lib/example-ci\n"
         "ENGSYS_GITHUB_REPOSITORY=example/project\n"
         "ENGSYS_RUNNER_NAME=example-runner\n"
-        "ENGSYS_RUNNER_LABEL=example-private-ci\n"
+        "ENGSYS_RUNNER_LABEL=engsys-example-ci\n"
         "ENGSYS_LOG_RETENTION_DAYS=7\n"
         "ENGSYS_LOG_MAX_BYTES=10485760\n"
         "ENGSYS_LOG_BACKUP_COUNT=5\n"
     )
+    env.chmod(0o600)
     return env
 
 
@@ -714,15 +786,19 @@ def test_host_cli_resume_checks_policy_then_starts_stopped_objects(
 
     monkeypatch.setattr(host, "command", command)
     pilot.directory.mkdir(parents=True)
-    policy = pilot.directory / "firewall.nft"
+    monkeypatch.setattr(firewall, "POLICY_DIRECTORY", pilot.directory)
+    policy = firewall.policy_path(pilot.name)
     assert invoke(*args) == 1 and not calls
     policy.write_text("modified\n")
     assert invoke(*args) == 1 and not calls
     assert "Saved firewall rules" in capsys.readouterr().err
-    policy.write_text(host.firewall(pilot, "eth0", blocked))
+    policy.write_text(host.firewall_policy(pilot, "eth0", blocked))
     assert invoke(*args) == 0
     assert events == [(pilot, TEST_DISK_UUID)] * 3
-    assert calls[0] == (("nft", "--file", str(policy)), {"sudo": True})
+    assert calls[0] == (
+        ("/etc/libvirt/hooks/qemu.d/50-engsys-test-pilot", "test-pilot", "prepare", "begin", "-"),
+        {"sudo": True},
+    )
     assert calls[1] == (
         ("virsh", "-c", "qemu:///system", "net-list", "--name"),
         {"sudo": True, "capture": True},
@@ -795,7 +871,7 @@ def test_guest_preview_and_interactive_registration(guest_cli, monkeypatch, caps
     assert invoke() == 0 and not calls
     assert (
         "Pilot guest test-pilot: runner example-runner, repository example/project, "
-        "label example-private-ci, home /var/lib/example-ci."
+        "label engsys-example-ci, home /var/lib/example-ci."
     ) in capsys.readouterr().out
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
     assert invoke("--apply") == 1 and not calls
@@ -809,7 +885,7 @@ def test_guest_preview_and_interactive_registration(guest_cli, monkeypatch, caps
         "runner-group",
         Path("/var/lib/example-ci"),
         "example/project",
-        "example-private-ci",
+        "engsys-example-ci",
         7,
         10485760,
         5,
@@ -819,7 +895,7 @@ def test_guest_preview_and_interactive_registration(guest_cli, monkeypatch, caps
 @pytest.mark.parametrize(
     ("before", "after", "message"),
     [
-        ("example-private-ci", "self-hosted", "dedicated private runner label"),
+        ("engsys-example-ci", "self-hosted", "dedicated runner label"),
         ("/var/lib/example-ci", "/opt/runner", "ENGSYS_GUEST_RUNNER_HOME"),
         ("ENGSYS_RUNNER_USER=test-runner", "ENGSYS_RUNNER_USER=root", "non-root"),
         ("ENGSYS_RUNNER_GROUP=runner-group", "ENGSYS_RUNNER_GROUP=root", "non-root"),
@@ -921,3 +997,30 @@ def test_route_selection_refuses_ambiguous_uplinks(pilot, monkeypatch):
     routes.clear()
     with pytest.raises(common.InstallError, match="exactly one IPv4"):
         host.host_routes(pilot)
+
+
+@pytest.mark.parametrize(
+    ("name", "members", "accounts", "message"),
+    [
+        ("disk", [], [], "cannot be privileged"),
+        ("exclusive", ["other"], [], "must belong exclusively"),
+        (
+            "exclusive",
+            [],
+            [SimpleNamespace(pw_gid=302, pw_name="other")],
+            "must belong exclusively",
+        ),
+    ],
+)
+def test_runner_group_must_be_dedicated(pilot, monkeypatch, name, members, accounts, message):
+    monkeypatch.setattr(
+        common.grp,
+        "getgrnam",
+        lambda _name: SimpleNamespace(
+            gr_gid=302,
+            gr_mem=members,
+        ),
+    )
+    monkeypatch.setattr(common.pwd, "getpwall", lambda: accounts)
+    with pytest.raises(common.InstallError, match=message):
+        common.initialize_account(pilot.service_user, name, pilot.mount)

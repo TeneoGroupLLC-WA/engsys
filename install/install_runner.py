@@ -14,6 +14,8 @@ import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from engsys.config import validate_label
+
 from .install_common import (
     GUEST_NAME,
     InstallError,
@@ -35,7 +37,7 @@ EXTRACT = "import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2],
 REGISTER = """import os, sys
 os.chdir(sys.argv[1])
 os.environ['ACTIONS_RUNNER_INPUT_TOKEN'] = sys.stdin.read().strip()
-os.execv('./config.sh', ['./config.sh', '--unattended', *sys.argv[2:]])
+os.execv('./config.sh', ['./config.sh', '--unattended', '--disableupdate', *sys.argv[2:]])
 """
 
 
@@ -69,7 +71,7 @@ User={user}
 Group={group}
 WorkingDirectory={home}
 ExecStart={home}/bin/runsvc.sh
-Environment=HOME={home}
+Environment=HOME={home}/_work/_home
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=RUNNER_LOGSIZE={mib}
 Environment=WORKER_LOGSIZE={mib}
@@ -78,9 +80,10 @@ Environment=WORKER_LOGRETENTION={days}
 LogNamespace=engsys
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths={home}
+ReadWritePaths={home}/_work {home}/_diag
 UMask=0077
 Restart=on-failure
 RestartSec=10s
@@ -197,6 +200,23 @@ def install(
         stdin=token,
     )
     del token
+    command("chown", "-R", "--no-dereference", f"root:{group}", str(home), sudo=True)
+    command("chmod", "-R", "g=rX,o=", str(home), sudo=True)
+    command(
+        "install",
+        "-d",
+        "-m",
+        "0700",
+        "-o",
+        user,
+        "-g",
+        group,
+        str(home / "_work"),
+        str(home / "_work" / "_home"),
+        str(home / "_diag"),
+        sudo=True,
+    )
+    command("chown", "-R", "--no-dereference", f"{user}:{group}", str(home / "_diag"), sudo=True)
 
     service = staging / "engsys-runner.service"
     service.write_text(runner_service(user, group, home, days, size), encoding="utf-8")
@@ -247,8 +267,7 @@ def main() -> int:
         days = int(setting(values, "ENGSYS_LOG_RETENTION_DAYS", r"[1-9][0-9]{0,2}"))
         size = int(setting(values, "ENGSYS_LOG_MAX_BYTES", r"[1-9][0-9]{0,9}"))
         backups = int(setting(values, "ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?"))
-        if label.lower() in {"linux", "self-hosted", "engsys-unconfigured"}:
-            raise InstallError("Supply the dedicated private runner label.")
+        validate_label(label)
         print(
             f"Pilot guest {vm}: runner {name}, repository {repository}, label {label}, home {home}."
         )

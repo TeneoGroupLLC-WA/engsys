@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sys
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .evidence import MUTATION_STATES, EvidenceError, Identity, object_data, read_json
 from .scope import SOURCE_DIRS, changed_sources
-from .workspace import git, snapshot, snapshot_commit
+from .workspace import checkout_identity, git, snapshot, snapshot_commit
 
 Invoke = Callable[[Path, tuple[str, ...]], int]
 
@@ -50,20 +51,31 @@ def partition(names: list[str], maximum: int) -> tuple[tuple[str, ...], ...]:
     return tuple(tuple(ordered[index::count]) for index in range(count))
 
 
+def check_identity(root: Path, scope: str, base: str | None) -> Identity:
+    identity = Identity.current()
+    if scope not in {"full", "files", "functions"} or (scope == "full") == (base is not None):
+        raise EvidenceError("Specify a base only for a changed-file or changed-function run.")
+    if base is not None and not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise EvidenceError("Scoped mutation requires a full base commit SHA.")
+    if scope == "full" and identity.revision == "worktree":
+        return checkout_identity(root)
+    revision = git(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+    if identity.revision not in {"worktree", revision}:
+        raise EvidenceError("The checked-out revision does not match the job revision.")
+    return replace(identity, revision=revision)
+
+
 def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards: int) -> Plan:
     from mutmut.mutation.file_mutation import mutate_file_contents
     from mutmut.utils.format_utils import get_mutant_name, make_mutant_key
 
-    identity = Identity.current()
-    if scope not in {"full", "files", "functions"} or (scope == "full") == (base is not None):
-        raise EvidenceError("Specify a base only for a changed-file or changed-function run.")
-    if scope == "full" and identity.revision == "worktree":
+    identity = check_identity(root, scope, base)
+    revision = identity.revision
+    if scope == "full" and Identity.current().revision == "worktree":
         snapshot(root, workspace)
-        revision = identity.revision
+        if checkout_identity(workspace.resolve()) != identity:
+            raise EvidenceError("Mutation inputs changed while taking the worktree snapshot.")
     else:
-        revision = git(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
-        if identity.revision not in {"worktree", revision}:
-            raise EvidenceError("The checked-out revision does not match the job revision.")
         snapshot_commit(root, workspace, revision)
 
     selected = None if base is None else changed_sources(root, base, revision, scope)
@@ -121,7 +133,10 @@ def read_fragment(workspace: Path, plan: Plan, index: int) -> Fragment:
             code = codes[name]
             if not isinstance(code, int) or isinstance(code, bool):
                 raise EvidenceError("A planned mutant has no completed result.")
-            status: str = status_by_exit_code[code].replace(" ", "_")
+            raw_status = status_by_exit_code.get(code)
+            if raw_status is None:
+                raise EvidenceError(f"Unexpected mutant exit code: {code}.")
+            status: str = raw_status.replace(" ", "_")
             if status not in MUTATION_STATES:
                 raise EvidenceError(f"Unexpected mutant status: {status}.")
             outcomes[name] = status

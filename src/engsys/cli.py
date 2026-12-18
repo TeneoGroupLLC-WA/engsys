@@ -6,7 +6,7 @@ import argparse
 import os
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TextIO
@@ -94,17 +94,33 @@ def scan_secrets(root: Path) -> int:
     version = subprocess.check_output(("gitleaks", "version"), text=True).strip()
     if version != GITLEAKS_VERSION:
         raise EvidenceError(f"Install gitleaks {GITLEAKS_VERSION} before scanning.")
-    command = ("gitleaks", "--redact=100", "--no-banner", "--ignore-gitleaks-allow")
     with TemporaryDirectory(prefix="engsys-scan-") as directory:
-        snapshot(root, Path(directory))
+        work = Path(directory)
+        config = work / "policy.toml"
+        config.write_text("[extend]\nuseDefault = true\n", encoding="utf-8")
+        command = (
+            "gitleaks",
+            "--redact=100",
+            "--no-banner",
+            "--ignore-gitleaks-allow",
+            "--config",
+            str(config),
+            "--gitleaks-ignore-path",
+            directory,
+        )
+        snapshot(root, work / "tree")
         status = subprocess.run((*command, "dir", directory), check=False).returncode
-    if status:
-        return status
-    if git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
-        raise EvidenceError("Secret scanning requires a full Git history.")
-    if not git(root, "rev-list", "--all", "--max-count=1"):
-        return 0
-    return subprocess.run((*command, "git", "--log-opts=--all", str(root)), check=False).returncode
+        if status:
+            return status
+        if git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
+            raise EvidenceError("Secret scanning requires a full Git history.")
+        if not git(root, "rev-list", "--all", "--max-count=1"):
+            return 0
+        repository = str(work / "history.git")
+        git(root, "clone", "--quiet", "--mirror", "--", str(root), repository)
+        return subprocess.run(
+            (*command, "git", "--log-opts=--all", repository), check=False
+        ).returncode
 
 
 def report_score(label: str, outcome: tuple[bool, str], minimum: int, stream: TextIO) -> int:
@@ -118,14 +134,16 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="check", required=True)
     for name in (*PYTHON_CHECKS, "secret-scan", "dependency-audit"):
         commands.add_parser(name)
-    for name in ("unit", "coverage", "mutation-score"):
+    for name in ("unit", "coverage"):
         commands.add_parser(name).add_argument("--report", type=Path, required=True)
-    mutants = commands.add_parser("mutation")
-    mutants.add_argument("--report", type=Path, required=True)
-    mutants.add_argument("--scope", choices=("full", "files", "functions"), default="full")
-    mutants.add_argument("--base")
-    mutants.add_argument("--shards", type=int, default=1)
-    mutants.add_argument("--parallel", type=int, default=1)
+    for name in ("mutation", "mutation-score"):
+        check = commands.add_parser(name)
+        check.add_argument("--report", type=Path, required=True)
+        check.add_argument("--scope", choices=("full", "files", "functions"), default="full")
+        check.add_argument("--base")
+        if name == "mutation":
+            check.add_argument("--shards", type=int, default=1)
+            check.add_argument("--parallel", type=int, default=1)
     config = commands.add_parser("config")
     config.add_argument("--env-file", type=Path)
     config.add_argument("--example", action="store_true")
@@ -145,21 +163,26 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         return 0
     if args.check == "secret-scan":
         return scan_secrets(root)
-    if args.check == "unit":
-        return unit(root, args.report.resolve(), checkout_identity(root))
-    if args.check == "coverage":
-        score = coverage_result(args.report, checkout_identity(root)).evaluate(COVERAGE_MIN)
-        return report_score("Coverage", score, COVERAGE_MIN, sys.stdout)
+    if args.check in ("unit", "coverage"):
+        identity = checkout_identity(root)
+        if args.check == "unit":
+            return unit(root, args.report.resolve(), identity)
+        identity = replace(identity, attempt=os.getenv("ENGSYS_COVERAGE_ATTEMPT", identity.attempt))
+        coverage = coverage_result(args.report, identity).evaluate(COVERAGE_MIN)
+        return report_score("Coverage", coverage, COVERAGE_MIN, sys.stdout)
     if args.check == "mutation":
         args.report.unlink(missing_ok=True)
+    identity = mutation.check_identity(root, args.scope, args.base)
+    if args.check == "mutation":
         results = mutation.run(root, args.scope, args.base, args.shards, args.parallel, mutmut)
-        checked = mutation_result(results)
+        score = mutation_result(results, identity, args.scope, args.base)
         write_json(args.report, results)
-        if args.scope != "full" and checked.total == 0:
-            print("Mutation: no eligible mutants in the verified change scope.")
-            return 0
-    score = mutation_result(read_json(args.report)).evaluate(MUTATION_MIN)
-    return report_score("Mutation", score, MUTATION_MIN, sys.stdout)
+    else:
+        score = mutation_result(read_json(args.report), identity, args.scope, args.base)
+    if args.scope != "full" and score.total == 0:
+        print("Mutation: no eligible mutants in the verified change scope.")
+        return 0
+    return report_score("Mutation", score.evaluate(MUTATION_MIN), MUTATION_MIN, sys.stdout)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.sax.saxutils import escape
 
+from . import firewall
 from .install_common import (
     GUEST_NAME,
     InstallError,
@@ -38,7 +39,7 @@ PACKAGES = (
     "virtinst",
     "cloud-image-utils",
     "ubuntu-cloudimage-keyring",
-    "nftables",
+    "iptables",
 )
 IMAGE_ROOT = "https://cloud-images.ubuntu.com/releases/noble/release/"
 IMAGE_NAME = "ubuntu-24.04-server-cloudimg-amd64.img"
@@ -172,40 +173,47 @@ def host_routes(config: Pilot) -> tuple[str, tuple[str, ...]]:
         if config.subnet.overlaps(network):
             raise InstallError(f"Pilot network overlaps an existing host route: {network}.")
         local.add(str(network))
-    # Collapse nested ranges so nftables can represent them as one interval set.
+    # Collapse overlapping ranges to keep the guest deny policy compact.
     return uplinks.pop(), tuple(
         map(str, ipaddress.collapse_addresses(map(ipaddress.IPv4Network, local)))
     )
 
 
-def firewall(config: Pilot, uplink: str, blocked: tuple[str, ...]) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", uplink):
-        raise InstallError("The default uplink name cannot be rendered safely.")
-    bridge = f'"{config.bridge}"'
-    table = "engsys_" + config.name.replace("-", "_")
-    return f"""destroy table inet {table}
-table inet {table} {{
-  chain guest_input {{
-    type filter hook input priority -30; policy accept;
-    iifname {bridge} meta nfproto ipv6 drop
-    iifname {bridge} ct state established,related accept
-    iifname {bridge} udp sport 68 udp dport 67 accept
-    iifname {bridge} ip daddr {config.subnet[1]} udp dport 53 accept
-    iifname {bridge} ip daddr {config.subnet[1]} tcp dport 53 accept
-    iifname {bridge} drop
-  }}
-  chain guest_forward {{
-    type filter hook forward priority -30; policy accept;
-    iifname {bridge} meta nfproto ipv6 drop
-    iifname {bridge} ip daddr {{ {", ".join(blocked)} }} drop
-    iifname {bridge} oifname != "{uplink}" drop
-    iifname {bridge} tcp dport {{ 80, 443 }} accept
-    iifname {bridge} drop
-    oifname {bridge} ct state established,related accept
-    oifname {bridge} drop
-  }}
-}}
-"""
+def firewall_policy(config: Pilot, uplink: str, blocked: tuple[str, ...]) -> str:
+    return (
+        json.dumps(
+            firewall.policies(
+                config.name, config.bridge, config.address, str(config.subnet[1]), uplink, blocked
+            )
+        )
+        + "\n"
+    )
+
+
+def install_firewall(config: Pilot, staging: Path, policy: str) -> None:
+    hook = firewall.hook_path(config.name)
+    path = firewall.policy_path(config.name)
+    rules = staging / "firewall.json"
+    rules.write_text(policy, encoding="utf-8")
+    command("install", "-d", "-m", "0755", str(path.parent), str(hook.parent), sudo=True)
+    command("install", "-m", "0644", str(rules), str(path), sudo=True)
+    command("install", "-m", "0755", str(Path(firewall.__file__).resolve()), str(hook), sudo=True)
+    command(str(hook), config.name, "prepare", "begin", "-", sudo=True)
+    # libvirt discovers hooks at daemon startup. Refresh only the active QEMU manager.
+    active = command(
+        "systemctl",
+        "list-units",
+        "--type=service",
+        "--state=active",
+        "--plain",
+        "--no-legend",
+        "libvirtd.service",
+        "virtqemud.service",
+        capture=True,
+    )
+    for unit in ("libvirtd.service", "virtqemud.service"):
+        if any(line.split()[0] == unit for line in active.splitlines() if line.strip()):
+            command("systemctl", "try-restart", unit, sudo=True)
 
 
 def guest_mac(name: str) -> str:
@@ -308,9 +316,7 @@ def prepare(
             raise InstallError(f"The libvirt name {config.name} is already used.")
 
     image = cloud_image(staging)
-    rules = staging / "firewall.nft"
-    rules.write_text(firewall(config, uplink, blocked), encoding="utf-8")
-    command("nft", "--check", "--file", str(rules), sudo=True)
+    install_firewall(config, staging, firewall_policy(config, uplink, blocked))
     require_storage(config, disk_uuid)
     home = config.mount / "service-home"
     initialize_account(config.service_user, config.service_group, home)
@@ -339,15 +345,6 @@ def prepare(
     command("cloud-localds", str(seed), str(user_data), str(meta_data), sudo=True)
     xml = staging / "network.xml"
     xml.write_text(network_xml(config), encoding="utf-8")
-    command(
-        "install",
-        "-m",
-        "0644",
-        str(rules),
-        str(config.directory / "firewall.nft"),
-        sudo=True,
-    )
-    command("nft", "--file", str(config.directory / "firewall.nft"), sudo=True)
     command("virsh", "-c", "qemu:///system", "net-define", str(xml), sudo=True)
     command("virsh", "-c", "qemu:///system", "net-start", config.name, sudo=True)
     command(
@@ -409,14 +406,21 @@ def main() -> int:
             with TemporaryDirectory(prefix="engsys-install-") as directory:
                 prepare(config, key, uplink, blocked, Path(directory), args.disk_uuid)
         elif args.resume:
-            policy = config.directory / "firewall.nft"
-            if not policy.is_file() or policy.read_text(encoding="utf-8") != firewall(
+            policy = firewall.policy_path(config.name)
+            if not policy.is_file() or policy.read_text(encoding="utf-8") != firewall_policy(
                 config, uplink, blocked
             ):
                 raise InstallError(
                     "Saved firewall rules do not match current host routes. Review before resuming."
                 )
-            command("nft", "--file", str(policy), sudo=True)
+            command(
+                str(firewall.hook_path(config.name)),
+                config.name,
+                "prepare",
+                "begin",
+                "-",
+                sudo=True,
+            )
             active = command(
                 "virsh",
                 "-c",

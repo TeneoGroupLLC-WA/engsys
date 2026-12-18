@@ -51,7 +51,7 @@ def changed_functions(before: bytes, after: bytes) -> set[tuple[str, str]] | Non
         new, new_structure = module_functions(after)
     except (SyntaxError, ValueError):
         return None
-    if old_structure != new_structure:
+    if old_structure != new_structure or old.keys() - new.keys():
         return None
     return {key for key, value in new.items() if old.get(key) != value}
 
@@ -73,6 +73,7 @@ def changed_sources(
         "pyproject.toml",
         "uv.lock",
         ".python-version",
+        ".env.example",
     ):
         return None  # Changes to the inputs that decide which mutants are killed widen the gate.
     entries = (
@@ -98,8 +99,10 @@ def changed_sources(
     selected: dict[Path, set[tuple[str, str]] | None] = {}
     for status, encoded in zip(entries[::2], entries[1::2], strict=True):
         path = Path(os.fsdecode(encoded))
-        if status == b"D" or path.suffix != ".py":
+        if path.suffix != ".py":
             continue
+        if status == b"D":
+            return None
         if status != b"M" or scope == "files":
             selected[path] = None
         else:

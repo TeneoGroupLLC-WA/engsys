@@ -15,6 +15,7 @@ ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]*")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+PILOT_LABEL = re.compile(r"engsys-[a-z0-9][a-z0-9_-]*", re.IGNORECASE)
 REQUIRED = {
     "ENGSYS_SSH_HOST": HOST,
     "ENGSYS_SSH_USER": ACCOUNT,
@@ -57,12 +58,24 @@ def read_env(path: Path, *, example: bool = False) -> dict[str, str]:
         raise EvidenceError("Could not read configuration.") from error
 
 
+def validate_label(label: str) -> None:
+    if not PILOT_LABEL.fullmatch(label) or label.lower() == "engsys-unconfigured":
+        raise EvidenceError("Use a dedicated runner label beginning with engsys-.")
+
+
 def validate_runner(values: dict[str, str]) -> None:
     for key, pattern in REQUIRED.items():
         if not pattern.fullmatch(values.get(key, "")):
             raise EvidenceError(f"Missing or invalid {key}.")
-    if values["ENGSYS_RUNNER_LABEL"].lower() in {"self-hosted", "linux", "engsys-unconfigured"}:
-        raise EvidenceError("Use a dedicated runner label.")
-    for key in ("ENGSYS_RUNNER_SLOTS", "ENGSYS_MUTATION_SHARDS_PER_RUNNER"):
-        if not re.fullmatch(r"[1-9][0-9]*", values.get(key, "1")):
+    validate_label(values["ENGSYS_RUNNER_LABEL"])
+    parallel = values.get("ENGSYS_MUTATION_SHARDS_PER_RUNNER", "1")
+    shards = values.get("ENGSYS_MUTATION_SHARDS", parallel)
+    for key, value in (
+        ("ENGSYS_RUNNER_SLOTS", values.get("ENGSYS_RUNNER_SLOTS", "1")),
+        ("ENGSYS_MUTATION_SHARDS_PER_RUNNER", parallel),
+        ("ENGSYS_MUTATION_SHARDS", shards),
+    ):
+        if not re.fullmatch(r"[1-9][0-9]*", value):
             raise EvidenceError(f"Expected a positive integer for {key}.")
+    if (len(shards), shards) < (len(parallel), parallel):
+        raise EvidenceError("Mutation shard count must be at least the parallelism limit.")

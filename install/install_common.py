@@ -16,9 +16,10 @@ from http.client import HTTPMessage
 from pathlib import Path
 from typing import IO
 
+from engsys.config import read_env as settings
+from engsys.evidence import EvidenceError as InstallError
 
-class InstallError(ValueError):
-    """An installation precondition failed."""
+__all__ = ["InstallError", "settings"]
 
 
 GUEST_NAME = r"[a-z](?:[a-z0-9-]{0,10}[a-z0-9])?"
@@ -37,19 +38,6 @@ class HttpsRedirects(urllib.request.HTTPRedirectHandler):
         if not newurl.startswith("https://"):
             raise InstallError("Artifact download redirected away from HTTPS.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def settings(path: Path) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for n, original in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = original.strip()
-        if not line or line.startswith("#"):
-            continue
-        key, _, value = line.partition("=")
-        if not re.fullmatch(r"ENGSYS_[A-Z0-9_]+=[A-Za-z0-9_./:@%+,-]+", line) or key in result:
-            raise InstallError(f"Invalid or duplicate setting on line {n}.")
-        result[key] = value
-    return result
 
 
 def setting(values: dict[str, str], key: str, pattern: str) -> str:
@@ -94,8 +82,12 @@ def initialize_account(user: str, group: str, home: Path) -> None:
     except KeyError:
         command("groupadd", "--system", group, sudo=True)
         entry = grp.getgrnam(group)
-    if entry.gr_gid == 0:
+    if entry.gr_gid == 0 or group in {"disk", "docker", "kvm", "libvirt", "sudo", "adm", "wheel"}:
         raise InstallError("The runner group cannot be privileged.")
+    if set(entry.gr_mem) - {user} or any(
+        member.pw_gid == entry.gr_gid and member.pw_name != user for member in pwd.getpwall()
+    ):
+        raise InstallError("The runner group must belong exclusively to the runner.")
     try:
         account = pwd.getpwnam(user)
     except KeyError:

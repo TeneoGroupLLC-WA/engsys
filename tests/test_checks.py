@@ -168,14 +168,18 @@ def test_secret_scan_only_receives_snapshot_and_redaction(tmp_path, monkeypatch)
             "--redact=100",
             "--no-banner",
             "--ignore-gitleaks-allow",
-            "dir",
+            "--config",
         )
+        assert Path(command[5]).read_text() == "[extend]\nuseDefault = true\n"
+        assert command[6:9] == ("--gitleaks-ignore-path", command[-1], "dir")
         assert check is False
-        assert {path.name for path in Path(command[5]).iterdir()} == {"scan-target"}
+        assert {path.name for path in Path(command[-1]).iterdir()} == {"tree", "policy.toml"}
+        assert (Path(command[-1]) / "tree" / "scan-target").exists()
         return SimpleNamespace(returncode=1)
 
     def source(root, target):
         assert root == Path.cwd().resolve()
+        target.mkdir()
         (target / "scan-target").touch()
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -203,17 +207,23 @@ def test_secret_scan_checks_binary_and_requires_available_history(
         commands.append(command)
         assert command[:4] == ("gitleaks", "--redact=100", "--no-banner", "--ignore-gitleaks-allow")
         assert check is False
-        if command[4] == "dir":
+        assert command[4] == "--config"
+        assert command[6:8] == ("--gitleaks-ignore-path", str(Path(command[5]).parent))
+        if command[8] == "dir":
+            assert command[9] == command[7]
             return SimpleNamespace(returncode=0)
-        assert command[4:] == ("git", "--log-opts=--all", str(tmp_path))
+        assert command[8:] == ("git", "--log-opts=--all", str(Path(command[7]) / "history.git"))
         return SimpleNamespace(returncode=1)
 
     def git(root, *args):
         assert root == tmp_path
         if args == ("rev-parse", "--is-shallow-repository"):
             return b"true\n" if shallow else b"false\n"
-        assert args == ("rev-list", "--all", "--max-count=1")
-        return b"commit\n" if history else b""
+        if args == ("rev-list", "--all", "--max-count=1"):
+            return b"commit\n" if history else b""
+        assert args[:5] == ("clone", "--quiet", "--mirror", "--", str(tmp_path))
+        assert Path(args[5]).name == "history.git"
+        return b""
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(subprocess, "run", run)
@@ -224,8 +234,14 @@ def test_secret_scan_checks_binary_and_requires_available_history(
     assert len(commands) == (2 if expected == 1 else int(version == "8.30.1"))
 
 
-def mutation_report(directory):
+def mutation_report(directory, scope="full", base=None):
+    identity = mutation.check_identity(directory, scope, base)
     return dict.fromkeys(MUTATION_STATES, 0) | {
+        "schema": "engsys-mutation/1",
+        "identity": asdict(identity),
+        "revision": identity.revision,
+        "scope": scope,
+        "base": base,
         "total": 20,
         "killed": 17,
         "survived": 3,
@@ -235,6 +251,7 @@ def mutation_report(directory):
 
 
 def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
     output = tmp_path / "report.json"
     output.write_text("stale")
 
@@ -257,15 +274,42 @@ def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == "Mutation: 85.00% (17/20), required 85% — PASS\n"
 
 
-@pytest.mark.parametrize(("scope", "expected"), [("full", 2), ("functions", 0)])
+@pytest.mark.parametrize(("scope", "expected"), [("full", 2), ("functions", 0), ("files", 0)])
 def test_only_a_verified_changed_scope_may_be_empty(tmp_path, monkeypatch, scope, expected):
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
     path = tmp_path / "mutation.json"
-    empty = mutation_report(tmp_path) | dict.fromkeys(MUTATION_STATES, 0) | {"total": 0}
+    root = Path.cwd().resolve()
+    base = None
+    if scope != "full":
+        root = tmp_path / "repo"
+        root.mkdir()
+        git(root, "init", "-q")
+        (root / "README.md").touch()
+        git(root, "add", "README.md")
+        git(
+            root,
+            "-c",
+            "user.name=CI",
+            "-c",
+            "user.email=ci@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "fixture",
+        )
+        base = git(root, "rev-parse", "HEAD").decode().strip()
+        monkeypatch.chdir(root)
+    empty = mutation_report(root, scope, base) | dict.fromkeys(MUTATION_STATES, 0) | {"total": 0}
     monkeypatch.setattr(mutation, "run", lambda *args: empty)
-    assert cli.main(["mutation", "--scope", scope, "--report", str(path)]) == expected
+    scope_args = ["--scope", scope, "--report", str(path)] + (["--base", base] if base else [])
+    assert cli.main(["mutation", *scope_args]) == expected
+    assert cli.main(["mutation-score", *scope_args]) == expected
 
 
-def test_mutation_score_reports_fail_separately(tmp_path, capsys):
+def test_mutation_score_reports_fail_separately(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    monkeypatch.chdir(tmp_path)
     path = tmp_path / "report.json"
     write_json(path, mutation_report(tmp_path) | {"killed": 16, "survived": 4})
     assert cli.main(["mutation-score", "--report", str(path)]) == 1
@@ -319,3 +363,33 @@ def test_snapshot_git_failure_is_reported(monkeypatch, capsys):
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: cli.GITLEAKS_VERSION)
     assert cli.main(["secret-scan"]) == 2
     assert "secret-scan: ERROR" in capsys.readouterr().err
+
+
+def test_coverage_allows_retry_of_only_the_threshold_check(tmp_path, monkeypatch):
+    root = tmp_path
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("GITHUB_RUN_ID", "run")
+    monkeypatch.setenv("GITHUB_SHA", "revision")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    path = root / "coverage.json"
+    identity = checkout_identity(root)
+    write_json(
+        path,
+        {"schema": "engsys-coverage/1", "identity": asdict(identity), "covered": 9, "total": 10},
+    )
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    assert cli.main(["coverage", "--report", str(path)]) == 2
+    monkeypatch.setenv("ENGSYS_COVERAGE_ATTEMPT", "1")
+    assert cli.main(["coverage", "--report", str(path)]) == 0
+    monkeypatch.setenv("GITHUB_SHA", "different")
+    assert cli.main(["coverage", "--report", str(path)]) == 2
+
+
+def test_scoring_rejects_mutation_report_after_local_edit(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    path = tmp_path / "mutation.json"
+    write_json(path, mutation_report(tmp_path))
+    assert cli.main(["mutation-score", "--report", str(path)]) == 0
+    (tmp_path / ".env.example").write_text("ENGSYS_TEST=new-value\n")
+    assert cli.main(["mutation-score", "--report", str(path)]) == 2

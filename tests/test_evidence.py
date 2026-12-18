@@ -103,21 +103,53 @@ def test_coverage_reads_counts_and_refuses_evidence_from_another_run(tmp_path: P
         coverage_result(path, identity)
 
 
+MUTATION_ID = Identity("run", "1", "revision", "default")
+
+
 def results(**counts):
     report = dict.fromkeys(MUTATION_STATES, 0) | counts
     return report | {
+        "schema": "engsys-mutation/1",
+        "identity": asdict(MUTATION_ID),
+        "revision": MUTATION_ID.revision,
+        "scope": "full",
+        "base": None,
         "check_was_interrupted_by_user": 0,
-        "total": sum(report.values()) + 4,
-        "skipped": 4,
+        "total": sum(report.values()),
+        "skipped": 0,
     }
 
 
 def test_mutation_credits_only_kills_and_validates_total_and_completion():
     report = results(killed=17, timeout=2, no_tests=1)
-    assert mutation_result(report).evaluate(85) == (True, "85.00% (17/20)")
+    expected = (MUTATION_ID, "full", None)
+    assert mutation_result(report, *expected).evaluate(85) == (True, "85.00% (17/20)")
     with pytest.raises(EvidenceError, match="interrupted"):
-        mutation_result(report | {"check_was_interrupted_by_user": 1})
+        mutation_result(report | {"check_was_interrupted_by_user": 1}, *expected)
     with pytest.raises(EvidenceError, match="account for all"):
-        mutation_result(report | {"total": 25})
+        mutation_result(report | {"total": 25}, *expected)
+    with pytest.raises(EvidenceError, match="account for all"):
+        mutation_result(results(killed=1) | {"total": 100, "skipped": 99}, *expected)
     with pytest.raises(EvidenceError, match="nothing to score"):
-        mutation_result(results()).evaluate(85)
+        mutation_result(results(), *expected).evaluate(85)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"schema": "engsys-mutation/2"},
+        {"identity": asdict(Identity("run", "2", "revision", "default"))},
+        {"identity": asdict(Identity("run", "1", "other", "default"))},
+        {"identity": asdict(Identity("other", "1", "revision", "default"))},
+        {"revision": "other"},
+        {"scope": "files"},
+        {"base": "another base"},
+    ],
+)
+def test_mutation_rejects_different_evidence(changes):
+    with pytest.raises(EvidenceError, match="different check run, revision, or scope"):
+        mutation_result(results(killed=20) | changes, MUTATION_ID, "full", None)
+    missing = results(killed=20)
+    del missing["base"]
+    with pytest.raises(EvidenceError, match="different check run"):
+        mutation_result(missing, MUTATION_ID, "full", None)

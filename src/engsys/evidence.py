@@ -89,10 +89,23 @@ def coverage_result(path: Path, identity: Identity) -> Score:
 MUTATION_STATES = ("killed", "survived", "no_tests", "timeout", "suspicious", "segfault")
 
 
-def mutation_result(report: dict[str, object]) -> Score:
+def mutation_result(
+    report: dict[str, object], identity: Identity, scope: str, base: str | None
+) -> Score:
+    if (
+        report.get("schema") != "engsys-mutation/1"
+        or report.get("identity") != asdict(identity)
+        or report.get("revision") != identity.revision
+        or report.get("scope") != scope
+        or "base" not in report
+        or report["base"] != base
+    ):
+        raise EvidenceError(
+            "Mutation evidence belongs to a different check run, revision, or scope."
+        )
     if count(report, "check_was_interrupted_by_user") != 0:
         raise EvidenceError("The mutation run was interrupted or did not report completion.")
     eligible = sum(count(report, key) for key in MUTATION_STATES)
-    if count(report, "total") != eligible + count(report, "skipped"):
+    if count(report, "skipped") != 0 or count(report, "total") != eligible:
         raise EvidenceError("Mutation results do not account for all planned mutants.")
     return Score(count(report, "killed"), eligible)

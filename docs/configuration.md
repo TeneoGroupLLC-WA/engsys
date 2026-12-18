@@ -16,16 +16,16 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | `ENGSYS_DEPLOY_ENABLED`, `ENGSYS_DEPLOY_SOURCE_BRANCH`, `ENGSYS_DEPLOY_TARGET_BRANCH` | Enable pull deployment and select the protected promotion source and destination. |
 | `ENGSYS_PROMOTION_APP_ID`, `ENGSYS_PROMOTION_APP_KEY_FILE` | Separate App identity and protected key path for the service-owned promotion entry point. |
 | `ENGSYS_DEPLOY_USER`, `ENGSYS_DEPLOY_GROUP`, `ENGSYS_DEPLOY_WORKSPACE`, `ENGSYS_DEPLOY_CONTAINER_SERVICE` | Separate deployment identity, workspace, and container service. Keep deployment and promotion credential references in the operator's private inventory. |
-| `ENGSYS_RUNNER_SLOTS`, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Upper bounds for active Actions jobs and parallel mutation shard processes per job. Start with one of each and tune against measured capacity. |
+| `ENGSYS_RUNNER_SLOTS`, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Upper bounds for active Actions jobs and parallel mutation shard processes per job. Start with one of each and tune against measured capacity. If `ENGSYS_MUTATION_SHARDS` is set separately, it must be at least the parallelism limit. |
 | `ENGSYS_METRICS_TEXTFILE_DIR` | Optional operator-provisioned directory read by the existing Prometheus exporter. |
 | `ENGSYS_LOG_RETENTION_DAYS`, `ENGSYS_LOG_MAX_BYTES`, `ENGSYS_LOG_BACKUP_COUNT` | Deployment retention preferences for applicable logs. Apply equivalent limits to runtime-owned logs and hosted artifacts using their native settings. |
 
 ### Workflow routing
 
-Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a neutral pool label and keep hostnames, user names, and credentials out of routing variables. Reserve `engsys-unconfigured` as an unassigned label. If the variable is later removed, the required check stays queued and operators can diagnose the missing route. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The pilot skips routing if the label is missing, lacks the prefix, or equals the reserved `engsys-unconfigured` label. Confirm the label and observed job execution during enrollment. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 
 ```yaml
-runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL }}"]
 ```
 
 ### Private inputs

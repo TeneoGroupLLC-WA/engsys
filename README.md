@@ -24,7 +24,7 @@ uv run --locked engsys mutation --report .engsys/mutation.json
 
 Run unit tests before coverage to create fresh evidence. The thresholds are 90% line coverage and 85% mutation score. A full mutation run works on a copy of the source checkout. For a committed diff, run `engsys mutation --scope functions --base <full-base-sha> --report .engsys/mutation.json`. Use `--scope files` for the whole-changed-file backstop. `--shards` and `--parallel` default to one.
 
-The manual `Pilot CI` workflow runs the same commands as separately named checks. Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before dispatching it from the reviewed default branch. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER` as an Actions variable to control concurrent shards inside the mutation job. If you set a separate `ENGSYS_MUTATION_SHARDS` count, keep it at least as high as that concurrency limit. Use a full workflow rerun when refreshing coverage, since its report is bound to the run attempt.
+The manual `Pilot CI` workflow runs the same commands as separately named checks. Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before dispatching it from the reviewed default branch. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER` as an Actions variable to control concurrent shards inside the mutation job. If you set a separate `ENGSYS_MUTATION_SHARDS` count, keep it at least as high as that concurrency limit. Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. The first manual dispatch follows merge to the reviewed default branch.
 
 ## Install the pilot runner
 

@@ -1,10 +1,10 @@
 # Install the pilot runner
 
-The pilot provisions one isolated Ubuntu 24.04 guest and registers one repository-scoped Actions runner inside it. Run the installers from a normal operator login with sudo access. Use an Ubuntu 24.04 or 26.04 x86-64 host with nested KVM, libvirt-compatible networking, and nftables. The host installer probes `/dev/kvm` before creating the guest. Give the guest a dedicated private IPv4 subnet and a planned maintenance window. [Ubuntu virtualization guide](https://ubuntu.com/server/docs/how-to/virtualisation/virtual-machine-manager/)
+The pilot provisions one isolated Ubuntu 24.04 guest and registers one repository-scoped Actions runner inside it. Run the installers from a normal operator login with sudo access. Use an Ubuntu 24.04 or 26.04 x86-64 host with nested KVM, libvirt, and the IPv4 and IPv6 legacy netfilter backends. The pilot guard operates alongside host nftables and leaves the host firewall configuration in place. The host installer probes `/dev/kvm` before creating the guest. Give the guest a dedicated private IPv4 subnet and a planned maintenance window. [Ubuntu virtualization guide](https://ubuntu.com/server/docs/how-to/virtualisation/virtual-machine-manager/)
 
 ## Configure the site
 
-Copy [.env.example](../.env.example) to a Git-ignored `.env` at the clone root, or point that file at an owner-only site configuration. Add the installer keys listed below. Pass the resulting file explicitly so the host and guest use the same approved values. Use plain `KEY=value` entries and keep credentials out of the file.
+Copy [.env.example](../.env.example) to a Git-ignored `.env` at the clone root, or point that file at an owner-only site configuration. Add the installer keys listed below. Pass the resulting file explicitly so the host and guest use the same approved values. Use plain `KEY=value` entries and keep credentials out of the file. Both installers require a regular owner-only config file, such as mode `0600`, and accept an owner-owned link to an owner-only target.
 
 | Setting | Example |
 | --- | --- |
@@ -17,6 +17,9 @@ Copy [.env.example](../.env.example) to a Git-ignored `.env` at the clone root, 
 | `ENGSYS_GUEST_VCPUS` | `4` |
 | `ENGSYS_GUEST_RUNNER_HOME` | `/var/lib/example-ci` |
 | `ENGSYS_RUNNER_NAME` | `example-pilot-runner` |
+| `ENGSYS_LOG_RETENTION_DAYS` | `7` |
+| `ENGSYS_LOG_MAX_BYTES` | `10485760` |
+| `ENGSYS_LOG_BACKUP_COUNT` | `5` |
 
 Use a separate writable ext4 block device at the configured mount under `/srv`. Mount it by filesystem UUID and record that UUID independently. The filesystem root must be owned by root, without group or other write access. An expanding 128 GiB virtual disk gives a 56 GiB guest room for image preparation and future growth. The installer checks the selected filesystem and free space. Provisioning and partitioning the disk are operator tasks.
 
@@ -25,30 +28,40 @@ Use a separate writable ext4 block device at the configured mount under `/srv`. 
 From the clone root, run the read-only preview first. Then use the operator-approved disk UUID and an OpenSSH public key for the guest login.
 
 ```text
-python3 -m install.prepare_host --env-file .env
-python3 -m install.prepare_host --env-file .env --apply --disk-uuid <uuid> --ssh-public-key <public-key>
+PYTHONPATH=src python3 -m install.prepare_host --env-file .env
+PYTHONPATH=src python3 -m install.prepare_host --env-file .env --apply --disk-uuid <uuid> --ssh-public-key <public-key>
 ```
 
-The host installer checks KVM, verifies the signed Ubuntu image, and configures a libvirt NAT network. Its nftables policy limits outbound guest traffic to public IPv4 HTTP and HTTPS and allows guest DHCP and DNS. The operator can initiate SSH to the guest from the host. Existing firewall managers can still block some of that traffic. Check DHCP, DNS, and HTTPS reachability from the guest and verify host and private services remain unreachable before registration. Stop the guest during host firewall maintenance that flushes the nftables ruleset, then use the guarded resume command.
+The installer verifies the signed Ubuntu image, provisions libvirt NAT, and installs a root-owned QEMU hook and per-guest policy under `/etc/engsys`. The hook must apply IPv4 and IPv6 legacy netfilter policy before the guest starts or reconnects to libvirt. The installer refreshes the active libvirt QEMU manager so it discovers the hook. The guard uses legacy netfilter to remain in force across nftables reloads. If the reload also removes libvirt's NAT rules, restore connectivity through libvirt and verify it before enrolling.
 
-The guest remains stopped after a host reboot. Verify the mount, then use the guarded resume mode to check the saved network policy against current routes before bringing the guest online.
+The guard allows outbound HTTP(S) over the selected uplink to public IPv4 destinations outside the deny policy. It denies private ranges and other host routes captured at provisioning. It admits guest DHCP and DNS at the bridge and replies to host-initiated SSH. Revalidate the deny policy before adding routes to private services that use public IPv4 space. Existing firewall managers can still block permitted traffic. [Libvirt hooks](https://libvirt.org/hooks.html)
+
+Keep VM and network autostart disabled during the pilot. Verify the mount, then use the guarded resume mode to check the saved network policy against current routes before bringing the guest online.
 
 ```text
-python3 -m install.prepare_host --env-file .env --resume --disk-uuid <uuid>
+PYTHONPATH=src python3 -m install.prepare_host --env-file .env --resume --disk-uuid <uuid>
 ```
 
-If provisioning stops after creating resources, inspect the guest directory, `virsh list --all`, and `virsh net-list --all` before retrying. Use `--resume` after complete provisioning. For a partial install, identify the exact resources to remove and record cleanup in the site's installation runbook. If runner registration succeeded before service setup failed, inspect the local runner state and remove its stale GitHub registration before a fresh install.
+If provisioning stops after creating resources, inspect the guest directory, `virsh list --all`, and `virsh net-list --all` before retrying. Use `--resume` after complete provisioning. For a partial install, inventory the guest disk, owned libvirt objects, installed hook, policy file, and legacy chains before cleanup. Leave any unrelated firewall or VM state in place. If runner registration succeeded before service setup failed, inspect the local runner state and remove its stale GitHub registration before a fresh install.
+
+## Verify isolation before registration
+
+1. Verify DHCP, DNS, outbound HTTPS, and the operator's SSH connection. Check from the guest that a host management service and a private network fixture are unreachable.
+2. In the isolated pilot test window, repeat the checks across a host nftables reload and a host reboot. Verify the guest stays isolated even if the reload temporarily interrupts NAT. Use the guarded resume command after reboot.
+3. In a disposable guest test, simulate an unreadable policy and verify that libvirt refuses a cold start and shuts down the guest on a failed daemon reconnect. Restore the policy and repeat the connectivity checks before registration.
 
 ## Register one runner in the guest
 
-Copy the `install` directory and the Git-ignored site configuration to the guest through the SSH target reported by the host installer. Use the unprivileged guest operator's interactive login. Keep the copied config owner-readable.
+Copy the `install` and `src` directories and the Git-ignored site configuration to the guest through the SSH target reported by the host installer. Use the unprivileged guest operator's interactive login. Keep the copied config owner-readable.
 
 ```text
 cloud-init status --wait
-python3 -m install.install_runner --env-file .env
-python3 -m install.install_runner --env-file .env --apply
+PYTHONPATH=src python3 -m install.install_runner --env-file .env
+PYTHONPATH=src python3 -m install.install_runner --env-file .env --apply
 ```
 
-Create a short-lived token through the intended repository's runner settings when prompted. The installer verifies runner and Gitleaks release checksums and configures service journal and runner diagnostics retention. Read the service log with `journalctl --namespace=engsys -u engsys-runner.service`. Check that the expected runner label appears online. Set the repository Actions variable `ENGSYS_RUNNER_LABEL` to that label and `ENGSYS_MUTATION_SHARDS_PER_RUNNER` to the configured pilot limit. Dispatch the pilot workflow from the reviewed default branch and verify separate checks, one active job, and the expected shard cap. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
+Create a short-lived token through the intended repository's runner settings when prompted. The installer verifies runner and Gitleaks release checksums, disables runner self-updates, and makes the installed package and registration files root-owned and read-only to the runner. Jobs can write the work and diagnostics directories. The listener and jobs share an identity, so trusted job code can read runner-local registration state. Keep higher-privilege credentials out of the guest. The pinned listener can log a failed in-place credential or settings migration with this read-only layout. If GitHub requires a registration refresh, drain and re-register the guest through the operator flow. The installer configures service journal and diagnostic retention. Read the service log with `journalctl --namespace=engsys -u engsys-runner.service`. Check that the expected runner label appears online. Verify that the repository Actions variable `ENGSYS_RUNNER_LABEL` exactly matches that dedicated `engsys-` label. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER` to the configured pilot limit. Merge the reviewed pilot PR so GitHub has the workflow on the default branch. Then dispatch the workflow from that branch and verify separate checks, one active job, and the expected shard cap. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
+
+Check for runner releases weekly. Drain the runner and rebuild the guest with an updated checksum-verified pin within 30 days of a new available release, or sooner when GitHub requires a security update. Check the repository's runner release schedule before an upgrade and recheck isolation and registration after rebuild. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
 
 See [runner architecture](architecture.md) for enrollment and isolation boundaries and [operations](operations.md) for what to observe during the pilot.
