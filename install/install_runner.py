@@ -68,7 +68,7 @@ ConditionPathExists={GUEST_MARKER}
 User={user}
 Group={group}
 WorkingDirectory={home}
-ExecStart={home}/runsvc.sh
+ExecStart={home}/bin/runsvc.sh
 Environment=HOME={home}
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=RUNNER_LOGSIZE={mib}
@@ -84,6 +84,7 @@ ReadWritePaths={home}
 UMask=0077
 Restart=on-failure
 RestartSec=10s
+KillMode=mixed
 TimeoutStopSec=90s
 
 [Install]
