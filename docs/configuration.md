@@ -1,0 +1,35 @@
+# Deployment configuration
+
+Use the [example environment file](../.env.example) as a template for a Git-ignored `.env` at the repository root. Local commands use that file unless the operator explicitly supplies another path. The root `.env` can be a symlink to a protected deployment file so both locations use the same settings. Installed services receive an explicit environment-file path or an operator-provided environment from their service manager. [Project-root dotenv convention](https://pypi.org/project/python-dotenv/)
+
+Use a strict Python parser for plain `NAME=value` assignments. Reject interpolation, shell syntax, duplicate keys, and missing required values before provisioning. Resolve the default `.env` against the engsys checkout even when operating on a consumer checkout. Require service-owned inputs for the installed promoter and deployer. When following a local `.env` symlink, check its owner and require the target to be a regular file readable only by its configured owner. Setting values here does not install a runner or register a repository.
+
+| Setting | Purpose |
+| --- | --- |
+| `ENGSYS_SSH_HOST`, `ENGSYS_SSH_USER`, `ENGSYS_SSH_PORT` | Management endpoint and SSH identity, separate from the runtime account. |
+| `ENGSYS_RUNNER_USER`, `ENGSYS_RUNNER_GROUP` | Unprivileged OS identity for the runner service. |
+| `ENGSYS_RUNNER_NAME`, `ENGSYS_RUNNER_WORKSPACE` | Deployment-assigned registration name and working directory when supplied. |
+| `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` | GitHub scheduler label and optional access-controlled runner group. |
+| `ENGSYS_GITHUB_REPOSITORY` | Repository used for the initial repo-scoped registration. Keep the full enrollment inventory in the private deployment workspace. |
+| `ENGSYS_GITHUB_APP_ID`, `ENGSYS_GITHUB_APP_KEY_FILE` | Optional registrar App identity and a path to its protected credential, used only by the registrar. For manual registration, submit a short-lived token through a protected operator prompt or credential channel. |
+| `ENGSYS_REVIEW_ENABLED`, `ENGSYS_MODEL_GATEWAY_URL`, `ENGSYS_MODEL_GATEWAY_KEY_FILE` | Later review-service settings. When enabled, keep model selections and review authorization in private configuration. |
+| `ENGSYS_DEPLOY_ENABLED`, `ENGSYS_DEPLOY_SOURCE_BRANCH`, `ENGSYS_DEPLOY_TARGET_BRANCH` | Enable pull deployment and select the protected promotion source and destination. |
+| `ENGSYS_PROMOTION_APP_ID`, `ENGSYS_PROMOTION_APP_KEY_FILE` | Separate App identity and protected key path for the service-owned promotion entry point. |
+| `ENGSYS_DEPLOY_USER`, `ENGSYS_DEPLOY_GROUP`, `ENGSYS_DEPLOY_WORKSPACE`, `ENGSYS_DEPLOY_CONTAINER_SERVICE` | Separate deployment identity, workspace, and container service. Keep deployment and promotion credential references in the operator's private inventory. |
+| `ENGSYS_RUNNER_SLOTS`, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Upper bounds for active Actions jobs and parallel mutation shard processes per job. Start with one of each and tune against measured capacity. |
+| `ENGSYS_METRICS_TEXTFILE_DIR` | Optional operator-provisioned directory read by the existing Prometheus exporter. |
+| `ENGSYS_LOG_RETENTION_DAYS`, `ENGSYS_LOG_MAX_BYTES`, `ENGSYS_LOG_BACKUP_COUNT` | Deployment retention preferences for applicable logs. Apply equivalent limits to runtime-owned logs and hosted artifacts using their native settings. |
+
+### Workflow routing
+
+Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a neutral pool label and keep hostnames, user names, and credentials out of routing variables. Reserve `engsys-unconfigured` as an unassigned label. If the variable is later removed, the required check stays queued and operators can diagnose the missing route. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+
+```yaml
+runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+```
+
+### Private inputs
+
+- Keep repository identities, App installation mappings, SSH and network details, system paths, and rollout evidence in the private workspace. Commit only documentation-safe examples and synthetic fixtures here.
+- Store secret values in an operator-managed credential store or protected files outside both source checkouts. Supply references from `.env` and grant access only to the service that needs each credential. Keep provider and registrar credentials out of job environments, logs, summaries, and artifacts.
+- Keep the populated `.env` readable only by its owner or the designated service. Configure the host and account names through this file or the operator's private inventory. Treat ignore rules as a safeguard against accidental staging.

@@ -1,0 +1,109 @@
+"""Select changed Python functions without relying on patch line-number heuristics."""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+from pathlib import Path
+
+from .evidence import EvidenceError
+from .workspace import git
+
+SOURCE_DIRS = (Path("src/engsys"), Path("install"))
+Function = ast.FunctionDef | ast.AsyncFunctionDef
+Symbols = dict[tuple[str, str], str]
+
+
+def module_functions(source: bytes) -> tuple[Symbols, str]:
+    """Return mutable units and the remaining module structure independently."""
+    tree = ast.parse(source)
+    units: Symbols = {}
+
+    def record(owner: str, function: Function) -> None:
+        key = (owner, function.name)
+        if key in units:
+            raise EvidenceError("Ambiguous function identity.")
+        units[key] = ast.dump(function)
+
+    body = []
+    for node in tree.body:
+        if isinstance(node, Function):
+            record("", node)
+            continue
+        if isinstance(node, ast.ClassDef):
+            members = []
+            for member in node.body:
+                if isinstance(member, Function):
+                    record(node.name, member)
+                else:
+                    members.append(member)
+            node.body = members
+        body.append(node)
+    tree.body = body
+    return units, ast.dump(tree)
+
+
+def changed_functions(before: bytes, after: bytes) -> set[tuple[str, str]] | None:
+    """Return changed function keys, or None when the whole module is in scope."""
+    try:
+        old, old_structure = module_functions(before)
+        new, new_structure = module_functions(after)
+    except (SyntaxError, ValueError):
+        return None
+    if old_structure != new_structure:
+        return None
+    return {key for key, value in new.items() if old.get(key) != value}
+
+
+def changed_sources(
+    root: Path, base: str, head: str, scope: str
+) -> dict[Path, set[tuple[str, str]] | None] | None:
+    if not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise EvidenceError("Scoped mutation requires a full base commit SHA.")
+    git(root, "merge-base", "--is-ancestor", base, head)
+    if git(
+        root,
+        "diff",
+        "--name-only",
+        base,
+        head,
+        "--",
+        "tests",
+        "pyproject.toml",
+        "uv.lock",
+        ".python-version",
+    ):
+        return None  # Changes to the inputs that decide which mutants are killed widen the gate.
+    entries = (
+        git(
+            root,
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            head,
+            "--",
+            *(path.as_posix() for path in SOURCE_DIRS),
+        )
+        .rstrip(b"\0")
+        .split(b"\0")
+    )
+    if entries == [b""]:
+        return {}
+
+    selected: dict[Path, set[tuple[str, str]] | None] = {}
+    for status, encoded in zip(entries[::2], entries[1::2], strict=True):
+        path = Path(os.fsdecode(encoded))
+        if status == b"D" or path.suffix != ".py":
+            continue
+        if status != b"M" or scope == "files":
+            selected[path] = None
+        else:
+            before = git(root, "show", f"{base}:{path.as_posix()}")
+            after = git(root, "show", f"{head}:{path.as_posix()}")
+            selected[path] = changed_functions(before, after)
+    return selected

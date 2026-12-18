@@ -1,0 +1,109 @@
+name: Pilot CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pilot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: ${{ matrix.name }}
+    runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Lint, check: lint }
+          - { name: Format, check: format }
+          - { name: Type check, check: type }
+          - { name: Config validation, check: config --example }
+          - { name: Static analysis, check: static-analysis }
+          - { name: Dependency audit, check: dependency-audit }
+          - { name: Secret scan, check: secret-scan, fetch_depth: '0' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ matrix.fetch_depth || '1' }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked --dev
+      - run: uv run --locked engsys ${{ matrix.check }}
+
+  unit:
+    name: Unit tests
+    runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked --dev
+      - run: uv run --locked engsys unit --report "$RUNNER_TEMP/engsys-coverage.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/engsys-coverage.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  coverage:
+    name: Coverage
+    needs: unit
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked --dev
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.1
+        with:
+          name: coverage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/engsys-evidence
+      - run: uv run --locked engsys coverage --report "$RUNNER_TEMP/engsys-evidence/engsys-coverage.json"
+
+  mutation:
+    name: Mutation tests
+    runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked --dev
+      - env:
+          SHARDS: ${{ vars.ENGSYS_MUTATION_SHARDS || vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '1' }}
+          PARALLEL: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '1' }}
+        run: >-
+          uv run --locked engsys mutation --shards "$SHARDS" --parallel "$PARALLEL"
+          --report "$RUNNER_TEMP/engsys-mutation.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mutation-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/engsys-mutation.json
+          if-no-files-found: warn
+          retention-days: 7
