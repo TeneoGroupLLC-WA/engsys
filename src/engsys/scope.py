@@ -70,6 +70,8 @@ def changed_sources(
         head,
         "--",
         "tests",
+        "harness_tests",
+        "conftest.py",
         "pyproject.toml",
         "uv.lock",
         ".python-version",

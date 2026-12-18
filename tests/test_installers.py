@@ -3,6 +3,8 @@ import io
 import ipaddress
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -140,21 +142,66 @@ def test_command_elevates_arguments_without_shell_or_stdin_in_argv(monkeypatch):
     )
 
 
-def test_account_creation_and_privilege_guard(pilot, monkeypatch):
-    calls = []
-
-    def missing(name):
-        raise KeyError(name)
+@pytest.fixture
+def identities(pilot, monkeypatch, tmp_path):
+    records = tmp_path / "identities"
+    receipt = records / f"{pilot.service_user}.json"
+    group = SimpleNamespace(gr_gid=302, gr_mem=[])
+    user = SimpleNamespace(
+        pw_name=pilot.service_user,
+        pw_uid=303,
+        pw_gid=302,
+        pw_dir=str(pilot.mount),
+        pw_shell="/usr/sbin/nologin",
+    )
+    state = SimpleNamespace(
+        calls=[],
+        groups={},
+        users={},
+        memberships=[302],
+        owners={records: 0, receipt: 0},
+        receipt=receipt,
+        group=group,
+        user=user,
+    )
 
     def command(*args, sudo):
         assert sudo is True
-        calls.append(args)
+        state.calls.append(args)
+        match args[:2]:
+            case ("groupadd", "--system"):
+                state.groups[pilot.service_group] = group
+            case ("useradd", "--system"):
+                state.users[pilot.service_user] = user
+            case ("install", "-d"):
+                assert args[2:-1] == ("-m", "0755", "-o", "root", "-g", "root")
+                Path(args[-1]).mkdir(exist_ok=True)
+            case ("install", "-m"):
+                assert args[2:-2] == ("0644", "-o", "root", "-g", "root")
+                shutil.copyfile(args[-2], args[-1])
+            case _:
+                pytest.fail(f"Unexpected command {args}")
 
-    monkeypatch.setattr(common.grp, "getgrnam", missing)
-    monkeypatch.setattr(common.pwd, "getpwnam", missing)
+    lstat = Path.lstat
+
+    def lookup(path):
+        info = lstat(path)
+        return SimpleNamespace(st_uid=state.owners[path], st_mode=info.st_mode)
+
+    monkeypatch.setattr(Path, "lstat", lookup)
+    monkeypatch.setattr(common, "ACCOUNT_RECORDS", records)
+    monkeypatch.setattr(common.grp, "getgrnam", state.groups.__getitem__)
+    monkeypatch.setattr(common.pwd, "getpwnam", state.users.__getitem__)
+    monkeypatch.setattr(common.pwd, "getpwall", lambda: list(state.users.values()))
+    monkeypatch.setattr(os, "getgrouplist", lambda *_args: state.memberships)
     monkeypatch.setattr(common, "command", command)
+    return state
+
+
+def test_creates_and_reuses_dedicated_account(pilot, identities):
+    assert not identities.calls
     common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
-    assert calls == [
+    assert identities.calls[:2] == [
         ("groupadd", "--system", pilot.service_group),
         (
             "useradd",
@@ -169,35 +216,93 @@ def test_account_creation_and_privilege_guard(pilot, monkeypatch):
             pilot.service_user,
         ),
     ]
+    assert len(identities.calls) == 4
+    assert json.loads(identities.receipt.read_text()) == {
+        "user": pilot.service_user,
+        "group": pilot.service_group,
+        "uid": 303,
+        "gid": 302,
+        "home": str(pilot.mount),
+    }
+    common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    assert len(identities.calls) == 4
 
 
 @pytest.mark.parametrize(
-    ("exists", "message"),
+    ("existing_group", "existing_user", "message"),
     [
-        ("shadow", "unused runner group"),
-        ("test-runner", "unused runner account"),
+        (True, False, "identity is partial"),
+        (False, True, "identity is partial"),
+        (True, True, "not provisioned by engsys"),
     ],
 )
-def test_refuses_to_adopt_existing_account_or_empty_privileged_group(
-    pilot, monkeypatch, exists, message
+def test_refuses_to_adopt_an_unrecorded_identity(
+    pilot, identities, existing_group, existing_user, message
 ):
-    def group(name):
-        if name == exists:
-            return SimpleNamespace(gr_gid=42, gr_mem=[])
-        raise KeyError(name)
-
-    def user(name):
-        if name == exists:
-            return SimpleNamespace(pw_uid=303)
-        raise KeyError(name)
-
-    monkeypatch.setattr(common.grp, "getgrnam", group)
-    monkeypatch.setattr(common.pwd, "getpwnam", user)
-    monkeypatch.setattr(common, "command", lambda *args, **kw: pytest.fail("adopted account"))
+    if existing_group:
+        identities.groups[pilot.service_group] = identities.group
+    if existing_user:
+        identities.users[pilot.service_user] = identities.user
     with pytest.raises(common.InstallError, match=message):
-        common.initialize_account(
-            pilot.service_user, "shadow" if exists == "shadow" else "pilot-group", pilot.mount
-        )
+        common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    assert not identities.calls
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        ("user", "pw_uid", 0),
+        ("group", "gr_gid", 0),
+        ("user", "pw_gid", 456),
+        ("user", "pw_dir", "/other"),
+        ("user", "pw_shell", "/bin/bash"),
+        ("group", "gr_mem", ["someone-else"]),
+    ],
+)
+def test_refuses_to_reuse_an_identity_with_drift(pilot, identities, target, field, value):
+    common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    setattr(getattr(identities, target), field, value)
+    with pytest.raises(common.InstallError, match="do not match"):
+        common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    assert len(identities.calls) == 4
+
+
+@pytest.mark.parametrize("primary", [True, False])
+def test_refuses_to_reuse_a_shared_or_privileged_identity(pilot, identities, primary):
+    common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    if primary:
+        identities.users["other"] = SimpleNamespace(pw_name="other", pw_gid=302)
+    else:
+        identities.memberships.append(456)
+    with pytest.raises(common.InstallError, match="do not match"):
+        common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    assert len(identities.calls) == 4
+
+
+@pytest.mark.parametrize(
+    "damage", ["owner", "directory-owner", "mode", "directory-mode", "id", "link"]
+)
+def test_refuses_to_reuse_an_untrusted_identity_record(pilot, identities, damage):
+    common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    receipt = identities.receipt
+    match damage:
+        case "owner":
+            identities.owners[receipt] = 303
+        case "directory-owner":
+            identities.owners[receipt.parent] = 303
+        case "mode":
+            receipt.chmod(stat.S_IRUSR | stat.S_IWGRP)
+        case "directory-mode":
+            receipt.parent.chmod(0o775)
+        case "id":
+            identities.user.pw_uid = 304
+        case "link":
+            target = receipt.with_suffix(".old")
+            receipt.rename(target)
+            receipt.symlink_to(target)
+    with pytest.raises(common.InstallError, match="record does not match"):
+        common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    assert len(identities.calls) == 4
 
 
 def test_command_without_sudo_returns_no_stdout(monkeypatch):

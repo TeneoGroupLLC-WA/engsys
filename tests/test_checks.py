@@ -268,7 +268,7 @@ def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
         return mutation_report(tmp_path)
 
     def python(*args, directory):
-        assert args == ("mutmut", "bad") and directory == tmp_path
+        assert args[1:] == ("bad",) and directory == tmp_path
         return 9
 
     monkeypatch.chdir(tmp_path)

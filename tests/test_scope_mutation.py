@@ -2,13 +2,12 @@ import subprocess
 from dataclasses import asdict, replace
 from pathlib import Path
 from stat import S_IXUSR
-from types import SimpleNamespace
 
 import pytest
-from mutmut.mutation import file_mutation
 
-from engsys.evidence import EvidenceError, Identity, mutation_result, write_json
-from engsys.mutation import Fragment, Plan, make_plan, merge, partition, read_fragment, run
+from engsys import mutation
+from engsys.evidence import EvidenceError, Identity, mutation_result
+from engsys.mutation import Fragment, Plan, make_plan, merge, partition, run
 from engsys.scope import changed_functions, changed_sources
 from engsys.workspace import git, snapshot_commit
 
@@ -114,7 +113,7 @@ def test_changes_to_tests_widen_scope(tmp_path, history, monkeypatch):
     head = commit(root)
     assert changed_sources(root, base, head, "functions") is None
     plan = make_plan(root, tmp_path / "wide", "functions", base, 1)
-    assert any(name.startswith("engsys.sample.x_beta__mutmut_") for name in plan.shards[0])
+    assert any(name.startswith("engsys.sample.x_beta__") for name in plan.shards[0])
 
 
 def test_scope_selects_the_correct_class_method(tmp_path, monkeypatch):
@@ -133,7 +132,7 @@ def test_scope_selects_the_correct_class_method(tmp_path, monkeypatch):
     commit(root)
     plan = make_plan(root, tmp_path / "scoped", "functions", base, 1)
     assert plan.shards[0]
-    assert all("xǁOneǁrun__mutmut_" in name for name in plan.shards[0])
+    assert all("xǁOneǁrun__" in name for name in plan.shards[0])
 
 
 def test_partition_is_deterministic_and_rejects_invalid_input():
@@ -152,10 +151,10 @@ def test_plan_uses_changed_functions_and_binds_revisions(tmp_path, history, monk
     selected = sum(plan.shards, ())
     assert plan.identity.revision == plan.revision == head
     assert plan.base == base and plan.scope == "functions"
-    assert len(plan.shards) == 2 and "mutmut 3.10.0" in plan.toolchain
-    assert any(name.startswith("engsys.sample.x_alpha__mutmut_") for name in selected)
-    assert any(name.startswith("engsys.new.x_beta__mutmut_") for name in selected)
-    assert not any(name.startswith("engsys.sample.x_beta__mutmut_") for name in selected)
+    assert len(plan.shards) == 2 and "3.10.0" in plan.toolchain
+    assert any(name.startswith("engsys.sample.x_alpha__") for name in selected)
+    assert any(name.startswith("engsys.new.x_beta__") for name in selected)
+    assert not any(name.startswith("engsys.sample.x_beta__") for name in selected)
     full = make_plan(root, tmp_path / "full", "full", None, 1)
     assert len(sum(full.shards, ())) > len(selected)
     assert full.base is None and plan.digest() != full.digest()
@@ -166,26 +165,6 @@ def test_plan_uses_changed_functions_and_binds_revisions(tmp_path, history, monk
     monkeypatch.setenv("GITHUB_SHA", base)
     with pytest.raises(EvidenceError, match="does not match the job revision"):
         make_plan(root, tmp_path / "stale", "files", base, 1)
-
-
-def test_plan_falls_back_for_unrecognized_function_and_rejects_name_collisions(
-    tmp_path, history, monkeypatch
-):
-    root, base, _ = history
-    monkeypatch.delenv("GITHUB_SHA", raising=False)
-    unusual = "x_beta__mutmut_1"
-    monkeypatch.setattr(
-        file_mutation, "mutate_file_contents", lambda *args: SimpleNamespace(mutant_names=[unusual])
-    )
-    plan = make_plan(root, tmp_path / "fallback", "functions", base, 1)
-    assert plan.shards == (("engsys.new." + unusual, "engsys.sample." + unusual),)
-    monkeypatch.setattr(
-        file_mutation,
-        "mutate_file_contents",
-        lambda *args: SimpleNamespace(mutant_names=[unusual, unusual]),
-    )
-    with pytest.raises(EvidenceError, match="duplicate names"):
-        make_plan(root, tmp_path / "duplicates", "functions", base, 1)
 
 
 def test_local_full_plan_works_without_a_commit(tmp_path, monkeypatch):
@@ -250,24 +229,6 @@ def test_merge_rejects_missing_duplicate_foreign_and_incomplete_shards():
             merge(plan, fragments)
 
 
-def test_read_fragment_rejects_drift_and_mutants_without_outcome(tmp_path):
-    plan = sample_plan((("a",), ("b",)))
-    path = tmp_path / "mutants" / "src" / "module.py.meta"
-    for codes, message in [
-        ({"a": 0}, "differ from the plan"),
-        ({"a": None, "b": None}, "no completed result"),
-        ({"a": True, "b": None}, "no completed result"),
-        ({"a": 34, "b": None}, "Unexpected mutant status: skipped"),
-        ({"a": 2, "b": None}, "Unexpected mutant status: check_was_interrupted_by_user"),
-        ({"a": -15, "b": None}, "Unexpected mutant exit code: -15"),
-    ]:
-        write_json(path, {"exit_code_by_key": codes})
-        with pytest.raises(EvidenceError, match=message):
-            read_fragment(tmp_path, plan, 0)
-    write_json(path, {"exit_code_by_key": {"a": 36, "b": None}})
-    assert read_fragment(tmp_path, plan, 0) == Fragment(plan.digest(), 0, {"a": "timeout"})
-
-
 def test_run_uses_isolated_workers_and_propagates_failure(tmp_path, history, monkeypatch):
     root, base, head = history
     monkeypatch.setenv("GITHUB_SHA", head)
@@ -278,17 +239,18 @@ def test_run_uses_isolated_workers_and_propagates_failure(tmp_path, history, mon
         assert args[:3] == ("run", "--max-children", "1")
         assert workspace != root and workspace not in workspaces
         workspaces.append(workspace)
-        selected = set(args[3:])
-        for path, names in plan.catalog.items():
-            write_json(
-                workspace / "mutants" / (path + ".meta"),
-                {"exit_code_by_key": {name: 1 if name in selected else None for name in names}},
-            )
+        assert (workspace / SOURCE / "sample.py").read_bytes() == SECOND
+        assert tuple(args[3:]) in plan.shards
         return 0
 
+    def outcome(workspace, actual_plan, index):
+        assert workspace in workspaces and actual_plan == plan
+        return Fragment(plan.digest(), index, dict.fromkeys(plan.shards[index], "survived"))
+
+    monkeypatch.setattr(mutation, "read_fragment", outcome)
     result = run(root, "functions", base, 2, 2, execute)
-    assert mutation_result(result, plan.identity, plan.scope, plan.base).evaluate(85)[0] is True
-    assert result["total"] == result["killed"] == len(sum(plan.shards, ()))
+    assert mutation_result(result, plan.identity, plan.scope, plan.base).evaluate(85)[0] is False
+    assert result["total"] == result["survived"] == len(sum(plan.shards, ()))
     assert len(workspaces) == 2 and all(not workspace.exists() for workspace in workspaces)
     with pytest.raises(EvidenceError, match="Parallelism"):
         run(root, "functions", base, 2, 3, execute)

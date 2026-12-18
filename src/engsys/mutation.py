@@ -29,6 +29,7 @@ from .scope import SOURCE_DIRS, changed_sources
 from .workspace import checkout_identity, git, snapshot, snapshot_commit
 
 Invoke = Callable[[Path, tuple[str, ...]], int]
+MUTATION_INTERNALS = (b"MUTANT_UNDER_TEST", b"mutmut", b"mutants/", b".meta")
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,19 @@ def check_identity(root: Path, scope: str, base: str | None) -> Identity:
     return replace(identity, revision=revision)
 
 
+def check_test_sources(workspace: Path) -> None:
+    paths = set((workspace / "tests").rglob("*")) | set(workspace.rglob("conftest.py"))
+    for path in sorted(paths):
+        if not path.is_file():
+            continue
+        source = path.read_bytes()
+        if any(token in source for token in MUTATION_INTERNALS):
+            raise EvidenceError(
+                f"Mutation test inputs must not reference engine internals: "
+                f"{path.relative_to(workspace)}."
+            )
+
+
 def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards: int) -> Plan:
     from mutmut.mutation.file_mutation import mutate_file_contents
     from mutmut.utils.format_utils import get_mutant_name, make_mutant_key
@@ -87,6 +101,7 @@ def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards:
     else:
         snapshot_commit(root, workspace, revision)
 
+    check_test_sources(workspace)
     selected = None if base is None else changed_sources(root, base, revision, scope)
     if selected is None:
         selected = {

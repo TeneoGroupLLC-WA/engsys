@@ -24,7 +24,7 @@ requires = ["uv_build>=0.9,<0.14"]
 build-backend = "uv_build"
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "harness_tests"]
 pythonpath = ["."]
 
 [tool.coverage.run]

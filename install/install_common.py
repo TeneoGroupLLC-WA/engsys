@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import grp
 import hashlib
+import json
 import os
 import platform
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.request
 from http.client import HTTPMessage
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import IO
 
 from engsys.config import read_env as settings
@@ -23,6 +26,7 @@ __all__ = ["InstallError", "settings"]
 
 
 GUEST_NAME = r"[a-z](?:[a-z0-9-]{0,10}[a-z0-9])?"
+ACCOUNT_RECORDS = Path("/etc/engsys/identities")
 
 
 class HttpsRedirects(urllib.request.HTTPRedirectHandler):
@@ -76,34 +80,106 @@ def require_ubuntu(*supported: str) -> None:
 
 
 def initialize_account(user: str, group: str, home: Path) -> None:
-    """Provision a new user and private group without adopting existing privileges."""
+    """Provision or reuse an exact service identity recorded by the installer."""
     try:
-        grp.getgrnam(group)
+        entry = grp.getgrnam(group)
     except KeyError:
-        pass
-    else:
-        raise InstallError("The installer requires an unused runner group.")
+        entry = None
     try:
-        pwd.getpwnam(user)
+        account = pwd.getpwnam(user)
     except KeyError:
-        pass
-    else:
-        raise InstallError("The installer requires an unused runner account.")
+        account = None
+    created = entry is None and account is None
+    if created:
+        command("groupadd", "--system", group, sudo=True)
+        command(
+            "useradd",
+            "--system",
+            "--gid",
+            group,
+            "--home-dir",
+            str(home),
+            "--shell",
+            "/usr/sbin/nologin",
+            "--no-create-home",
+            user,
+            sudo=True,
+        )
+        entry = grp.getgrnam(group)
+        account = pwd.getpwnam(user)
+    if entry is None or account is None:
+        raise InstallError(
+            "The service identity is partial. Inspect the existing account and group."
+        )
+    if (
+        not account.pw_uid
+        or not entry.gr_gid
+        or account.pw_gid != entry.gr_gid
+        or account.pw_dir != str(home)
+        or account.pw_shell != "/usr/sbin/nologin"
+        or set(os.getgrouplist(user, entry.gr_gid)) != {entry.gr_gid}
+        or set(entry.gr_mem) - {user}
+        or any(
+            member.pw_gid == entry.gr_gid and member.pw_name != user for member in pwd.getpwall()
+        )
+    ):
+        raise InstallError("The account and group do not match the dedicated service identity.")
 
-    command("groupadd", "--system", group, sudo=True)
-    command(
-        "useradd",
-        "--system",
-        "--gid",
-        group,
-        "--home-dir",
-        str(home),
-        "--shell",
-        "/usr/sbin/nologin",
-        "--no-create-home",
-        user,
-        sudo=True,
-    )
+    receipt = ACCOUNT_RECORDS / f"{user}.json"
+    identity = {
+        "user": user,
+        "group": group,
+        "uid": account.pw_uid,
+        "gid": entry.gr_gid,
+        "home": str(home),
+    }
+    if not created:
+        try:
+            directory = receipt.parent.lstat()
+            info = receipt.lstat()
+            if (
+                directory.st_uid != 0
+                or directory.st_mode & 0o022
+                or not stat.S_ISDIR(directory.st_mode)
+                or info.st_uid != 0
+                or info.st_mode & 0o022
+                or not stat.S_ISREG(info.st_mode)
+                or json.loads(receipt.read_text(encoding="utf-8")) != identity
+            ):
+                raise InstallError("The service identity record does not match the account.")
+        except FileNotFoundError as error:
+            raise InstallError(
+                "The existing service identity was not provisioned by engsys."
+            ) from error
+        return
+
+    with TemporaryDirectory(prefix="engsys-account-") as folder:
+        staged = Path(folder) / "identity.json"
+        staged.write_text(json.dumps(identity) + "\n", encoding="utf-8")
+        command(
+            "install",
+            "-d",
+            "-m",
+            "0755",
+            "-o",
+            "root",
+            "-g",
+            "root",
+            str(receipt.parent),
+            sudo=True,
+        )
+        command(
+            "install",
+            "-m",
+            "0644",
+            "-o",
+            "root",
+            "-g",
+            "root",
+            str(staged),
+            str(receipt),
+            sudo=True,
+        )
 
 
 def download(url: str, target: Path, expected: str | None = None) -> None:

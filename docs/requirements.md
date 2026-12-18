@@ -8,7 +8,7 @@ Move as many GitHub Actions jobs as possible onto operator-managed runners, star
 
 | Requirement | Acceptance |
 | --- | --- |
-| Run private-project checks on self-hosted runners | The smoke test and migrated jobs report the expected runner. They consume zero GitHub-hosted compute. Record GitHub storage and local resource use separately. |
+| Run private-project checks on self-hosted runners | The pilot's workload checks report the expected self-hosted runner. The two lightweight GitHub-hosted control jobs, `Deployed configuration` and `CI gate`, draw from the private repository owner's included compute allowance. Record hosted compute, GitHub storage, and local resource use separately. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) |
 | Maximize local execution | Inventory every Actions job in an adopting repo and record its current runner, proposed destination, and any blocker. Move all eligible jobs, including lightweight and scheduled jobs, and track local job share by count and compute time. |
 | Use a dedicated identity | The runner service uses its own unprivileged Ubuntu account. Runner-management credentials stay with the controller. Jobs use short-lived, limited credentials for their repository. |
 | Report each check separately | GitHub shows independent outcomes for eligible checks. A PR can show `Lint` passed, `Unit tests` passed, and `Coverage` failed. An optional aggregate gives branch protection a stable result while the individual outcomes stay visible. |

@@ -53,7 +53,7 @@ jobs:
       - &job-home
         name: Create a clean job home
         run: |
-          python3 - <<'PYTHON'
+          python3 -I - <<'PYTHON'
           import os
           import tempfile
 
