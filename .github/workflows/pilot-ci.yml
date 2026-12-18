@@ -14,13 +14,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  guard:
+    name: Deployed configuration
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    outputs:
+      runner-label: ${{ vars.ENGSYS_RUNNER_LABEL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - env:
+          PYTHONPATH: src
+          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_RUNNER_LABEL: ${{ vars.ENGSYS_RUNNER_LABEL }}
+          ENGSYS_MUTATION_SHARDS_PER_RUNNER: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '1' }}
+          ENGSYS_MUTATION_SHARDS: ${{ vars.ENGSYS_MUTATION_SHARDS || vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '1' }}
+        run: python3 -m engsys.cli config --deployed
+
   checks:
-    if: >-
-      ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-          && startsWith(vars.ENGSYS_RUNNER_LABEL, 'engsys-')
-          && vars.ENGSYS_RUNNER_LABEL != 'engsys-unconfigured' }}
+    needs: guard
     name: ${{ matrix.name }}
-    runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+    runs-on: "${{ needs.guard.outputs.runner-label }}"
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -29,11 +45,22 @@ jobs:
           - { name: Lint, check: lint }
           - { name: Format, check: format }
           - { name: Type check, check: type }
-          - { name: Config validation, check: config --example }
+          - { name: Config template, check: config --example }
           - { name: Static analysis, check: static-analysis }
           - { name: Dependency audit, check: dependency-audit }
           - { name: Secret scan, check: secret-scan, fetch_depth: '0' }
     steps:
+      - &job-home
+        name: Create a clean job home
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          import tempfile
+
+          home = tempfile.mkdtemp(prefix="engsys-home-", dir=os.environ["RUNNER_TEMP"])
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"HOME={home}", file=env)
+          PYTHON
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -46,17 +73,15 @@ jobs:
       - run: uv run --locked engsys ${{ matrix.check }}
 
   unit:
-    if: >-
-      ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-          && startsWith(vars.ENGSYS_RUNNER_LABEL, 'engsys-')
-          && vars.ENGSYS_RUNNER_LABEL != 'engsys-unconfigured' }}
+    needs: guard
     name: Unit tests
-    runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+    runs-on: "${{ needs.guard.outputs.runner-label }}"
     timeout-minutes: 15
     outputs:
       coverage-id: ${{ steps.coverage-upload.outputs.artifact-id }}
       coverage-attempt: ${{ github.run_attempt }}
     steps:
+      - *job-home
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -77,14 +102,12 @@ jobs:
 
   coverage:
     name: Coverage
-    needs: unit
-    if: >-
-      ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-          && startsWith(vars.ENGSYS_RUNNER_LABEL, 'engsys-')
-          && vars.ENGSYS_RUNNER_LABEL != 'engsys-unconfigured' }}
-    runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+    needs: [guard, unit]
+    if: ${{ !cancelled() && needs.guard.result == 'success' }}
+    runs-on: "${{ needs.guard.outputs.runner-label }}"
     timeout-minutes: 15
     steps:
+      - *job-home
       - if: ${{ needs.unit.outputs.coverage-id == '' || needs.unit.outputs.coverage-attempt == '' }}
         run: python3 -c 'raise SystemExit("Coverage evidence unavailable from Unit tests.")'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,14 +127,12 @@ jobs:
         run: uv run --locked engsys coverage --report "$RUNNER_TEMP/engsys-evidence/engsys-coverage.json"
 
   mutation:
-    if: >-
-      ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-          && startsWith(vars.ENGSYS_RUNNER_LABEL, 'engsys-')
-          && vars.ENGSYS_RUNNER_LABEL != 'engsys-unconfigured' }}
+    needs: guard
     name: Mutation tests
-    runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL || 'engsys-unconfigured' }}"]
+    runs-on: "${{ needs.guard.outputs.runner-label }}"
     timeout-minutes: 45
     steps:
+      - *job-home
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -133,3 +154,25 @@ jobs:
           path: ${{ runner.temp }}/engsys-mutation.json
           if-no-files-found: warn
           retention-days: 7
+
+  ci:
+    name: CI gate
+    needs: [guard, checks, unit, coverage, mutation]
+    if: ${{ always() }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - env:
+          PILOT_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+
+          needs = json.loads(os.environ["PILOT_RESULTS"])
+          expected = {"guard", "checks", "unit", "coverage", "mutation"}
+          failed = sorted(name for name in expected if needs.get(name, {}).get("result") != "success")
+          if failed:
+              raise SystemExit("Pilot jobs did not succeed - " + ", ".join(failed))
+          PYTHON

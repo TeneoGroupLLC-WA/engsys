@@ -2,7 +2,7 @@
 
 Use the [example environment file](../.env.example) as a template for a Git-ignored `.env` at the repository root. Local commands use that file unless the operator explicitly supplies another path. The root `.env` can be a symlink to a protected deployment file so both locations use the same settings. Installed services receive an explicit environment-file path or an operator-provided environment from their service manager. [Project-root dotenv convention](https://pypi.org/project/python-dotenv/)
 
-Use a strict Python parser for plain `NAME=value` assignments. Reject interpolation, shell syntax, duplicate keys, and missing required values before provisioning. Resolve the default `.env` against the engsys checkout even when operating on a consumer checkout. Require service-owned inputs for the installed promoter and deployer. When following a local `.env` symlink, check its owner and require the target to be a regular file readable only by its configured owner. Setting values here does not install a runner or register a repository.
+Use a strict Python parser for plain `NAME=value` assignments. Reject interpolation, shell syntax, duplicate keys, and missing required values before provisioning. Resolve the default `.env` against the engsys checkout even when operating on a consumer checkout. Require service-owned inputs for the installed promoter and deployer. When following an operator-owned `.env` symlink, resolve its target and open each resolved path component without following links. Check ownership, file type, and permissions on the opened descriptor. Setting values here does not install a runner or register a repository.
 
 | Setting | Purpose |
 | --- | --- |
@@ -22,10 +22,10 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 
 ### Workflow routing
 
-Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The pilot skips routing if the label is missing, lacks the prefix, or equals the reserved `engsys-unconfigured` label. Confirm the label and observed job execution during enrollment. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, private label, and shard limits before routing any work. `Config template` separately checks the example. The pilot allows one to four parallel shards, bounded by the declared total. Confirm the label and observed job execution during enrollment. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 
 ```yaml
-runs-on: [self-hosted, linux, "${{ vars.ENGSYS_RUNNER_LABEL }}"]
+runs-on: "${{ needs.guard.outputs.runner-label }}"
 ```
 
 ### Private inputs

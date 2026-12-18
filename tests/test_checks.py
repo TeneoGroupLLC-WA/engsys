@@ -1,3 +1,7 @@
+import json
+import random
+import shutil
+import string
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
@@ -6,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_config import VALID
+from test_scope_mutation import commit
 
 from engsys import cli, mutation
 from engsys.evidence import MUTATION_STATES, EvidenceError, read_json, write_json
@@ -274,46 +279,77 @@ def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == "Mutation: 85.00% (17/20), required 85% — PASS\n"
 
 
-@pytest.mark.parametrize(("scope", "expected"), [("full", 2), ("functions", 0), ("files", 0)])
-def test_only_a_verified_changed_scope_may_be_empty(tmp_path, monkeypatch, scope, expected):
+@pytest.fixture
+def mutation_checkout(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_SHA", raising=False)
+    root = tmp_path / "checkout"
+    source = root / "src" / "engsys" / "example.py"
+    source.parent.mkdir(parents=True)
+    git(root, "init", "-q")
+    source.write_text("def adjust(value):\n    return value + 1\n")
+    base = commit(root)
+    monkeypatch.chdir(root)
+    return root, base, source
+
+
+def plan_report(plan, outcome):
+    fragments = [
+        mutation.Fragment(plan.digest(), index, dict.fromkeys(names, outcome))
+        for index, names in enumerate(plan.shards)
+    ]
+    return mutation.merge(plan, fragments)
+
+
+@pytest.mark.parametrize("scope", ["functions", "files"])
+def test_only_a_verified_changed_scope_may_be_empty(
+    tmp_path, monkeypatch, mutation_checkout, scope
+):
+    root, base, source = mutation_checkout
     path = tmp_path / "mutation.json"
-    root = Path.cwd().resolve()
-    base = None
-    if scope != "full":
-        root = tmp_path / "repo"
-        root.mkdir()
-        git(root, "init", "-q")
-        (root / "README.md").touch()
-        git(root, "add", "README.md")
-        git(
-            root,
-            "-c",
-            "user.name=CI",
-            "-c",
-            "user.email=ci@example.invalid",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-qm",
-            "fixture",
-        )
-        base = git(root, "rev-parse", "HEAD").decode().strip()
-        monkeypatch.chdir(root)
-    empty = mutation_report(root, scope, base) | dict.fromkeys(MUTATION_STATES, 0) | {"total": 0}
+    plan = mutation.make_plan(root, tmp_path / "plan", scope, base, 1)
+    empty = plan_report(plan, "killed")
     monkeypatch.setattr(mutation, "run", lambda *args: empty)
-    scope_args = ["--scope", scope, "--report", str(path)] + (["--base", base] if base else [])
-    assert cli.main(["mutation", *scope_args]) == expected
-    assert cli.main(["mutation-score", *scope_args]) == expected
+    args = ["--scope", scope, "--base", base, "--report", str(path)]
+    assert cli.main(["mutation", *args]) == 0
+    assert cli.main(["mutation-score", *args]) == 0
+
+    source.write_text("def adjust(value):\n    return value + 2\n")
+    commit(root)
+    changed = mutation.make_plan(root, tmp_path / "changed", scope, base, 1)
+    assert changed.shards
+    write_json(path, empty | {"identity": asdict(changed.identity), "revision": changed.revision})
+    assert cli.main(["mutation-score", *args]) == 2
 
 
-def test_mutation_score_reports_fail_separately(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("GITHUB_SHA", raising=False)
-    monkeypatch.chdir(tmp_path)
+def test_mutation_score_reports_failure_and_rejects_a_truncated_plan(
+    tmp_path, mutation_checkout, capsys
+):
+    root, _, _ = mutation_checkout
     path = tmp_path / "report.json"
-    write_json(path, mutation_report(tmp_path) | {"killed": 16, "survived": 4})
-    assert cli.main(["mutation-score", "--report", str(path)]) == 1
-    assert capsys.readouterr().out == "Mutation: 80.00% (16/20), required 85% — FAIL\n"
+    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 2)
+    report = plan_report(plan, "survived")
+    write_json(path, report)
+    args = ["mutation-score", "--report", str(path)]
+    assert cli.main(args) == 1
+    assert f"Mutation: 0.00% (0/{report['total']}), required 85% — FAIL" in capsys.readouterr().out
+
+    findings = report["findings"]
+    assert len(findings) > 1
+    truncated = report | {"total": 1, "killed": 1, "survived": 0, "findings": {}}
+    write_json(path, truncated)
+    assert cli.main(args) == 2
+    assert "does not match the recomputed plan" in capsys.readouterr().err
+
+    for invalid, message in (
+        ({"plan": "wrong"}, "recomputed plan"),
+        ({"shards": 0}, "recomputed plan"),
+        ({"findings": {"unexpected": "survived"}}, "unplanned finding"),
+        ({"findings": {next(iter(findings)): "killed"}}, "invalid finding status"),
+        ({"findings": {}}, "findings do not match"),
+    ):
+        write_json(path, report | invalid)
+        assert cli.main(args) == 2
+        assert message in capsys.readouterr().err
 
 
 def test_no_command_errors():
@@ -385,11 +421,69 @@ def test_coverage_allows_retry_of_only_the_threshold_check(tmp_path, monkeypatch
     assert cli.main(["coverage", "--report", str(path)]) == 2
 
 
-def test_scoring_rejects_mutation_report_after_local_edit(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("GITHUB_SHA", raising=False)
+def test_scoring_rejects_mutation_report_after_local_edit(tmp_path, mutation_checkout):
+    root, _, _ = mutation_checkout
     path = tmp_path / "mutation.json"
-    write_json(path, mutation_report(tmp_path))
+    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1)
+    write_json(path, plan_report(plan, "killed"))
     assert cli.main(["mutation-score", "--report", str(path)]) == 0
-    (tmp_path / ".env.example").write_text("ENGSYS_TEST=new-value\n")
+    (root / ".env.example").write_text("ENGSYS_TEST=new-value\n")
     assert cli.main(["mutation-score", "--report", str(path)]) == 2
+
+
+def test_cli_validates_deployed_values_without_an_env_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    for key, value in {
+        "GITHUB_REF": "refs/heads/main",
+        "ENGSYS_DEFAULT_BRANCH": "main",
+        "ENGSYS_RUNNER_LABEL": "engsys-example",
+        "ENGSYS_MUTATION_SHARDS_PER_RUNNER": "4",
+        "ENGSYS_MUTATION_SHARDS": "4",
+    }.items():
+        monkeypatch.setenv(key, value)
+    assert cli.main(["config", "--deployed"]) == 0
+    assert capsys.readouterr().out == "Runner settings: PASS\n"
+    monkeypatch.setenv("ENGSYS_MUTATION_SHARDS", "1")
+    assert cli.main(["config", "--deployed"]) == 2
+    assert "at least the parallelism" in capsys.readouterr().err
+    assert cli.main(["config", "--deployed", "--env-file", "irrelevant.env"]) == 2
+    assert "come from the job environment" in capsys.readouterr().err
+
+
+def test_pinned_scanner_redacts_worktree_and_history_despite_checkout_policy(tmp_path, capfd):
+    binary = shutil.which("gitleaks")
+    if binary is None or subprocess.check_output((binary, "version"), text=True).strip() != (
+        cli.GITLEAKS_VERSION
+    ):
+        pytest.skip("Install the pinned Gitleaks binary for the scanner integration test.")
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    rng = random.Random(12703)
+    token = "gh" + "p_" + "".join(rng.choices(string.ascii_letters + string.digits, k=36))
+    fixture = root / "client.conf"
+    fixture.write_text(f"token = {token}\n")
+    commit(root)
+    fingerprints = []
+    for mode in ("dir", "git"):
+        report = tmp_path / f"{mode}-scan.json"
+        stock = subprocess.run(
+            (binary, mode, ".", "--redact=100", "--report-format=json", f"--report-path={report}"),
+            cwd=root,
+            capture_output=True,
+            check=False,
+        )
+        assert stock.returncode == 1
+        fingerprints.append(json.loads(report.read_text())[0]["Fingerprint"])
+    (root / ".gitleaksignore").write_text("\n".join(fingerprints) + "\n")
+    (root / ".gitleaks.toml").write_text(
+        '[extend]\nuseDefault = true\n[allowlist]\npaths = [".*"]\n'
+    )
+    assert cli.scan_secrets(root) == 1
+    first = capfd.readouterr()
+    assert token not in first.out + first.err
+    fixture.unlink()
+    commit(root)
+    assert cli.scan_secrets(root) == 1
+    second = capfd.readouterr()
+    assert token not in second.out + second.err

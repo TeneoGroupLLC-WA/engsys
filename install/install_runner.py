@@ -193,6 +193,7 @@ def install(
         f"https://github.com/{repository}",
         "--name",
         name,
+        "--no-default-labels",
         "--labels",
         label,
         "--work",

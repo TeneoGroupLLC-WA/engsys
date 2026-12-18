@@ -142,74 +142,62 @@ def test_command_elevates_arguments_without_shell_or_stdin_in_argv(monkeypatch):
 
 def test_account_creation_and_privilege_guard(pilot, monkeypatch):
     calls = []
-    entry = SimpleNamespace(gr_gid=302, gr_mem=[])
-    account = SimpleNamespace(
-        pw_uid=303, pw_gid=302, pw_dir=str(pilot.mount), pw_shell="/usr/sbin/nologin"
-    )
 
-    def group(name):
-        if not any(args[0] == "groupadd" for args in calls):
-            raise KeyError(name)
-        return entry
-
-    def user(name):
-        if not any(args[0] == "useradd" for args in calls):
-            raise KeyError(name)
-        return account
+    def missing(name):
+        raise KeyError(name)
 
     def command(*args, sudo):
         assert sudo is True
         calls.append(args)
 
-    monkeypatch.setattr(common.grp, "getgrnam", group)
-    monkeypatch.setattr(common.pwd, "getpwnam", user)
-    monkeypatch.setattr(
-        common.pwd, "getpwall", lambda: [SimpleNamespace(pw_gid=302, pw_name="test-runner")]
-    )
+    monkeypatch.setattr(common.grp, "getgrnam", missing)
+    monkeypatch.setattr(common.pwd, "getpwnam", missing)
     monkeypatch.setattr(common, "command", command)
-    monkeypatch.setattr(common.os, "getgrouplist", lambda *_args: [302])
     common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
-    assert calls[0] == ("groupadd", "--system", pilot.service_group)
-    assert calls[1] == (
-        "useradd",
-        "--system",
-        "--gid",
-        "test-runner",
-        "--home-dir",
-        str(pilot.mount),
-        "--shell",
-        "/usr/sbin/nologin",
-        "--no-create-home",
-        pilot.service_user,
-    )
-    monkeypatch.setattr(common.os, "getgrouplist", lambda *_args: [302, 998])
-    with pytest.raises(common.InstallError, match="dedicated service identity"):
-        common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+    assert calls == [
+        ("groupadd", "--system", pilot.service_group),
+        (
+            "useradd",
+            "--system",
+            "--gid",
+            "test-runner",
+            "--home-dir",
+            str(pilot.mount),
+            "--shell",
+            "/usr/sbin/nologin",
+            "--no-create-home",
+            pilot.service_user,
+        ),
+    ]
 
 
 @pytest.mark.parametrize(
-    "attributes",
+    ("exists", "message"),
     [
-        {"pw_uid": 0},
-        {"pw_gid": 1},
-        {"pw_dir": "/"},
-        {"pw_shell": "/bin/bash"},
-        {"gr_gid": 0},
+        ("shadow", "unused runner group"),
+        ("test-runner", "unused runner account"),
     ],
 )
-def test_refuses_existing_account_that_fails_any_isolation_check(pilot, attributes, monkeypatch):
-    record = {"pw_uid": 303, "pw_gid": 302, "pw_dir": str(pilot.mount), "pw_shell": "/bin/false"}
-    gr_gid = attributes.get("gr_gid", 302)
-    monkeypatch.setattr(
-        common.grp, "getgrnam", lambda group: SimpleNamespace(gr_gid=gr_gid, gr_mem=[])
-    )
-    monkeypatch.setattr(
-        common.pwd, "getpwnam", lambda user: SimpleNamespace(**(record | attributes))
-    )
-    monkeypatch.setattr(common.pwd, "getpwall", lambda: [])
-    monkeypatch.setattr(os, "getgrouplist", lambda *_args: [302])
-    with pytest.raises(common.InstallError, match="runner group cannot|dedicated service identity"):
-        common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
+def test_refuses_to_adopt_existing_account_or_empty_privileged_group(
+    pilot, monkeypatch, exists, message
+):
+    def group(name):
+        if name == exists:
+            return SimpleNamespace(gr_gid=42, gr_mem=[])
+        raise KeyError(name)
+
+    def user(name):
+        if name == exists:
+            return SimpleNamespace(pw_uid=303)
+        raise KeyError(name)
+
+    monkeypatch.setattr(common.grp, "getgrnam", group)
+    monkeypatch.setattr(common.pwd, "getpwnam", user)
+    monkeypatch.setattr(common, "command", lambda *args, **kw: pytest.fail("adopted account"))
+    with pytest.raises(common.InstallError, match=message):
+        common.initialize_account(
+            pilot.service_user, "shadow" if exists == "shadow" else "pilot-group", pilot.mount
+        )
 
 
 def test_command_without_sudo_returns_no_stdout(monkeypatch):
@@ -366,7 +354,7 @@ def test_prepare_checks_firewall_before_starting_network_or_vm(pilot, tmp_path, 
             (
                 "/etc/libvirt/hooks/qemu.d/50-engsys-test-pilot",
                 "test-pilot",
-                "prepare",
+                "validate",
                 "begin",
                 "-",
             ),
@@ -598,6 +586,7 @@ def test_guest_install_keeps_registration_token_out_of_arguments(tmp_path, monke
                 "https://github.com/example/project",
                 "--name",
                 "pilot",
+                "--no-default-labels",
                 "--labels",
                 "example-ci",
                 "--work",
@@ -796,13 +785,24 @@ def test_host_cli_resume_checks_policy_then_starts_stopped_objects(
     assert invoke(*args) == 0
     assert events == [(pilot, TEST_DISK_UUID)] * 3
     assert calls[0] == (
-        ("/etc/libvirt/hooks/qemu.d/50-engsys-test-pilot", "test-pilot", "prepare", "begin", "-"),
+        ("/etc/libvirt/hooks/qemu.d/50-engsys-test-pilot", "test-pilot", "validate", "begin", "-"),
         {"sudo": True},
     )
     assert calls[1] == (
         ("virsh", "-c", "qemu:///system", "net-list", "--name"),
         {"sudo": True, "capture": True},
     )
+    if already_active:
+        assert calls.pop() == (
+            (
+                "/etc/libvirt/hooks/qemu.d/50-engsys-test-pilot",
+                "test-pilot",
+                "prepare",
+                "begin",
+                "-",
+            ),
+            {"sudo": True},
+        )
     names = [argv[3] for argv, _ in calls[1:]]
     assert names == (
         ["net-list", "list"] if already_active else ["net-list", "net-start", "list", "start"]
@@ -997,30 +997,3 @@ def test_route_selection_refuses_ambiguous_uplinks(pilot, monkeypatch):
     routes.clear()
     with pytest.raises(common.InstallError, match="exactly one IPv4"):
         host.host_routes(pilot)
-
-
-@pytest.mark.parametrize(
-    ("name", "members", "accounts", "message"),
-    [
-        ("disk", [], [], "cannot be privileged"),
-        ("exclusive", ["other"], [], "must belong exclusively"),
-        (
-            "exclusive",
-            [],
-            [SimpleNamespace(pw_gid=302, pw_name="other")],
-            "must belong exclusively",
-        ),
-    ],
-)
-def test_runner_group_must_be_dedicated(pilot, monkeypatch, name, members, accounts, message):
-    monkeypatch.setattr(
-        common.grp,
-        "getgrnam",
-        lambda _name: SimpleNamespace(
-            gr_gid=302,
-            gr_mem=members,
-        ),
-    )
-    monkeypatch.setattr(common.pwd, "getpwall", lambda: accounts)
-    with pytest.raises(common.InstallError, match=message):
-        common.initialize_account(pilot.service_user, name, pilot.mount)

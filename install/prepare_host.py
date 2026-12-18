@@ -198,7 +198,7 @@ def install_firewall(config: Pilot, staging: Path, policy: str) -> None:
     command("install", "-d", "-m", "0755", str(path.parent), str(hook.parent), sudo=True)
     command("install", "-m", "0644", str(rules), str(path), sudo=True)
     command("install", "-m", "0755", str(Path(firewall.__file__).resolve()), str(hook), sudo=True)
-    command(str(hook), config.name, "prepare", "begin", "-", sudo=True)
+    command(str(hook), config.name, "validate", "begin", "-", sudo=True)
     # libvirt discovers hooks at daemon startup. Refresh only the active QEMU manager.
     active = command(
         "systemctl",
@@ -416,7 +416,7 @@ def main() -> int:
             command(
                 str(firewall.hook_path(config.name)),
                 config.name,
-                "prepare",
+                "validate",
                 "begin",
                 "-",
                 sudo=True,
@@ -443,6 +443,15 @@ def main() -> int:
             )
             if config.name not in running.splitlines():
                 command("virsh", "-c", "qemu:///system", "start", config.name, sudo=True)
+            else:
+                command(
+                    str(firewall.hook_path(config.name)),
+                    config.name,
+                    "prepare",
+                    "begin",
+                    "-",
+                    sudo=True,
+                )
         print(f"Guest SSH target: {config.admin}@{config.address}")
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

@@ -76,45 +76,34 @@ def require_ubuntu(*supported: str) -> None:
 
 
 def initialize_account(user: str, group: str, home: Path) -> None:
-    """Create the requested account or verify that an existing account is restricted."""
+    """Provision a new user and private group without adopting existing privileges."""
     try:
-        entry = grp.getgrnam(group)
+        grp.getgrnam(group)
     except KeyError:
-        command("groupadd", "--system", group, sudo=True)
-        entry = grp.getgrnam(group)
-    if entry.gr_gid == 0 or group in {"disk", "docker", "kvm", "libvirt", "sudo", "adm", "wheel"}:
-        raise InstallError("The runner group cannot be privileged.")
-    if set(entry.gr_mem) - {user} or any(
-        member.pw_gid == entry.gr_gid and member.pw_name != user for member in pwd.getpwall()
-    ):
-        raise InstallError("The runner group must belong exclusively to the runner.")
+        pass
+    else:
+        raise InstallError("The installer requires an unused runner group.")
     try:
-        account = pwd.getpwnam(user)
+        pwd.getpwnam(user)
     except KeyError:
-        command(
-            "useradd",
-            "--system",
-            "--gid",
-            group,
-            "--home-dir",
-            str(home),
-            "--shell",
-            "/usr/sbin/nologin",
-            "--no-create-home",
-            user,
-            sudo=True,
-        )
-        account = pwd.getpwnam(user)
-    if (
-        account.pw_uid == 0
-        or account.pw_gid != entry.gr_gid
-        or account.pw_dir != str(home)
-        or Path(account.pw_shell).name not in {"nologin", "false"}
-        or set(os.getgrouplist(user, entry.gr_gid)) != {entry.gr_gid}
-    ):
-        raise InstallError(
-            f"Existing account {user} does not match the dedicated service identity."
-        )
+        pass
+    else:
+        raise InstallError("The installer requires an unused runner account.")
+
+    command("groupadd", "--system", group, sudo=True)
+    command(
+        "useradd",
+        "--system",
+        "--gid",
+        group,
+        "--home-dir",
+        str(home),
+        "--shell",
+        "/usr/sbin/nologin",
+        "--no-create-home",
+        user,
+        sudo=True,
+    )
 
 
 def download(url: str, target: Path, expected: str | None = None) -> None:

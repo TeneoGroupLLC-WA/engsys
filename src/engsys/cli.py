@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import TextIO
 
 from . import mutation
-from .config import read_env, validate_runner
+from .config import read_env, validate_routing, validate_runner
 from .evidence import (
     EvidenceError,
     Identity,
@@ -146,7 +146,9 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
             check.add_argument("--parallel", type=int, default=1)
     config = commands.add_parser("config")
     config.add_argument("--env-file", type=Path)
-    config.add_argument("--example", action="store_true")
+    profile = config.add_mutually_exclusive_group()
+    profile.add_argument("--example", action="store_true")
+    profile.add_argument("--deployed", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -156,9 +158,14 @@ def execute(args: argparse.Namespace, root: Path) -> int:
     if args.check == "dependency-audit":
         return audit_dependencies(root)
     if args.check == "config":
-        checkout = Path(__file__).resolve().parents[2]
-        path = args.env_file or checkout / (".env.example" if args.example else ".env")
-        validate_runner(read_env(path, example=args.example))
+        if args.deployed:
+            if args.env_file:
+                raise EvidenceError("Deployed settings come from the job environment.")
+            validate_routing(dict(os.environ), deployed=True)
+        else:
+            checkout = Path(__file__).resolve().parents[2]
+            path = args.env_file or checkout / (".env.example" if args.example else ".env")
+            validate_runner(read_env(path, example=args.example))
         print("Runner settings: PASS")
         return 0
     if args.check == "secret-scan":
@@ -172,13 +179,12 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         return report_score("Coverage", coverage, COVERAGE_MIN, sys.stdout)
     if args.check == "mutation":
         args.report.unlink(missing_ok=True)
-    identity = mutation.check_identity(root, args.scope, args.base)
-    if args.check == "mutation":
+        identity = mutation.check_identity(root, args.scope, args.base)
         results = mutation.run(root, args.scope, args.base, args.shards, args.parallel, mutmut)
         score = mutation_result(results, identity, args.scope, args.base)
         write_json(args.report, results)
     else:
-        score = mutation_result(read_json(args.report), identity, args.scope, args.base)
+        score = mutation.score_report(root, read_json(args.report), args.scope, args.base)
     if args.scope != "full" and score.total == 0:
         print("Mutation: no eligible mutants in the verified change scope.")
         return 0
@@ -192,3 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     except (EvidenceError, ImportError, OSError, subprocess.CalledProcessError) as error:
         print(f"{args.check}: ERROR: {error}", file=sys.stderr)
         return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

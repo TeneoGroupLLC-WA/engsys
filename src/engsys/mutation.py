@@ -15,7 +15,16 @@ from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .evidence import MUTATION_STATES, EvidenceError, Identity, object_data, read_json
+from .evidence import (
+    MUTATION_STATES,
+    EvidenceError,
+    Identity,
+    Score,
+    count,
+    mutation_result,
+    object_data,
+    read_json,
+)
 from .scope import SOURCE_DIRS, changed_sources
 from .workspace import checkout_identity, git, snapshot, snapshot_commit
 
@@ -172,11 +181,40 @@ def merge(plan: Plan, reports: list[Fragment]) -> dict[str, object]:
         "revision": plan.revision,
         "toolchain": plan.toolchain,
         "plan": digest,
+        "shards": len(plan.shards),
         "findings": dict(sorted(findings.items())),
         "total": counts.total(),
         "skipped": 0,
         "check_was_interrupted_by_user": 0,
     }
+
+
+def verify_report(report: dict[str, object], plan: Plan) -> Score:
+    score = mutation_result(report, plan.identity, plan.scope, plan.base)
+    eligible = {name for shard in plan.shards for name in shard}
+    if (
+        report.get("plan") != plan.digest()
+        or count(report, "shards") != len(plan.shards)
+        or score.total != len(eligible)
+    ):
+        raise EvidenceError("Mutation evidence does not match the recomputed plan.")
+    findings = object_data(report.get("findings"))
+    if not findings.keys() <= eligible:
+        raise EvidenceError("Mutation evidence includes an unplanned finding.")
+    remaining = MUTATION_STATES[1:]
+    if any(status not in remaining for status in findings.values()):
+        raise EvidenceError("Mutation evidence includes an invalid finding status.")
+    counts = Counter(findings.values())
+    if any(count(report, key) != counts[key] for key in remaining):
+        raise EvidenceError("Mutation findings do not match the reported counts.")
+    return score
+
+
+def score_report(root: Path, report: dict[str, object], scope: str, base: str | None) -> Score:
+    # The partition caps at the eligible population, so effective shard count reproduces it.
+    with TemporaryDirectory(prefix="engsys-verify-mutation-") as directory:
+        plan = make_plan(root, Path(directory), scope, base, max(1, count(report, "shards")))
+    return verify_report(report, plan)
 
 
 def run_shard(source: Path, plan: Plan, index: int, invoke: Invoke) -> Fragment:
@@ -202,4 +240,6 @@ def run(
                 workers.submit(run_shard, workspace, plan, index, invoke)
                 for index in range(len(plan.shards))
             ]
-            return merge(plan, [future.result() for future in futures])
+            report = merge(plan, [future.result() for future in futures])
+            verify_report(report, plan)
+            return report

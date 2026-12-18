@@ -1,8 +1,9 @@
 import os
+from pathlib import Path
 
 import pytest
 
-from engsys.config import parse_env, read_env, validate_runner
+from engsys.config import parse_env, read_env, validate_routing, validate_runner
 from engsys.evidence import EvidenceError
 
 VALID = (
@@ -83,7 +84,7 @@ def test_bad_path_and_special_file(tmp_path):
         ("ENGSYS_MUTATION_SHARDS", "0", "positive integer"),
         ("ENGSYS_RUNNER_LABEL", "self-hosted", "dedicated runner label"),
         ("ENGSYS_RUNNER_SLOTS", "0", "positive integer for ENGSYS_RUNNER_SLOTS"),
-        ("ENGSYS_MUTATION_SHARDS_PER_RUNNER", "bad", "positive integer"),
+        ("ENGSYS_MUTATION_SHARDS_PER_RUNNER", "bad", "integer from 1 to 4"),
         ("ENGSYS_GITHUB_REPOSITORY", "no-owner", "invalid ENGSYS_GITHUB_REPOSITORY"),
         ("ENGSYS_SSH_USER", "--bad", "invalid ENGSYS_SSH_USER"),
         ("ENGSYS_SSH_HOST", "https://site", "invalid ENGSYS_SSH_HOST"),
@@ -99,9 +100,51 @@ def test_validate_runner_config_accepts_documented_fields():
 
 
 def test_shard_count_must_cover_parallelism():
-    values = parse_env(VALID) | {"ENGSYS_MUTATION_SHARDS_PER_RUNNER": "10"}
+    values = parse_env(VALID) | {"ENGSYS_MUTATION_SHARDS_PER_RUNNER": "4"}
     validate_runner(values)
     validate_runner(values | {"ENGSYS_MUTATION_SHARDS": "11"})
-    for invalid in ("9", "1"):
+    for invalid in ("3", "1"):
         with pytest.raises(EvidenceError, match="at least the parallelism"):
             validate_runner(values | {"ENGSYS_MUTATION_SHARDS": invalid})
+
+
+def test_refuses_symlink_substitution_after_resolving_the_path(tmp_path, monkeypatch):
+    expected = tmp_path / "config.env"
+    expected.write_text(VALID)
+    expected.chmod(0o600)
+    alias = tmp_path / "substitution"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    resolve = Path.resolve
+
+    def substituted(path, *args, **kwargs):
+        if path == expected:
+            return alias / expected.name
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", substituted)
+    with pytest.raises(EvidenceError, match="Could not read"):
+        read_env(expected)
+
+
+@pytest.mark.parametrize(
+    ("routing", "message"),
+    [
+        ({"GITHUB_REF": "refs/heads/Main"}, "exact default branch"),
+        ({"GITHUB_REF": "refs/tags/main"}, "exact default branch"),
+        ({"ENGSYS_DEFAULT_BRANCH": ""}, "exact default branch"),
+        ({"ENGSYS_RUNNER_LABEL": "engsys-"}, "dedicated runner label"),
+        ({"ENGSYS_MUTATION_SHARDS_PER_RUNNER": "5"}, "integer from 1 to 4"),
+        ({"ENGSYS_MUTATION_SHARDS": "3"}, "at least the parallelism"),
+    ],
+)
+def test_deployed_values_are_checked_without_a_config_file(routing, message):
+    valid = {
+        "GITHUB_REF": "refs/heads/main",
+        "ENGSYS_DEFAULT_BRANCH": "main",
+        "ENGSYS_RUNNER_LABEL": "engsys-build",
+        "ENGSYS_MUTATION_SHARDS_PER_RUNNER": "4",
+        "ENGSYS_MUTATION_SHARDS": "4",
+    }
+    validate_routing(valid, deployed=True)
+    with pytest.raises(EvidenceError, match=message):
+        validate_routing(valid | routing, deployed=True)
