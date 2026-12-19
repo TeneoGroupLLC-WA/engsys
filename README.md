@@ -1,6 +1,6 @@
 # engsys
 
-`engsys` defines a CI/CD standard for new and existing projects using self-hosted GitHub Actions runners. GitHub coordinates jobs and displays separate results for lint, unit tests, coverage, validation, security, mutation, and builds. An isolated Linux guest runs eligible jobs under a dedicated identity.
+`engsys` defines a CI/CD standard for new and existing projects using self-hosted GitHub Actions runners. GitHub coordinates jobs and displays separate results for lint, unit tests, coverage, validation, security, mutation, and builds. The pilot design runs an Actions listener directly on Ubuntu under a dedicated Linux UID and GID.
 
 The first implementation runs the Python quality checks locally and supplies a manual pilot workflow for a self-hosted Linux runner. The rollout starts with one private pilot, then adds projects one at a time. Standalone AI code review is a later addition.
 
@@ -24,11 +24,11 @@ uv run --locked engsys mutation --report .engsys/mutation.json
 
 Run unit tests before coverage to create fresh evidence. The thresholds are 90% line coverage and 85% mutation score. A full mutation run works on a copy of the source checkout. For a committed diff, run `engsys mutation --scope functions --base <full-base-sha> --report .engsys/mutation.json`. Use `--scope files` for the whole-changed-file backstop. Use the same scope and base with `mutation-score` to recompute the plan before reading a saved report. `--shards` and `--parallel` default to one.
 
-The manual `Pilot CI` workflow runs the same commands as separately named checks. Two lightweight GitHub-hosted jobs validate routing and report the aggregate `CI gate`. The work jobs run on the self-hosted guest. Hosted jobs draw from the included GitHub Actions allowance in private repositories. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before dispatching it from the reviewed default branch. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER` as an Actions variable to control concurrent shards inside the mutation job. If you set a separate `ENGSYS_MUTATION_SHARDS` count, keep it at least as high as that concurrency limit. Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. The first manual dispatch follows merge to the reviewed default branch.
+The manual `Pilot CI` workflow runs the same commands as separately named checks. Two lightweight GitHub-hosted jobs validate routing and report the aggregate `CI gate`. The work jobs run on the self-hosted runner. Hosted jobs draw from the included GitHub Actions allowance in private repositories. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before dispatching it from the reviewed default branch. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER` as an Actions variable to control concurrent shards inside the mutation job. If you set a separate `ENGSYS_MUTATION_SHARDS` count, keep it at least as high as that concurrency limit. Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. The first manual dispatch follows merge to the reviewed default branch.
 
 ## Install the pilot runner
 
-Use the [installation runbook](docs/installation.md) to provision a dedicated guest and register one private repository runner. The host and guest installers default to a read-only preview.
+The [host installation design](docs/installation.md) specifies the pilot service, its workspace, and the verification required before registration. The replacement host installer is follow-up work. The existing installer entry points are for the earlier nested-guest design.
 
 ## Project documents
 

@@ -7,7 +7,7 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | Setting | Purpose |
 | --- | --- |
 | `ENGSYS_SSH_HOST`, `ENGSYS_SSH_USER`, `ENGSYS_SSH_PORT` | Management endpoint and SSH identity, separate from the runtime account. |
-| `ENGSYS_RUNNER_USER`, `ENGSYS_RUNNER_GROUP` | Unprivileged OS identity for the runner service. |
+| `ENGSYS_RUNNER_USER`, `ENGSYS_RUNNER_GROUP` | Configured non-login account and private primary group. Use a distinct UID and GID for each owner. |
 | `ENGSYS_RUNNER_NAME`, `ENGSYS_RUNNER_WORKSPACE` | Deployment-assigned registration name and working directory when supplied. |
 | `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` | GitHub scheduler label and optional access-controlled runner group. |
 | `ENGSYS_GITHUB_REPOSITORY` | Repository used for the initial repo-scoped registration. Keep the full enrollment inventory in the private deployment workspace. |
@@ -16,9 +16,13 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | `ENGSYS_DEPLOY_ENABLED`, `ENGSYS_DEPLOY_SOURCE_BRANCH`, `ENGSYS_DEPLOY_TARGET_BRANCH` | Enable pull deployment and select the protected promotion source and destination. |
 | `ENGSYS_PROMOTION_APP_ID`, `ENGSYS_PROMOTION_APP_KEY_FILE` | Separate App identity and protected key path for the service-owned promotion entry point. |
 | `ENGSYS_DEPLOY_USER`, `ENGSYS_DEPLOY_GROUP`, `ENGSYS_DEPLOY_WORKSPACE`, `ENGSYS_DEPLOY_CONTAINER_SERVICE` | Separate deployment identity, workspace, and container service. Keep deployment and promotion credential references in the operator's private inventory. |
-| `ENGSYS_RUNNER_SLOTS`, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Upper bounds for active Actions jobs and parallel mutation shard processes per job. Start with one of each and tune against measured capacity. If `ENGSYS_MUTATION_SHARDS` is set separately, it must be at least the parallelism limit. |
+| `ENGSYS_RUNNER_SLOTS`, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Upper bounds for enabled runner services and concurrent mutation shard workers per job. Begin with one active service and configure up to four shards. If `ENGSYS_MUTATION_SHARDS` is set separately, it must be at least the parallelism limit. The operator enables services within the slot budget. |
 | `ENGSYS_METRICS_TEXTFILE_DIR` | Optional operator-provisioned directory read by the existing Prometheus exporter. |
 | `ENGSYS_LOG_RETENTION_DAYS`, `ENGSYS_LOG_MAX_BYTES`, `ENGSYS_LOG_BACKUP_COUNT` | Deployment retention preferences for applicable logs. Apply equivalent limits to runtime-owned logs and hosted artifacts using their native settings. |
+
+### Host runner settings
+
+Keep one private configuration per owner and registration. The host installer design uses the verified data mount, independently recorded filesystem UUID, GitHub owner, registration scope, configured runner name, Linux identity, and resource limits. Derive the runner directory from the mount, a normalized GitHub owner, and the runner name. Validate the owner, repository, and label against the intended registration scope before supplying a token. The current example's `ENGSYS_GUEST_*` settings belong to the superseded nested-guest installer. See the [host installation design](installation.md).
 
 ### Workflow routing
 

@@ -1,86 +1,45 @@
-# Install the pilot runner
+# Host runner installation design
 
-The pilot provisions one isolated Ubuntu 24.04 guest and registers one repository-scoped Actions runner inside it. Run the installers from a normal operator login with sudo access. Use an Ubuntu 24.04 or 26.04 x86-64 host with nested KVM, libvirt, and the IPv4 and IPv6 legacy netfilter backends. The pilot guard operates alongside host nftables and leaves the host firewall configuration in place. The host installer probes `/dev/kvm` before creating the guest. Give the guest a dedicated private IPv4 subnet and a planned maintenance window. Choose a dedicated service username and group on both machines. [Ubuntu virtualization guide](https://ubuntu.com/server/docs/how-to/virtualisation/virtual-machine-manager/)
+The pilot will register one private repository on the existing Ubuntu host. An operator runs the Python installer and supplies sudo only for host provisioning. The runner then listens as a direct `systemd` service under its dedicated Linux UID and primary GID.
 
-## Configure the site
+The current `install.prepare_host` and `install.install_runner` entry points implement the superseded nested-guest design. Use this page as the acceptance contract for the replacement host installer. The installer change will retire the guest provisioning path before live provisioning begins.
 
-Copy [.env.example](../.env.example) to a Git-ignored `.env` at the clone root, or point that file at an owner-only site configuration. Add the installer keys listed below. Pass the resulting file explicitly so the host and guest use the same approved values. Use plain `KEY=value` entries and keep credentials out of the file. Both installers require a regular owner-only config file, such as mode `0600`, and accept an owner-owned link to an owner-only target.
+## Prepare the dedicated storage
 
-| Setting | Example |
-| --- | --- |
-| `ENGSYS_DATA_MOUNT` | `/srv/example-ci` |
-| `ENGSYS_GUEST_NAME` | `example-ci` |
-| `ENGSYS_GUEST_ADMIN` | `example-admin` |
-| `ENGSYS_GUEST_SUBNET` | `10.99.0.0/24` |
-| `ENGSYS_GUEST_DISK_GIB` | `56` |
-| `ENGSYS_GUEST_MEMORY_MIB` | `3072` |
-| `ENGSYS_GUEST_VCPUS` | `4` |
-| `ENGSYS_GUEST_RUNNER_HOME` | `/var/lib/example-ci` |
-| `ENGSYS_RUNNER_NAME` | `example-pilot-runner` |
-| `ENGSYS_LOG_RETENTION_DAYS` | `7` |
-| `ENGSYS_LOG_MAX_BYTES` | `10485760` |
-| `ENGSYS_LOG_BACKUP_COUNT` | `5` |
+Mount the ext4 data disk by filesystem UUID under `/srv`. The operator records the UUID independently for installation and restart validation. The disk root and the owner and runner parent directories are operator-controlled. Keep operator checkouts and private configuration outside the runner tree.
 
-Use a separate writable ext4 block device at the configured mount under `/srv`. Mount it by filesystem UUID and record that UUID independently. The filesystem root must be owned by root, without group or other write access. An expanding 128 GiB virtual disk gives a 56 GiB guest room for image preparation and future growth. The installer checks the selected filesystem and free space. Provisioning and partitioning the disk are operator tasks.
-
-## Prepare the pilot host
-
-From the clone root, run the read-only preview first. Then use the operator-approved disk UUID and an OpenSSH public key for the guest login.
+The expected layout uses the lowercase GitHub owner and a configured runner name. This example shows the files inside the first runner and the placement of later owners.
 
 ```text
-PYTHONPATH=src python3 -m install.prepare_host --env-file .env
-PYTHONPATH=src python3 -m install.prepare_host --env-file .env --apply --disk-uuid <uuid> --ssh-public-key <public-key>
+/srv/example-ci/runners/
+├── example-org/
+│   └── pilot/
+│       ├── _work/
+│       │   └── example-project/
+│       │       └── example-project/
+│       └── _diag/
+├── example-person/
+│   └── personal-project/
+└── other-example-org/
+    └── org-ci/
 ```
 
-The installer verifies the signed Ubuntu image, provisions libvirt NAT, and installs a root-owned QEMU hook and per-guest policy under `/etc/engsys`. Before bringing up the network, it invokes the hook as root to validate its ownership and executable bit and pass the complete IPv4 and IPv6 restore payloads, including the jump rules, to both legacy backends with `--test`. Either failure stops provisioning. Libvirt applies both policies on guest start or reconnect. Each restore transaction places one engsys jump before the existing rules without replacing them. The installer refreshes the active libvirt QEMU manager so it discovers the hook. The guard uses legacy netfilter to remain in force across nftables reloads. If the reload also removes libvirt's NAT rules, restore connectivity through libvirt and verify it before enrolling.
+Create only the pilot directory initially. The installer stages program files and registration state under the runner directory, and GitHub Actions manages checkouts inside `_work`. Restrict each runner directory to its service identity and operators. Give the runner write access to work and diagnostic paths only. Keep separately owned directories for later runners. [GitHub workspace variable](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables)
 
-The guard allows outbound HTTP(S) over the selected uplink to public IPv4 destinations outside the deny policy. It denies private ranges and other host routes captured at provisioning. The guest guard returns eligible DHCP, DNS, host-initiated SSH responses, and public web traffic to the host chains for a final decision. Revalidate the deny policy before adding routes to private services that use public IPv4 space. Existing host rules can still block eligible traffic. Stop the guest before a legacy ruleset flush or replacement, then use guarded resume. Continuous legacy-rule integrity monitoring is follow-on work. [Libvirt hooks](https://libvirt.org/hooks.html)
+## Provision and register the pilot
 
-Keep VM and network autostart disabled during the pilot. Verify the mount, then use the guarded resume mode to check the saved network policy against current routes before bringing the guest online.
+1. **Preview.** Read the owner-only settings file and show the runner name, repository, paths, identity, and resource limits. Verify the mount, UUID, available storage, and the proposed UID and GID. Refuse symlinks, unexpected ownership, and storage paths outside the validated mount. An existing identity can be reused when the installer has a root-owned record and the configured UID, GID, home, and group membership still match. Inspect GitHub for a registration already using the intended label. If replacing a registration, drain it, retain bounded diagnostics, and confirm its removal before creating the replacement.
+2. **Install.** Verify pinned runner and scan-tool releases and install under the validated runner directory. Create a non-login account with a private primary group. Install a root-owned unit with `RequiresMountsFor=` and a startup UUID check. A missing or different mount leaves the listener offline. Apply CPU, memory, task, and log limits, and configure the free-space reserve. Verify the service's read and write boundaries and network access before enrollment. [systemd unit dependencies](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
+3. **Register.** Prompt the operator for a short-lived registration token from the selected private repository. Deliver it through the configurator's protected input, keeping it out of arguments, history, and logs. Register the dedicated label and disable automatic binary updates for the checksum-pinned package. Keep GitHub App keys, operator SSH keys, and deployment credentials outside the service's accessible paths. Reconcile any interrupted registration before retrying. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
+4. **Start and smoke-test.** Confirm the runner is online and its label exactly matches `ENGSYS_RUNNER_LABEL` in GitHub. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER=4` for the pilot. Dispatch the reviewed default-branch workflow. Verify the exact checkout SHA, distinct check results, the hosted aggregate gate, and at most four active mutation shard workers within the single active job. Require `CI gate` only after [PR routing](technical-design.md#repository-and-workflow-contracts) and the smoke tests are verified.
 
-```text
-PYTHONPATH=src python3 -m install.prepare_host --env-file .env --resume --disk-uuid <uuid>
-```
+## Verify before expanding
 
-On a first install the service account and group names must be available. On retry, the installer can reuse the exact identity from its root-owned record under `/etc/engsys/identities` if the account still has the same IDs, home, non-login shell, and private primary group. A partial, unrecorded, or changed identity requires operator inspection.
+- Confirm the effective UID:GID, that the service can write its own work area, and that it cannot read fixture credentials or other owners' workspace fixtures. Check that the account lacks administrative and container-daemon access.
+- From the service's execution context, verify access to GitHub and approved dependency and artifact endpoints. Verify that host management and private-service test fixtures are unreachable. After a service restart and a planned host reboot, verify mount and network-policy validation precede listener startup.
+- Verify child process cleanup after a successful job and after cancellation. Drain and restart the listener and confirm a fresh checkout and report on rerun. Exercise queueing while the listener is busy or offline. Rehearse the missing-mount startup failure during planned maintenance or in an equivalent fixture.
+- Exercise reinstallation and diagnostic expiry with symlink fixtures in runner-writable directories. Confirm the registration token is absent from installer and service logs.
+- Verify log limits, Prometheus observations, and CPU, RAM, disk, and swap headroom before adding another owner. Follow the [operations contract](operations.md) for service and diagnostic retention.
+- Verify credential refresh with the pinned runner's filesystem policy. Check runner releases weekly, drain the listener, and install a checksum-verified update within 30 days of a new release or sooner when GitHub requires it. Exercise the upgrade-required failure and verify the service and runner registration after an update. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
 
-If provisioning stops after creating resources, inspect the guest directory, `virsh list --all`, and `virsh net-list --all` before retrying. Use `--resume` after complete provisioning. For a partial install, inventory the guest disk, owned libvirt objects, installed hook, policy file, and legacy chains before cleanup. Leave any unrelated firewall or VM state in place. If runner registration succeeded before service setup failed, inspect the local runner home and remove its stale GitHub registration before a fresh install.
-
-## Verify isolation before registration
-
-1. On the host, review the legacy rules and check that the guest received its planned lease. Use the configured guest name as the libvirt network name.
-
-   ```text
-   sudo iptables-legacy -S INPUT
-   sudo iptables-legacy -S FORWARD
-   sudo virsh -c qemu:///system net-dhcp-leases <guest-name>
-   ```
-
-   SSH into the guest and verify its assigned IPv4 address, DNS resolution, and outbound HTTPS. Check that a host management service and a private network fixture are unreachable. If a host policy drops eligible traffic, have the host operator review the specific DHCP, DNS, or forwarding rule before proceeding.
-
-   ```text
-   ip -4 -brief address
-   getent ahostsv4 github.com
-   curl --fail --silent --show-error --head https://github.com/
-   ```
-
-2. In the isolated pilot test window, repeat the checks across a host nftables reload and a host reboot. Verify the guest stays isolated even if the reload temporarily interrupts NAT. Use the guarded resume command after reboot.
-3. In a disposable guest test, simulate an unreadable policy and verify that libvirt refuses a cold start and shuts down the guest on a failed daemon reconnect. Restore the policy and repeat the connectivity checks before registration.
-
-## Register one runner in the guest
-
-Copy the `install` and `src` directories and the Git-ignored site configuration to the guest through the SSH target reported by the host installer. Use the unprivileged guest operator's interactive login. Keep the copied config owner-readable.
-
-```text
-cloud-init status --wait
-PYTHONPATH=src python3 -m install.install_runner --env-file .env
-PYTHONPATH=src python3 -m install.install_runner --env-file .env --apply
-```
-
-Create a short-lived token through the intended repository's runner settings when prompted. The installer verifies runner and Gitleaks release checksums, registers only the configured custom label, disables runner self-updates, and makes the installed package and registration files root-owned and read-only to the runner. Jobs can write the work and diagnostics directories. The listener and jobs share an identity, so trusted job code can read runner-local registration state. Keep higher-privilege credentials out of the guest. The pinned listener can log a failed in-place credential or settings migration with this read-only layout. If GitHub requires a registration refresh, drain and re-register the guest through the operator flow. The installer configures service journal and diagnostic retention. Read the service log with `journalctl --namespace=engsys -u engsys-runner.service`. Check that the expected runner label appears online. Verify that the repository Actions variable `ENGSYS_RUNNER_LABEL` exactly matches that dedicated `engsys-` label. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER` to the configured pilot limit.
-
-Merge the reviewed pilot PR so GitHub has the workflow on the default branch. Then dispatch the workflow from that branch and verify separate checks, one active job, and the expected shard cap. Verify the hosted `Deployed configuration` and `CI gate` results. Require only `CI gate` once the default-branch smoke and the separate PR routing path described in the [technical design](technical-design.md#repository-and-workflow-contracts) both work. Keep the persistent registration within the trusted repository. Where available, apply runner group restrictions to the approved workflow ref before enrolling other writers. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
-
-Check for runner releases weekly. Drain the runner and rebuild the guest with an updated checksum-verified pin within 30 days of a new available release, or sooner when GitHub requires a security update. Check the repository's runner release schedule before an upgrade and recheck isolation and registration after rebuild. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
-
-See [runner architecture](architecture.md) for enrollment and isolation boundaries and [operations](operations.md) for what to observe during the pilot.
+Add each owner one at a time after the pilot passes. Select repository versus organization registration using the [architecture](architecture.md#decision-4--design-for-one-host-going-offline), and confirm all repositories assigned to an organization runner share the approved trust boundary.
