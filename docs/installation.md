@@ -2,7 +2,7 @@
 
 The pilot will register one private repository on the existing Ubuntu host. An operator runs the Python installer and supplies sudo only for host provisioning. The runner then listens as a direct `systemd` service under its dedicated Linux UID and primary GID.
 
-The current `install.prepare_host` and `install.install_runner` entry points implement the superseded nested-guest design. Use this page as the acceptance contract for the replacement host installer. The installer change will retire the guest provisioning path before live provisioning begins.
+The current `install.prepare_host` and `install.install_runner` entry points implement the superseded nested-guest design. Use this page as the acceptance contract for the replacement host installer. As part of that change, retire the guest provisioning path and replace the legacy `ENGSYS_GUEST_*` entries in `.env.example`. Verify `Config template` against the new host settings before live provisioning begins.
 
 ## Prepare the dedicated storage
 
@@ -35,8 +35,8 @@ Create only the pilot directory initially. The installer stages program files an
 
 ## Verify before expanding
 
-- Confirm the effective UID:GID, that the service can write its own work area, and that it cannot read fixture credentials or other owners' workspace fixtures. Check that the account lacks administrative and container-daemon access.
-- From the service's execution context, verify access to GitHub and approved dependency and artifact endpoints. Verify that host management and private-service test fixtures are unreachable. After a service restart and a planned host reboot, verify mount and network-policy validation precede listener startup.
+- Confirm the effective UID:GID and that the service can write its own work, temp, and diagnostics. From inside the actual unit, try to read synthetic world-readable files planted in an operator home and host `/tmp`, and verify both reads fail. Verify that a harmless process owned by another UID has an unreadable command line. Check that the runner cannot read fixture credentials or other owners' workspace fixtures, write to a host fixture outside its runtime paths, or access container-daemon and administrative interfaces.
+- From the service context, verify GitHub and dependency HTTPS, DNS through the configured resolver, and denial of other loopback services, private destinations, unapproved public ports, and unauthorized operations on host abstract sockets. Verify another OS account retains its prior network access. After a service restart and a planned host reboot, confirm that mount and network-policy validation precede listener startup. In a controlled maintenance check, verify the runner policy survives routine firewall and container-service reloads. Exercise policy-loss detection and listener shutdown in a disposable fixture.
 - Verify child process cleanup after a successful job and after cancellation. Drain and restart the listener and confirm a fresh checkout and report on rerun. Exercise queueing while the listener is busy or offline. Rehearse the missing-mount startup failure during planned maintenance or in an equivalent fixture.
 - Exercise reinstallation and diagnostic expiry with symlink fixtures in runner-writable directories. Confirm the registration token is absent from installer and service logs.
 - Verify log limits, Prometheus observations, and CPU, RAM, disk, and swap headroom before adding another owner. Follow the [operations contract](operations.md) for service and diagnostic retention.
