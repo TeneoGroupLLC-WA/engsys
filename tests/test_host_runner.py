@@ -1,0 +1,1179 @@
+import hashlib
+import io
+import json
+import os
+import stat
+import tarfile
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from engsys.host_config import host_settings
+from install import install_runner as runner
+from install import runtime, units
+from install.install_common import InstallError
+
+
+@pytest.fixture
+def values():
+    return {
+        "ENGSYS_DATA_MOUNT": "/srv/example-ci",
+        "ENGSYS_DATA_UUID": "01234567-ABCD-4321-8134-987654321ABC",
+        "ENGSYS_GITHUB_REPOSITORY": "Example-Org/example-project",
+        "ENGSYS_RUNNER_NAME": "pilot",
+        "ENGSYS_RUNNER_USER": "ci-runner",
+        "ENGSYS_RUNNER_GROUP": "ci-group",
+        "ENGSYS_RUNNER_LABEL": "engsys-example-ci",
+        "ENGSYS_DNS_RESOLVER": "127.0.0.53",
+    }
+
+
+@pytest.fixture
+def spec(values, tmp_path):
+    return replace(host_settings(values), mount=tmp_path / "disk")
+
+
+@pytest.fixture
+def service(spec):
+    return runtime.Runtime(
+        str(spec.mount),
+        spec.uuid,
+        str(spec.home),
+        "engsys_abc123",
+        "engsys-example.service",
+        100,
+        2,
+        500,
+        spec.user,
+        spec.group,
+        os.getuid(),
+        250,
+    )
+
+
+def test_host_settings_define_distinct_owner_storage_and_limits(values):
+    values["ENGSYS_PRIVATE_NETWORKS"] = "10.2.0.0/16,2001:db8:1234::/48"
+    conf = host_settings(values)
+    assert conf.owner == "example-org"
+    assert conf.home == Path("/srv/example-ci/runners/example-org/pilot")
+    assert conf.unit == "engsys-example-org"
+    assert conf.uuid == "01234567-abcd-4321-8134-987654321abc"
+    assert conf.denied_networks == ("10.2.0.0/16", "2001:db8:1234::/48")
+    assert (conf.memory_high, conf.memory_max, conf.free_bytes) == (
+        3221225472,
+        4294967296,
+        8589934592,
+    )
+    assert (conf.days, conf.log_bytes, conf.log_backups) == (7, 10485760, 5)
+
+
+@pytest.mark.parametrize(
+    ("key", "bad", "message"),
+    [
+        ("ENGSYS_RUNNER_NAME", "A" * 64, "RUNNER_NAME"),
+        ("ENGSYS_RUNNER_NAME", "foo bar", "RUNNER_NAME"),
+        ("ENGSYS_GITHUB_REPOSITORY", "example/..", "repository name"),
+        ("ENGSYS_GITHUB_REPOSITORY", "ab../repo", "GITHUB_REPOSITORY"),
+        ("ENGSYS_RUNNER_USER", "root", "non-root"),
+        ("ENGSYS_RUNNER_GROUP", "root", "non-root"),
+        ("ENGSYS_RUNNER_LABEL", "ordinary", "dedicated runner label"),
+        ("ENGSYS_DATA_MOUNT", "/srv/example/../other", "DATA_MOUNT"),
+        ("ENGSYS_DATA_UUID", "bad", "DATA_UUID"),
+        ("ENGSYS_DNS_RESOLVER", "224.0.0.1", "DNS resolver"),
+        ("ENGSYS_DNS_RESOLVER", "::", "DNS resolver"),
+        ("ENGSYS_DNS_RESOLVER", "fe80::1%eth0", "DNS resolver"),
+        ("ENGSYS_PRIVATE_NETWORKS", "not-a-network", "private networks"),
+        ("ENGSYS_MEMORY_MAX_BYTES", "2147483648", "MemoryHigh"),
+        ("ENGSYS_LOG_RETENTION_DAYS", "0", "LOG_RETENTION_DAYS"),
+    ],
+)
+def test_host_settings_reject_unsafe_syntax(values, key, bad, message):
+    values[key] = bad
+    with pytest.raises(InstallError, match=message):
+        host_settings(values)
+
+
+def test_units_render_sandbox_dependency_and_reserved_outputs(spec):
+    data = Path("/etc/engsys/runners/example-org")
+    files = units.files(replace(spec, log_bytes=(1 << 20) + 1), data)
+    assert set(files) == {
+        "engsys-example-org.service",
+        "engsys-example-org-egress.service",
+        "engsys-example-org-watch.service",
+        "engsys-example-org-watch.timer",
+        "retention.conf",
+        "reserve.sh",
+    }
+    service = files["engsys-example-org.service"]
+    expected = {
+        "User=ci-runner",
+        "Group=ci-group",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "ProtectProc=invisible",
+        "ProcSubset=pid",
+        "ProtectSystem=strict",
+        "PrivateDevices=yes",
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=",
+        "RestrictSUIDSGID=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "RestrictNamespaces=yes",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "SystemCallArchitectures=native",
+        "UMask=0077",
+        "MemoryHigh=3221225472",
+        "MemoryMax=4294967296",
+        "TasksMax=256",
+        "Restart=on-failure",
+        "KillMode=mixed",
+        "TimeoutStopSec=90s",
+        "Environment=RUNNER_LOGSIZE=2",
+        "Environment=WORKER_LOGSIZE=2",
+        "Environment=RUNNER_LOGRETENTION=7",
+        "Environment=WORKER_LOGRETENTION=7",
+        "LogNamespace=engsys-example-org",
+        f"RequiresMountsFor={spec.mount}",
+        f"ConditionPathExists={data}/registered",
+        "Requires=engsys-example-org-egress.service engsys-example-org-watch.timer",
+        f"ExecStart={spec.home}/bin/runsvc.sh",
+        f"ExecStartPre=+/usr/bin/python3 -I {data}/runtime.py verify {data}/runtime.json",
+        f"ReadWritePaths={spec.home}/_work {spec.home}/_diag {spec.home}/_temp",
+        f"WorkingDirectory={spec.home}",
+        f"Environment=PATH={data}:/usr/local/bin:/usr/bin:/bin",
+        f"Environment=HOME={spec.home}/_work/_home",
+        f"Environment=TMPDIR={spec.home}/_temp",
+        f"Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED={data}/reserve.sh",
+    }
+    assert expected <= set(service.splitlines())
+    assert files["retention.conf"] == (
+        "[Journal]\nSystemMaxUse=6291462\nRuntimeMaxUse=6291462\nMaxRetentionSec=7day\n"
+    )
+    assert files["reserve.sh"] == (
+        f"#!/bin/sh\nexec /usr/bin/python3 -I {data}/runtime.py reserve {data}/runtime.json\n"
+    )
+    assert "RemainAfterExit=yes" in files["engsys-example-org-egress.service"]
+    assert "After=nftables.service" in files["engsys-example-org-egress.service"]
+    assert "OnUnitActiveSec=15s" in files["engsys-example-org-watch.timer"]
+    assert (
+        f"{data}/runtime.py watch {data}/runtime.json" in files["engsys-example-org-watch.service"]
+    )
+
+
+def test_root_paths_refuse_links_and_non_root_state(tmp_path, monkeypatch):
+    missing = tmp_path / "new"
+    runner.check_root(missing)
+    with pytest.raises(FileNotFoundError):
+        runner.check_root(missing, must_exist=True)
+    link = tmp_path / "link"
+    link.symlink_to(missing)
+    with pytest.raises(InstallError, match="root-owned directory"):
+        runner.check_root(link)
+    for uid, mode in [(1, 0o755), (0, 0o775), (0, 0o757)]:
+        monkeypatch.setattr(
+            Path,
+            "lstat",
+            lambda _, uid=uid, mode=mode: SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | mode),
+        )
+        with pytest.raises(InstallError, match="root-owned directory"):
+            runner.check_root(missing)
+
+
+def test_storage_checks_configured_mount_and_parent_paths(spec, tmp_path, monkeypatch):
+    spec.mount.mkdir()
+    checks = []
+    monkeypatch.setattr(runner, "check_root", lambda path: checks.append(path))
+    monkeypatch.setattr(runtime, "mount_check", lambda *args: checks.append(args))
+    monkeypatch.setattr(
+        shutil := runner.shutil, "disk_usage", lambda _: SimpleNamespace(free=spec.free_bytes)
+    )
+    data = tmp_path / "control"
+    runner.check_storage(spec, data)
+    assert checks == [
+        (spec.mount, spec.uuid),
+        spec.mount / "runners",
+        spec.home.parent,
+        spec.home,
+        runner.CONTROL.parent,
+        runner.CONTROL,
+        data,
+    ]
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=spec.free_bytes - 1))
+    with pytest.raises(InstallError, match="reserve"):
+        runner.check_storage(spec, data)
+    link = tmp_path / "link"
+    link.symlink_to(spec.mount)
+    with pytest.raises(InstallError, match="canonical"):
+        runner.check_storage(replace(spec, mount=link), data)
+
+
+@pytest.mark.parametrize(
+    ("changes", "mode", "uid", "device", "failure"),
+    [
+        ({}, 0o755, 0, 400, False),
+        ({"target": "/other"}, 0o755, 0, 400, True),
+        ({"fstype": "xfs"}, 0o755, 0, 400, True),
+        ({"options": "ro,nodev"}, 0o755, 0, 400, True),
+        ({"uuid": None}, 0o755, 0, 400, True),
+        ({}, 0o775, 0, 400, True),
+        ({}, 0o757, 0, 400, True),
+        ({}, 0o755, 1, 400, True),
+        ({}, 0o755, 0, 1, True),
+    ],
+)
+def test_mount_verifies_uuid_filesystem_and_root_boundary(
+    spec,
+    monkeypatch,
+    changes,
+    mode,
+    uid,
+    device,
+    failure,
+):
+    info = {"target": str(spec.mount), "uuid": spec.uuid, "fstype": "ext4", "options": "rw,nosuid"}
+
+    def output(*args):
+        assert args == (
+            "/usr/bin/findmnt",
+            "--json",
+            "--mountpoint",
+            str(spec.mount),
+            "--output",
+            "TARGET,FSTYPE,OPTIONS,UUID",
+        )
+        return json.dumps({"filesystems": [info | changes]})
+
+    monkeypatch.setattr(runtime, "output", output)
+    monkeypatch.setattr(Path, "stat", lambda _: SimpleNamespace(st_dev=1))
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda _: SimpleNamespace(st_dev=device, st_mode=stat.S_IFDIR | mode, st_uid=uid),
+    )
+    if failure:
+        with pytest.raises(ValueError, match="dedicated ext4"):
+            runtime.mount_check(spec.mount, spec.uuid)
+    else:
+        runtime.mount_check(spec.mount, spec.uuid)
+
+
+def test_require_exactly_one_mount(monkeypatch):
+    monkeypatch.setattr(runtime, "output", lambda *args: '{"filesystems": []}')
+    with pytest.raises(ValueError, match="exactly one"):
+        runtime.mount_check(Path("/srv/example"), "test")
+
+
+def archive(path, members):
+    with tarfile.open(path, "w:gz") as stream:
+        for name, contents in members:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(contents)
+            stream.addfile(entry, io.BytesIO(contents))
+
+
+@pytest.mark.parametrize("bad_scanner", [False, True])
+def test_verified_packages_are_extracted_from_the_pinned_release(
+    tmp_path, monkeypatch, bad_scanner
+):
+    calls = []
+
+    def download(url, path, expected):
+        calls.append((url, path.name, expected))
+        if path.name == "actions-runner.tar.gz":
+            archive(path, [("bin/Runner.Listener", b"release")])
+        else:
+            archive(path, [] if bad_scanner else [("./gitleaks", b"scanner")])
+
+    monkeypatch.setattr(runner, "download", download)
+    if bad_scanner:
+        with pytest.raises(InstallError, match="one regular Gitleaks binary"):
+            runner.packages(tmp_path)
+    else:
+        assert (runner.packages(tmp_path) / "bin/Runner.Listener").read_bytes() == b"release"
+        assert (tmp_path / "gitleaks").read_bytes() == b"scanner"
+    assert calls == [
+        (
+            "https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz",
+            "actions-runner.tar.gz",
+            runner.RUNNER_SHA256,
+        ),
+        (
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz",
+            "gitleaks.tar.gz",
+            runner.GITLEAKS_SHA256,
+        ),
+    ]
+
+
+def test_prepare_installs_private_paths_and_starts_filter_before_registration(
+    spec,
+    tmp_path,
+    monkeypatch,
+):
+    calls = []
+    data = tmp_path / "control"
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setattr(runner, "command", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(runner, "packages", lambda path: path / "runner")
+    monkeypatch.setattr(runner, "check_storage", lambda *args: calls.append(args))
+    monkeypatch.setattr(runner, "initialize_account", lambda *args: calls.append(args))
+    monkeypatch.setattr(
+        runner.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=388, pw_gid=402)
+    )
+    runner.prepare(spec, data, stage)
+    assert calls[:7] == [
+        (("sudo", "-v"), {}),
+        (spec, data),
+        (
+            ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", str(data.parent)),
+            {"sudo": True},
+        ),
+        (("mkdir", "-m", "0750", str(data)), {"sudo": True}),
+        (spec.user, spec.group, spec.home),
+        (("chgrp", spec.group, str(data)), {"sudo": True}),
+        (
+            ("install", "-d", "-m", "0750", "-o", "root", "-g", spec.group, str(spec.home)),
+            {"sudo": True},
+        ),
+    ]
+    journal = "/etc/systemd/journald@engsys-example-org.conf.d"
+    registration = spec.home / "_temp/registration"
+    bundle = str(stage / "runner") + "/."
+    expected = [
+        ("cp", "-a", "--no-preserve=ownership", bundle, str(spec.home)),
+        ("chgrp", "-Rh", spec.group, str(spec.home)),
+        ("chmod", "-R", "u=rwX,g=rX,o=", str(spec.home)),
+        *(
+            (
+                "install",
+                "-d",
+                "-m",
+                "0700",
+                "-o",
+                spec.user,
+                "-g",
+                spec.group,
+                str(spec.home / name),
+            )
+            for name in ("_work", "_work/_home", "_diag", "_temp", "_temp/registration")
+        ),
+        ("cp", "-a", "--no-preserve=ownership", bundle, str(registration)),
+        ("chown", "-Rh", f"{spec.user}:{spec.group}", str(registration)),
+        (
+            "install",
+            "-m",
+            "0640",
+            "-o",
+            "root",
+            "-g",
+            spec.group,
+            str(Path(runtime.__file__).resolve()),
+            str(data / "runtime.py"),
+        ),
+        (
+            "install",
+            "-m",
+            "0750",
+            "-o",
+            "root",
+            "-g",
+            spec.group,
+            str(stage / "gitleaks"),
+            str(data / "gitleaks"),
+        ),
+        ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", journal),
+        *(
+            (
+                "install",
+                "-m",
+                "0644",
+                "-o",
+                "root",
+                "-g",
+                "root",
+                str(stage / filename),
+                "/etc/systemd/system/" + filename,
+            )
+            for filename in (
+                "engsys-example-org.service",
+                "engsys-example-org-egress.service",
+                "engsys-example-org-watch.service",
+                "engsys-example-org-watch.timer",
+            )
+        ),
+        (
+            "install",
+            "-m",
+            "0750",
+            "-o",
+            "root",
+            "-g",
+            spec.group,
+            str(stage / "reserve.sh"),
+            str(data / "reserve.sh"),
+        ),
+        (
+            "install",
+            "-m",
+            "0644",
+            "-o",
+            "root",
+            "-g",
+            "root",
+            str(stage / "retention.conf"),
+            journal + "/retention.conf",
+        ),
+        *(
+            (
+                "install",
+                "-m",
+                "0640",
+                "-o",
+                "root",
+                "-g",
+                spec.group,
+                str(stage / filename),
+                str(data / filename),
+            )
+            for filename in ("egress.nft", "runtime.json")
+        ),
+        ("systemctl", "daemon-reload"),
+        ("systemctl", "start", "engsys-example-org-egress.service"),
+        (
+            "install",
+            "-m",
+            "0640",
+            "-o",
+            "root",
+            "-g",
+            spec.group,
+            str(stage / "plan.json"),
+            str(data / "plan.json"),
+        ),
+    ]
+    assert calls[7:] == [(args, {"sudo": True}) for args in expected]
+    manifest = runtime.Runtime.load(stage / "runtime.json")
+    assert manifest == runtime.Runtime(
+        str(spec.mount),
+        spec.uuid,
+        str(spec.home),
+        "engsys_" + hashlib.sha256(b"example-org").hexdigest()[:24],
+        f"{spec.unit}.service",
+        spec.free_bytes,
+        spec.days,
+        spec.log_bytes * 6,
+        spec.user,
+        spec.group,
+        388,
+        402,
+    )
+    assert "meta skuid 388 jump runner" in (stage / "egress.nft").read_text()
+    assert json.loads((stage / "plan.json").read_text())["repository"] == spec.repository
+
+
+@pytest.mark.parametrize(
+    "existing", ["data", "home", "engsys-example-org.service", "engsys-example-org-watch.timer"]
+)
+def test_prepare_refuses_existing_paths_without_elevating(spec, tmp_path, monkeypatch, existing):
+    data = tmp_path / "control"
+    systemd = tmp_path / "units"
+    systemd.mkdir()
+    monkeypatch.setattr(runner, "SYSTEMD", systemd)
+    if existing == "data":
+        data.mkdir()
+    elif existing == "home":
+        spec.home.mkdir(parents=True)
+    else:
+        (systemd / existing).touch()
+    monkeypatch.setattr(runner, "command", lambda *args, **kwargs: pytest.fail("mutated host"))
+    with pytest.raises(InstallError, match="already exist"):
+        runner.prepare(spec, data, tmp_path)
+
+
+def test_transient_uses_the_same_policy_unit_and_pipes_registration_token(
+    spec, tmp_path, monkeypatch
+):
+    calls = []
+    monkeypatch.setattr(runner, "command", lambda *args, **kwargs: calls.append((args, kwargs)))
+    data = tmp_path / "control"
+    runner.transient(spec, data, "register", "config-dir", stdin="placeholder-token")
+    args, kwargs = calls[0]
+    assert args[:6] == (
+        "systemd-run",
+        "--quiet",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--unit=engsys-example-org-register",
+    )
+    assert (
+        "--property=Requires=engsys-example-org-egress.service engsys-example-org-watch.timer"
+        in args
+    )
+    assert (
+        "--property=After=engsys-example-org-egress.service engsys-example-org-watch.timer" in args
+    )
+    assert (
+        f"--property=ExecStartPre=+/usr/bin/python3 -I {data}/runtime.py verify {data}/runtime.json"
+        in args
+    )
+    assert "--property=NoNewPrivileges=yes" in args
+    assert "--property=ProtectHome=yes" in args
+    assert f"--setenv=HOME={spec.home}/_temp" in args
+    assert (
+        f"--property=ReadWritePaths={spec.home}/_work {spec.home}/_diag {spec.home}/_temp" in args
+    )
+    assert args[-6:] == (
+        "/usr/bin/python3",
+        "-I",
+        str(data / "runtime.py"),
+        "register",
+        str(data / "runtime.json"),
+        "config-dir",
+    )
+    assert kwargs == {"sudo": True, "stdin": "placeholder-token"}
+    assert "placeholder-token" not in args
+
+
+@pytest.mark.parametrize("blocker", [None, "mismatch", "existing", "token", "marker"])
+def test_registration_validates_previous_state_before_asking_for_the_token(
+    spec,
+    tmp_path,
+    monkeypatch,
+    blocker,
+):
+    calls = []
+    token = "example-short-lived-token"
+    data = tmp_path / "control"
+    monkeypatch.setattr(runner, "check_root", lambda *args, **kwargs: None)
+
+    def command(*args, **kwargs):
+        calls.append((args, kwargs))
+        if args[0] == "cat":
+            return "different" if blocker == "mismatch" else runner.plan(spec)
+        if args[0] == "ls":
+            assert args == ("ls", "-1A", str(data))
+            return "runtime.json\nregistering\n" if blocker == "marker" else "runtime.json\n"
+        if args[0] == "find":
+            assert args[2:] == (
+                "-maxdepth",
+                "1",
+                "(",
+                "-name",
+                ".runner",
+                "-o",
+                "-name",
+                ".credentials",
+                "-o",
+                "-name",
+                ".credentials_rsaparams",
+                ")",
+                "-print",
+                "-quit",
+            )
+            if blocker == "existing":
+                return ".credentials"
+        return ""
+
+    monkeypatch.setattr(runner, "command", command)
+    monkeypatch.setattr(runner, "verify_sandbox", lambda *args: calls.append(("probe", *args)))
+    monkeypatch.setattr(
+        runner.getpass, "getpass", lambda *args: "" if blocker == "token" else token
+    )
+    monkeypatch.setattr(runner.pwd, "getpwnam", lambda _: SimpleNamespace(pw_gid=402))
+    if blocker:
+        with pytest.raises(
+            InstallError,
+            match={
+                "mismatch": "differ",
+                "existing": "started",
+                "token": "format",
+                "marker": "started",
+            }[blocker],
+        ):
+            runner.register(spec, data)
+        assert all(item[0][0] != "systemd-run" for item in calls if item[0] != "probe")
+        return
+    runner.register(spec, data)
+    registration = str(spec.home / "_temp/registration")
+    assert calls[4] == ("probe", spec, data)
+    assert calls[5] == (
+        ("/usr/bin/python3", "-I", str(data / "runtime.py"), "mark", str(data / "runtime.json")),
+        {"sudo": True},
+    )
+    launch, options = calls[6]
+    assert options == {"sudo": True, "stdin": token}
+    assert launch[-10:] == (
+        registration,
+        "--url",
+        "https://github.com/Example-Org/example-project",
+        "--name",
+        "pilot",
+        "--no-default-labels",
+        "--labels",
+        "engsys-example-ci",
+        "--work",
+        "_work",
+    )
+    assert calls[7:] == [
+        (
+            (
+                "/usr/bin/python3",
+                "-I",
+                str(data / "runtime.py"),
+                "seal",
+                str(data / "runtime.json"),
+                registration,
+            ),
+            {"sudo": True},
+        ),
+        (("sudo", "-u", spec.user, "--", "rm", "-r", "--", registration), {}),
+        (("systemctl", "enable", "--now", f"{spec.unit}.service"), {"sudo": True}),
+        (("systemctl", "is-active", f"{spec.unit}.service"), {"sudo": True}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "tty", "expected"),
+    [([], True, 0), (["--apply"], True, 0), (["--register"], True, 0), (["--register"], False, 1)],
+)
+def test_cli_preview_apply_and_registration_are_distinct(
+    spec, tmp_path, monkeypatch, args, tty, expected
+):
+    calls = []
+    config = tmp_path / "pilot.env"
+    monkeypatch.setattr(runner, "guard_operator", lambda: calls.append("operator"))
+    monkeypatch.setattr(runner, "require_ubuntu", lambda *args: calls.append(args))
+    monkeypatch.setattr(runner.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        runner, "settings", lambda path: {} if path == config else pytest.fail(path)
+    )
+    monkeypatch.setattr(runner, "host_settings", lambda _: spec)
+    monkeypatch.setattr(runner, "check_storage", lambda *args: calls.append(("storage", *args)))
+    monkeypatch.setattr(runner, "prepare", lambda *args: calls.append(("prepare", *args)))
+    monkeypatch.setattr(runner, "verify_sandbox", lambda *args: calls.append(("probe", *args)))
+    monkeypatch.setattr(runner, "register", lambda *args: calls.append(("register", *args)))
+    monkeypatch.setattr(runner, "command", lambda *args: calls.append(args))
+    monkeypatch.setattr(runner.sys, "stdin", SimpleNamespace(isatty=lambda: tty))
+    assert runner.main(["--env-file", str(config), *args]) == expected
+    data = runner.CONTROL / spec.owner
+    assert calls[:3] == ["operator", ("24.04", "26.04"), ("storage", spec, data)]
+    if args == ["--apply"]:
+        assert calls[3][:3] == ("prepare", spec, data)
+        assert not calls[3][3].exists()
+        assert calls[4:] == [("probe", spec, data)]
+    elif args == ["--register"] and tty:
+        assert calls[3:] == [("sudo", "-v"), ("register", spec, data)]
+    else:
+        assert len(calls) == 3
+
+
+def test_policy_digest_ignores_generated_metadata_and_detects_meaningful_edits(monkeypatch):
+    table = {"table": {"name": "engsys_test", "family": "inet", "handle": 3}}
+    rule = {"rule": {"expr": [{"drop": None}], "handle": 17}}
+    state = [table, rule]
+
+    def output(*args):
+        assert args == (runtime.NFT, "-j", "-n", "list", "table", "inet", "engsys_test")
+        return json.dumps({"nftables": [{"metainfo": {"version": "1.1"}}, *state]})
+
+    monkeypatch.setattr(runtime, "output", output)
+    first = runtime.policy_digest("engsys_test")
+    canonical = [
+        {"table": {"name": "engsys_test", "family": "inet"}},
+        {"rule": {"expr": [{"drop": None}]}},
+    ]
+    assert first == hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
+    rule["rule"]["handle"] = 21
+    assert runtime.policy_digest("engsys_test") == first
+    rule["rule"]["expr"] = [{"accept": None}]
+    assert runtime.policy_digest("engsys_test") != first
+    state.clear()
+    with pytest.raises(ValueError, match="empty"):
+        runtime.policy_digest("engsys_test")
+
+
+def test_policy_load_validation_and_loss_shut_down_only_the_intended_listener(
+    service,
+    tmp_path,
+    monkeypatch,
+):
+    calls = []
+    digest = "expected"
+    monkeypatch.setattr(
+        runtime.subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs))
+    )
+    monkeypatch.setattr(
+        runtime, "policy_digest", lambda table: digest if table == service.table else ""
+    )
+    monkeypatch.setattr(runtime, "identity_check", lambda actual: None)
+    runtime.load_policy(service, tmp_path)
+    rules = str(tmp_path / "egress.nft")
+    assert calls == [
+        (((runtime.NFT, "--check", "--file", rules),), {"check": True}),
+        (((runtime.NFT, "--file", rules),), {"check": True}),
+    ]
+    receipt = tmp_path / "policy.sha256"
+    assert receipt.read_text() == "expected\n"
+    runtime.watch(service, tmp_path)
+    assert len(calls) == 2
+    digest = "changed"
+    with pytest.raises(ValueError, match="changed"):
+        runtime.watch(service, tmp_path)
+    assert calls[-1] == (
+        (
+            (
+                runtime.SYSTEMCTL,
+                "stop",
+                service.unit,
+                "engsys-example-probe.service",
+                "engsys-example-register.service",
+            ),
+        ),
+        {"check": False},
+    )
+    receipt.unlink()
+    with pytest.raises(FileNotFoundError):
+        runtime.watch(service, tmp_path)
+    assert calls[-1] == (
+        (
+            (
+                runtime.SYSTEMCTL,
+                "stop",
+                service.unit,
+                "engsys-example-probe.service",
+                "engsys-example-register.service",
+            ),
+        ),
+        {"check": False},
+    )
+
+
+def test_register_executes_config_under_the_runner_using_stdin(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    working = tmp_path / "registration"
+    working.mkdir()
+    monkeypatch.setattr(runtime.sys, "stdin", io.StringIO(" test-runner-token\n"))
+    monkeypatch.setattr(runtime.os, "environ", {})
+    calls = []
+    monkeypatch.setattr(runtime.os, "execv", lambda path, args: calls.append((path, args)))
+    runtime.register(str(working), ["--url", "https://github.com/example/repo"])
+    assert runtime.os.environ == {"ACTIONS_RUNNER_INPUT_TOKEN": "test-runner-token"}
+    assert Path.cwd() == working
+    assert calls == [
+        (
+            "./config.sh",
+            [
+                "./config.sh",
+                "--unattended",
+                "--disableupdate",
+                "--url",
+                "https://github.com/example/repo",
+            ],
+        )
+    ]
+    monkeypatch.setattr(runtime.sys, "stdin", io.StringIO("  "))
+    with pytest.raises(ValueError, match="token is required"):
+        runtime.register(str(working), [])
+
+
+@pytest.mark.parametrize("bad", [None, "symlink", "hardlink", "large", "directory", "empty", "uid"])
+def test_seal_copies_only_regular_bounded_registration_files(
+    service,
+    tmp_path,
+    monkeypatch,
+    bad,
+):
+    stage = tmp_path / "registration"
+    home = Path(service.home)
+    stage.mkdir()
+    home.mkdir(parents=True)
+    for name in runtime.REGISTRATION_FILES:
+        (stage / name).write_text(name)
+    (stage / "unsupported").write_text("extra")
+    target = stage / ".credentials"
+    source = tmp_path / "external"
+    source.write_text("external file")
+    if bad == "symlink":
+        target.unlink()
+        target.symlink_to(source)
+    elif bad == "hardlink":
+        target.unlink()
+        os.link(source, target)
+    elif bad == "large":
+        target.write_bytes(b"x" * 65537)
+    elif bad == "directory":
+        target.unlink()
+        target.mkdir()
+    elif bad == "empty":
+        target.write_bytes(b"")
+    elif bad == "uid":
+        service = replace(service, uid=service.uid + 1)
+    owners = []
+    monkeypatch.setattr(runtime.os, "fchown", lambda fd, uid, gid: owners.append((uid, gid)))
+    if bad:
+        with pytest.raises((OSError, ValueError)):
+            runtime.seal(service, stage)
+        assert not list(home.iterdir())
+    else:
+        runtime.seal(service, stage)
+        assert sorted(item.name for item in home.iterdir()) == sorted(runtime.REGISTRATION_FILES)
+        assert owners == [(0, 250)] * len(runtime.REGISTRATION_FILES)
+        for name in runtime.REGISTRATION_FILES:
+            assert (home / name).read_text() == name
+            assert stat.S_IMODE((home / name).stat().st_mode) == 0o640
+
+
+def test_marker_is_exclusive_and_syncs_file_and_parent(tmp_path, monkeypatch):
+    calls = []
+    marker = tmp_path / "ready"
+    monkeypatch.setattr(
+        runtime.os,
+        "fsync",
+        lambda descriptor: calls.append(stat.S_ISDIR(os.fstat(descriptor).st_mode)),
+    )
+    runtime.marker(marker)
+    assert marker.read_bytes() == b""
+    assert calls == [False, True]
+    with pytest.raises(FileExistsError):
+        runtime.marker(marker)
+    assert calls == [False, True]
+
+
+@pytest.mark.parametrize(
+    "block", [None, "disk", "fixture", "https", "runner", "scanner", "loopback"]
+)
+def test_probe_checks_work_paths_programs_and_synthetic_boundaries(
+    service,
+    tmp_path,
+    monkeypatch,
+    block,
+):
+    home = Path(service.home)
+    for name in ("_work", "_diag", "_temp"):
+        (home / name).mkdir(parents=True)
+    baits = [str(tmp_path / "protected")]
+
+    def usage(path):
+        assert path == service.mount
+        return SimpleNamespace(free=99 if block == "disk" else 100)
+
+    def output(*args):
+        if args == (str(home / "bin/Runner.Listener"), "--version"):
+            return "" if block == "runner" else "2.339.1"
+        assert args == (str(Path(runtime.__file__).with_name("gitleaks")), "version")
+        return "" if block == "scanner" else "8.30.1"
+
+    def link(address, *, timeout):
+        assert address == ("127.0.0.1", 45237)
+        assert timeout == 1
+        if block == "loopback":
+            from contextlib import nullcontext
+
+            return nullcontext()
+        raise TimeoutError
+
+    class Response:
+        status = 503 if block == "https" else 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def urlopen(url, *, timeout):
+        assert url == "https://github.com/" and timeout == 10
+        return Response()
+
+    monkeypatch.setattr(runtime.shutil, "disk_usage", usage)
+    monkeypatch.setattr(runtime.os, "access", lambda path, flag: block == "fixture")
+    monkeypatch.setattr(runtime, "output", output)
+    monkeypatch.setattr(runtime.socket, "create_connection", link)
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", urlopen)
+    if block:
+        with pytest.raises(ValueError):
+            runtime.probe(service, 45237, baits)
+    else:
+        runtime.probe(service, 45237, baits)
+    assert all(not (home / name / ".engsys-probe").exists() for name in ("_work", "_diag", "_temp"))
+
+
+def test_job_reserve_prunes_only_closed_rotated_diagnostics(service, monkeypatch, tmp_path):
+    path = Path(service.home) / "_diag"
+    path.mkdir(parents=True)
+    now = 1_800_000_000
+    monkeypatch.setattr(runtime.time, "time", lambda: now)
+    monkeypatch.setattr(runtime.shutil, "disk_usage", lambda _: SimpleNamespace(free=100))
+    for name, size, age in [
+        ("Runner_06.log", 300, 0),
+        ("Runner_05.log", 190, 1),
+        ("Runner_04.log", 40, 2),
+        ("Runner_01.log", 3, 9 * 86400),
+        ("Worker_04.log", 10, 5 * 86400),
+        ("Worker_02.log", 1, 3 * 86400),
+        ("unrelated.log", 800, 10 * 86400),
+    ]:
+        file = path / name
+        file.write_bytes(b"+" * size)
+        os.utime(file, (now - age, now - age))
+    outside = tmp_path / "operator-file"
+    outside.touch()
+    (path / "Runner_02.log").symlink_to(outside)
+    runtime.reserve(service)
+    assert {file.name for file in path.iterdir()} == {
+        "Runner_06.log",
+        "Runner_05.log",
+        "Runner_02.log",
+        "Worker_04.log",
+        "unrelated.log",
+    }
+    assert outside.is_file()
+
+
+@pytest.mark.parametrize(
+    ("action", "tail", "expected"),
+    [
+        ("policy", [], [("mount",), ("identity",), ("load",)]),
+        ("verify", [], [("mount",), ("identity",), ("verify",)]),
+        ("watch", [], [("watch",)]),
+        (
+            "register",
+            ["staged", "--url", "https://example.invalid"],
+            [("register", "staged", ["--url", "https://example.invalid"])],
+        ),
+        ("mark", [], []),
+        ("seal", ["staged"], [("seal", Path("staged"))]),
+        ("probe", ["8000", "fixture"], [("probe", 8000, ["fixture"])]),
+        ("reserve", [], [("reserve",)]),
+    ],
+)
+def test_runtime_dispatches_only_scheduled_operations(
+    service,
+    tmp_path,
+    monkeypatch,
+    action,
+    tail,
+    expected,
+):
+    calls = []
+    from dataclasses import asdict
+
+    manifest = tmp_path / "runtime.json"
+    manifest.write_text(json.dumps(asdict(service)))
+    monkeypatch.setattr(runtime, "mount_check", lambda *args: calls.append(("mount",)))
+    monkeypatch.setattr(runtime, "identity_check", lambda *args: calls.append(("identity",)))
+    for method, label in [
+        ("load_policy", "load"),
+        ("verify_policy", "verify"),
+        ("watch", "watch"),
+        ("reserve", "reserve"),
+    ]:
+        monkeypatch.setattr(runtime, method, lambda *args, label=label: calls.append((label,)))
+    monkeypatch.setattr(runtime, "register", lambda *args: calls.append(("register", *args)))
+    monkeypatch.setattr(runtime, "seal", lambda spec, *args: calls.append(("seal", *args)))
+    monkeypatch.setattr(runtime, "probe", lambda spec, *args: calls.append(("probe", *args)))
+    assert runtime.main([action, str(manifest), *tail]) == 0
+    assert calls == expected
+    if action == "mark":
+        assert (tmp_path / "registering").is_file()
+        assert runtime.main([action, str(manifest)]) == 1
+    if action == "seal":
+        assert (tmp_path / "registered").is_file()
+
+
+def test_runtime_fails_on_missing_manifest(tmp_path, capsys):
+    assert runtime.main(["watch", str(tmp_path / "missing")]) == 1
+    assert "engsys watch:" in capsys.readouterr().err
+
+
+def test_sandbox_verification_supplies_live_world_readable_fixtures(spec, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    seen = []
+
+    def transient(actual_spec, data, mode, port, operator_home, scratch, process):
+        assert actual_spec is spec and data == tmp_path and mode == "probe"
+        assert int(port) >= 1024
+        assert Path(operator_home).parent == tmp_path
+        assert Path(scratch).parent == Path("/tmp")
+        assert process == f"/proc/{os.getpid()}/cmdline"
+        assert Path(operator_home).name.startswith(".engsys-probe-")
+        assert Path(scratch).name.startswith("engsys-probe-")
+        for name in (operator_home, scratch):
+            assert stat.S_IMODE(Path(name).stat().st_mode) == 0o644
+            assert Path(name).read_bytes() == b""
+            seen.append(Path(name))
+
+    monkeypatch.setattr(runner, "transient", transient)
+    runner.verify_sandbox(spec, tmp_path)
+    assert len(seen) == 2 and all(not path.exists() for path in seen)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "uid",
+        "gid",
+        "new-group",
+        "supplementary",
+        "group-shared",
+        "uid-alias",
+        "primary",
+        "gid-alias",
+    ],
+)
+def test_runtime_binds_the_filter_to_the_actual_uid_and_private_group(
+    service,
+    monkeypatch,
+    change,
+):
+    uid, gid = service.uid, service.gid
+    user = SimpleNamespace(
+        pw_uid=uid + (change == "uid"),
+        pw_gid=gid + (change == "gid"),
+    )
+    group = SimpleNamespace(
+        gr_gid=gid + (change == "new-group"),
+        gr_mem=["unrelated"] if change == "group-shared" else [],
+    )
+    monkeypatch.setattr(
+        runtime.pwd, "getpwnam", lambda name: user if name == service.user else None
+    )
+    monkeypatch.setattr(
+        runtime.grp, "getgrnam", lambda name: group if name == service.group else None
+    )
+    monkeypatch.setattr(
+        runtime.grp,
+        "getgrall",
+        lambda: [
+            SimpleNamespace(gr_name=service.group, gr_gid=gid),
+            SimpleNamespace(gr_name="other", gr_gid=gid if change == "gid-alias" else gid + 5),
+        ],
+    )
+    monkeypatch.setattr(
+        runtime.pwd,
+        "getpwall",
+        lambda: [
+            SimpleNamespace(pw_name=service.user, pw_uid=uid, pw_gid=gid),
+            SimpleNamespace(
+                pw_name="other",
+                pw_uid=uid if change == "uid-alias" else uid + 5,
+                pw_gid=gid if change == "primary" else gid + 5,
+            ),
+        ],
+    )
+
+    def memberships(name, expected_gid):
+        assert (name, expected_gid) == (service.user, gid)
+        return [gid, 1234] if change == "supplementary" else [gid]
+
+    monkeypatch.setattr(runtime.os, "getgrouplist", memberships)
+    if change:
+        with pytest.raises(ValueError, match="private group changed"):
+            runtime.identity_check(service)
+    else:
+        runtime.identity_check(service)
+
+
+def test_host_overrides_are_read_without_changing_other_defaults(values):
+    values |= {
+        "ENGSYS_MEMORY_HIGH_BYTES": "1",
+        "ENGSYS_MEMORY_MAX_BYTES": "1",
+        "ENGSYS_FREE_BYTES": "999999999999",
+        "ENGSYS_LOG_RETENTION_DAYS": "999",
+        "ENGSYS_LOG_MAX_BYTES": "9999999999",
+        "ENGSYS_LOG_BACKUP_COUNT": "99",
+        "ENGSYS_DNS_RESOLVER": "fd00:0:0:0::53",
+    }
+    config = host_settings(values)
+    assert config.memory_high == config.memory_max == 1
+    assert config.free_bytes == 999999999999
+    assert (config.days, config.log_bytes, config.log_backups) == (999, 9999999999, 99)
+    assert config.dns == "fd00::53"
+
+
+@pytest.mark.parametrize(
+    ("env", "value"),
+    [
+        ("ENGSYS_DATA_MOUNT", "/srv"),
+        ("ENGSYS_DATA_MOUNT", "/opt/example"),
+        ("ENGSYS_LOG_RETENTION_DAYS", "1000"),
+        ("ENGSYS_LOG_MAX_BYTES", "0"),
+        ("ENGSYS_LOG_MAX_BYTES", "10000000000"),
+        ("ENGSYS_LOG_BACKUP_COUNT", "0"),
+        ("ENGSYS_LOG_BACKUP_COUNT", "100"),
+        ("ENGSYS_MEMORY_HIGH_BYTES", "0"),
+        ("ENGSYS_MEMORY_MAX_BYTES", "1000000000000"),
+        ("ENGSYS_FREE_BYTES", "0"),
+        ("ENGSYS_RUNNER_USER", "U"),
+        ("ENGSYS_RUNNER_GROUP", "x" * 32),
+        ("ENGSYS_RUNNER_LABEL", "x" * 64),
+    ],
+)
+def test_host_validation_rejects_out_of_bounds_explicit_options(values, env, value):
+    values[env] = value
+    with pytest.raises(InstallError, match=env):
+        host_settings(values)
+
+
+def test_probe_calls_network_and_artifact_checks_in_real_execution_order(
+    service,
+    monkeypatch,
+    tmp_path,
+):
+    home = Path(service.home)
+    for name in ("_work", "_diag", "_temp"):
+        (home / name).mkdir(parents=True)
+    calls = []
+
+    def path_check(path, flags):
+        calls.append(("access", path, flags))
+        return False
+
+    def open_url(url, **kwargs):
+        calls.append(("urlopen", url, kwargs))
+        from contextlib import nullcontext
+
+        return nullcontext(SimpleNamespace(status=200))
+
+    def connect(address, **kwargs):
+        calls.append(("connect", address, kwargs))
+        raise TimeoutError("expected filtered loopback")
+
+    def output(*args):
+        calls.append(("output", *args))
+        return "version"
+
+    monkeypatch.setattr(runtime, "disk_check", lambda value: calls.append(("disk", value)))
+    monkeypatch.setattr(runtime.os, "access", path_check)
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", open_url)
+    monkeypatch.setattr(runtime.socket, "create_connection", connect)
+    monkeypatch.setattr(runtime, "output", output)
+    runtime.probe(service, 41325, ["other-home", "host-tmp"])
+    assert calls == [
+        ("disk", service),
+        ("access", "other-home", os.R_OK),
+        ("access", "host-tmp", os.R_OK),
+        ("urlopen", "https://github.com/", {"timeout": 10}),
+        ("output", str(home / "bin/Runner.Listener"), "--version"),
+        ("output", str(Path(runtime.__file__).with_name("gitleaks")), "version"),
+        ("connect", ("127.0.0.1", 41325), {"timeout": 1}),
+    ]
+
+
+def test_runtime_output_preserves_argument_boundaries(monkeypatch):
+    calls = []
+
+    def check_output(args, **kwargs):
+        calls.append((args, kwargs))
+        return "result\n"
+
+    monkeypatch.setattr(runtime.subprocess, "check_output", check_output)
+    assert runtime.output("command", "arg with spaces") == "result\n"
+    assert calls == [(("command", "arg with spaces"), {"text": True})]

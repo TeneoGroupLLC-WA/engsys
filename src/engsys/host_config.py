@@ -1,0 +1,100 @@
+"""Validate the direct runner's settings without inspecting the current host."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import validate_label
+from .evidence import EvidenceError
+
+
+def setting(values: dict[str, str], key: str, pattern: str, default: str = "") -> str:
+    value = values.get(key, default)
+    if not re.fullmatch(pattern, value):
+        raise EvidenceError(f"Set a valid {key} in the deployment configuration.")
+    return value
+
+
+@dataclass(frozen=True)
+class HostSettings:
+    mount: Path
+    uuid: str
+    repository: str
+    name: str
+    user: str
+    group: str
+    label: str
+    dns: str
+    denied_networks: tuple[str, ...]
+    memory_high: int
+    memory_max: int
+    free_bytes: int
+    days: int
+    log_bytes: int
+    log_backups: int
+
+    @property
+    def owner(self) -> str:
+        return self.repository.split("/", 1)[0].lower()
+
+    @property
+    def unit(self) -> str:
+        return f"engsys-{self.owner}"
+
+    @property
+    def home(self) -> Path:
+        return self.mount / "runners" / self.owner / self.name
+
+
+def host_settings(values: dict[str, str]) -> HostSettings:
+    account = r"[a-z_][a-z0-9_-]{0,30}"
+    name = r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}"
+    repository = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]+"
+    uuid = r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+    mount = setting(values, "ENGSYS_DATA_MOUNT", r"/srv(?:/[A-Za-z0-9_-]+)+")
+    user = setting(values, "ENGSYS_RUNNER_USER", account)
+    group = setting(values, "ENGSYS_RUNNER_GROUP", account)
+    if "root" in (user, group):
+        raise EvidenceError("Choose a non-root runner identity.")
+    label = setting(values, "ENGSYS_RUNNER_LABEL", name)
+    validate_label(label)
+    try:
+        resolver = ipaddress.ip_address(values.get("ENGSYS_DNS_RESOLVER", ""))
+        if resolver.is_unspecified or resolver.is_multicast or "%" in str(resolver):
+            raise ValueError("Invalid resolver address.")
+        denied = tuple(
+            str(ipaddress.ip_network(item))
+            for item in values.get("ENGSYS_PRIVATE_NETWORKS", "").split(",")
+            if item
+        )
+    except ValueError as error:
+        raise EvidenceError(
+            "Set a valid DNS resolver and comma-separated private networks."
+        ) from error
+    high = int(setting(values, "ENGSYS_MEMORY_HIGH_BYTES", r"[1-9][0-9]{0,11}", "3221225472"))
+    limit = int(setting(values, "ENGSYS_MEMORY_MAX_BYTES", r"[1-9][0-9]{0,11}", "4294967296"))
+    if high > limit:
+        raise EvidenceError("MemoryHigh must be no greater than MemoryMax.")
+    repo = setting(values, "ENGSYS_GITHUB_REPOSITORY", repository)
+    if repo.rsplit("/", 1)[-1] in {".", ".."}:
+        raise EvidenceError("Choose a valid GitHub repository name.")
+    return HostSettings(
+        Path(mount),
+        setting(values, "ENGSYS_DATA_UUID", uuid).lower(),
+        repo,
+        setting(values, "ENGSYS_RUNNER_NAME", name),
+        user,
+        group,
+        label,
+        str(resolver),
+        denied,
+        high,
+        limit,
+        int(setting(values, "ENGSYS_FREE_BYTES", r"[1-9][0-9]{0,11}", "8589934592")),
+        int(setting(values, "ENGSYS_LOG_RETENTION_DAYS", r"[1-9][0-9]{0,2}", "7")),
+        int(setting(values, "ENGSYS_LOG_MAX_BYTES", r"[1-9][0-9]{0,9}", "10485760")),
+        int(setting(values, "ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?", "5")),
+    )

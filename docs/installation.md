@@ -1,8 +1,16 @@
-# Host runner installation design
+# Install the host runner
 
-The pilot will register one private repository on the existing Ubuntu host. An operator runs the Python installer and supplies sudo only for host provisioning. The runner then listens as a direct `systemd` service under its dedicated Linux UID and primary GID.
+The pilot registers one private repository on the existing Ubuntu host. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. The sandbox probe checks that the pinned runner and scanner start before registration.
 
-The current `install.prepare_host` and `install.install_runner` entry points implement the superseded nested-guest design. Use this page as the acceptance contract for the replacement host installer. As part of that change, retire the guest provisioning path and replace the legacy `ENGSYS_GUEST_*` entries in `.env.example`. Verify `Config template` against the new host settings before live provisioning begins.
+Use the [example configuration](../.env.example) and keep actual settings in a mode-0600 deployment file. Run the read-only preview as the operator, then prepare and verify the service before obtaining a registration token.
+
+```text
+PYTHONPATH=src python3 -m install.install_runner --env-file pilot.env
+PYTHONPATH=src python3 -m install.install_runner --env-file pilot.env --apply
+PYTHONPATH=src python3 -m install.install_runner --env-file pilot.env --register
+```
+
+`--apply` installs the pinned files and starts the UID-scoped egress policy so a transient unit can verify the sandbox. `--register` checks the prepared settings and repeats that probe before asking for the short-lived token and starting the listener. Confirm the repository is private, the writers are trusted, and fork workflows are disabled in GitHub. The installer uses that operator-approved repository scope.
 
 ## Prepare the dedicated storage
 
@@ -30,7 +38,7 @@ Create only the pilot directory initially. The installer stages program files an
 
 1. **Preview.** Read the owner-only settings file and show the runner name, repository, paths, identity, and resource limits. Verify the mount, UUID, available storage, and the proposed UID and GID. Refuse symlinks, unexpected ownership, and storage paths outside the validated mount. An existing identity can be reused when the installer has a root-owned record and the configured UID, GID, home, and group membership still match. Inspect GitHub for a registration already using the intended label. If replacing a registration, drain it, retain bounded diagnostics, and confirm its removal before creating the replacement.
 2. **Install.** Verify pinned runner and scan-tool releases and install under the validated runner directory. Create a non-login account with a private primary group. Install a root-owned unit with `RequiresMountsFor=` and a startup UUID check. A missing or different mount leaves the listener offline. Apply CPU, memory, task, and log limits, and configure the free-space reserve. Verify the service's read and write boundaries and network access before enrollment. [systemd unit dependencies](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
-3. **Register.** Prompt the operator for a short-lived registration token from the selected private repository. Deliver it through the configurator's protected input, keeping it out of arguments, history, and logs. Register the dedicated label and disable automatic binary updates for the checksum-pinned package. Keep GitHub App keys, operator SSH keys, and deployment credentials outside the service's accessible paths. Reconcile any interrupted registration before retrying. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
+3. **Register.** Prompt the operator for a short-lived registration token from the selected private repository. Deliver it through the configurator's protected input, keeping it out of arguments, history, and logs. Register the dedicated label and disable automatic binary updates for the checksum-pinned package. The root-owned control directory records the attempt before the configurator starts. The listener requires a ready marker written after the credentials have been sealed. Keep GitHub App keys, operator SSH keys, and deployment credentials outside the service's accessible paths. If a registration is interrupted, reconcile its GitHub entry and locally staged credential state before clearing the attempt marker. If credentials are sealed and the service fails to start, inspect the named service and policy journal before restarting. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
 4. **Start and smoke-test.** Confirm the runner is online and its label exactly matches `ENGSYS_RUNNER_LABEL` in GitHub. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER=4` for the pilot. Dispatch the reviewed default-branch workflow. Verify the exact checkout SHA, distinct check results, the hosted aggregate gate, and at most four active mutation shard workers within the single active job. Require `CI gate` only after [PR routing](technical-design.md#repository-and-workflow-contracts) and the smoke tests are verified.
 
 ## Verify before expanding

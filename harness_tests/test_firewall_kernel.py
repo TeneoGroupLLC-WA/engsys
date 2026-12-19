@@ -1,52 +1,23 @@
-"""Validate restore syntax in a disposable Linux namespace when available."""
+"""Exercise the real nft parser in a disposable user and network namespace."""
 
-import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
-from install import firewall
+from install.firewall import policy
 
 
-def test_legacy_restore_accepts_pilot_rules_without_committing(tmp_path):
-    binaries = ("iptables-legacy-restore", "ip6tables-legacy-restore")
-    if sys.platform != "linux" or not all(shutil.which(name) for name in ("unshare", *binaries)):
-        pytest.skip("Linux user/network namespaces and both legacy restore tools are required.")
-    env = os.environ | {"XTABLES_LOCKFILE": str(tmp_path / "xtables.lock")}
-    namespace = ("unshare", "--user", "--map-root-user", "--net")
-    for binary in binaries:
-        baseline = subprocess.run(
-            (*namespace, binary, "--test", "--noflush"),
-            input="*filter\nCOMMIT\n",
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if baseline.returncode:
-            pytest.skip(
-                "Legacy restore unavailable in a private network namespace: "
-                + baseline.stderr.strip()
-            )
-    exercise = """\
-import runpy
-import sys
-
-guard = runpy.run_path(sys.argv[1])
-policies = guard["policies"](
-    "example", "br-example", "10.99.0.10", "10.99.0.1", "eth0", ("10.0.0.0/8",)
-)
-for binary, rules in zip(("iptables", "ip6tables"), policies, strict=True):
-    guard["apply_rules"](binary, "example", rules, test=True)
-"""
-    result = subprocess.run(
-        (*namespace, sys.executable, "-I", "-c", exercise, str(Path(firewall.__file__).resolve())),
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
+def test_kernel_accepts_the_generated_host_policy():
+    if sys.platform != "linux" or not all(shutil.which(name) for name in ("unshare", "nft")):
+        pytest.skip("Linux user/network namespaces and nft are required.")
+    command = ("unshare", "--user", "--map-root-user", "--net", "nft", "--check", "--file", "-")
+    baseline = subprocess.run(
+        command, input="table inet example {}\n", text=True, capture_output=True, check=False
     )
+    if baseline.returncode:
+        pytest.skip("nft is unavailable inside a private namespace: " + baseline.stderr.strip())
+    rules = policy("engsys_example", 301, "127.0.0.53", ("10.1.0.0/16", "2001:db8::/32"))
+    result = subprocess.run(command, input=rules, text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr

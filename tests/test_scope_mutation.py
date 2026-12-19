@@ -281,3 +281,58 @@ def test_scope_widens_for_removed_modules_and_example_config(history, widening):
     after = commit(root)
     assert changed_sources(root, before, after, "functions") is None
     assert changed_sources(root, before, after, "files") is None
+
+
+def test_planner_uses_read_only_git_diff_and_widens_for_all_test_inputs(monkeypatch, tmp_path):
+    from engsys import scope
+
+    calls = []
+    base, head = "a" * 40, "b" * 40
+
+    def git_check(root, *args):
+        assert root == tmp_path
+        calls.append(args)
+        if args[:2] == ("diff", "--name-status"):
+            return b"M\0src/engsys/changed.py\0"
+        if args == ("show", f"{base}:src/engsys/changed.py"):
+            return FIRST
+        if args == ("show", f"{head}:src/engsys/changed.py"):
+            return SECOND
+        return b""
+
+    monkeypatch.setattr(scope, "git", git_check)
+    assert scope.changed_sources(tmp_path, base, head, "functions") == {
+        SOURCE / "changed.py": {("", "alpha")}
+    }
+    assert calls == [
+        ("merge-base", "--is-ancestor", base, head),
+        (
+            "diff",
+            "--name-only",
+            base,
+            head,
+            "--",
+            "tests",
+            "harness_tests",
+            "conftest.py",
+            "pyproject.toml",
+            "uv.lock",
+            ".python-version",
+            ".env.example",
+        ),
+        (
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            head,
+            "--",
+            "src/engsys",
+            "install",
+        ),
+        ("show", f"{base}:src/engsys/changed.py"),
+        ("show", f"{head}:src/engsys/changed.py"),
+    ]
