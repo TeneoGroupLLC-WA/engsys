@@ -1,30 +1,36 @@
 #!/usr/bin/env python3
-"""Install one repo-scoped Actions runner inside the isolated pilot guest."""
+"""Prepare and register one repo-scoped Actions runner on Ubuntu."""
 
 from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
+import json
+import os
 import platform
+import pwd
 import re
+import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
+from dataclasses import asdict
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-from engsys.config import validate_label
+from engsys.host_config import HostSettings, host_settings
 
+from . import firewall, runtime, units
 from .install_common import (
-    GUEST_NAME,
     InstallError,
     command,
     download,
     guard_operator,
     initialize_account,
     require_ubuntu,
-    setting,
     settings,
 )
 
@@ -32,99 +38,113 @@ RUNNER_VERSION = "2.339.1"
 RUNNER_SHA256 = "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"
 GITLEAKS_VERSION = "8.30.1"
 GITLEAKS_SHA256 = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
-GUEST_MARKER = Path("/etc/engsys/pilot-guest")
-EXTRACT = "import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2],filter='data')"
-REGISTER = """import os, sys
-os.chdir(sys.argv[1])
-os.environ['ACTIONS_RUNNER_INPUT_TOKEN'] = sys.stdin.read().strip()
-os.execv('./config.sh', ['./config.sh', '--unattended', '--disableupdate', *sys.argv[2:]])
-"""
+CONTROL = Path("/etc/engsys/runners")
+SYSTEMD = Path("/etc/systemd/system")
+NFT_CONFIG = Path("/etc/nftables.conf")
+NFT_DROP_IN = "60-engsys-policy.conf"
+NFT_STOP = Path("/etc/engsys/nftables-stop.nft")
 
 
-def require_guest(name: str, marker: Path = GUEST_MARKER) -> None:
+def check_root(path: Path, *, must_exist: bool = False) -> None:
     try:
-        info = marker.lstat()
-    except FileNotFoundError as error:
+        info = path.lstat()
+    except FileNotFoundError:
+        if must_exist:
+            raise
+        return
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise InstallError(f"Expected a root-owned directory: {path}.")
+
+
+def check_storage(spec: HostSettings, data: Path) -> None:
+    if spec.mount.resolve() != spec.mount:
+        raise InstallError("The data mount must be a canonical path.")
+    runtime.mount_check(spec.mount, spec.uuid)
+    for parent in (*reversed(spec.home.parents[:2]), spec.home, CONTROL.parent, CONTROL, data):
+        check_root(parent)
+    if shutil.disk_usage(spec.mount).free < spec.free_bytes:
+        raise InstallError("The dedicated disk is below the configured free-space reserve.")
+
+
+def directory(path: Path, owner: str = "root", group: str = "root", mode: str = "0755") -> None:
+    command("install", "-d", "-m", mode, "-o", owner, "-g", group, str(path), sudo=True)
+
+
+def put(source: Path, path: Path, mode: str = "0644", group: str = "root") -> None:
+    command("install", "-m", mode, "-o", "root", "-g", group, str(source), str(path), sudo=True)
+
+
+def root_text(path: Path) -> str:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise InstallError(f"Expected a root-owned configuration file: {path}.")
+    return command("cat", str(path), sudo=True, capture=True)
+
+
+def check_firewall(*, installed: bool) -> None:
+    lines = [
+        line.strip()
+        for line in root_text(NFT_CONFIG).splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if lines[-1:] != [firewall.HOST_INCLUDE]:
         raise InstallError(
-            "Connect to the isolated pilot guest before installing the runner."
-        ) from error
-    if (
-        info.st_uid != 0
-        or info.st_mode & 0o022
-        or not stat.S_ISREG(info.st_mode)
-        or marker.read_text(encoding="utf-8").strip() != name
-    ):
-        raise InstallError("The root-owned guest marker does not match the configured VM.")
-
-
-def runner_service(user: str, group: str, home: Path, days: int, size: int) -> str:
-    # The runner interprets LOGSIZE in MiB. Round up and retain by age.
-    mib = (size + (1 << 20) - 1) >> 20
-    return f"""[Unit]
-Description=Isolated engsys GitHub Actions runner
-After=network-online.target
-Wants=network-online.target
-ConditionPathExists={GUEST_MARKER}
-
-[Service]
-User={user}
-Group={group}
-WorkingDirectory={home}
-ExecStart={home}/bin/runsvc.sh
-Environment=HOME={home}/_work/_home
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
-Environment=RUNNER_LOGSIZE={mib}
-Environment=WORKER_LOGSIZE={mib}
-Environment=RUNNER_LOGRETENTION={days}
-Environment=WORKER_LOGRETENTION={days}
-LogNamespace=engsys
-NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectHome=true
-ProtectSystem=strict
-ReadWritePaths={home}/_work {home}/_diag
-UMask=0077
-Restart=on-failure
-RestartSec=10s
-KillMode=mixed
-TimeoutStopSec=90s
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-
-def install(
-    staging: Path,
-    name: str,
-    user: str,
-    group: str,
-    home: Path,
-    repository: str,
-    label: str,
-    days: int,
-    size: int,
-    backups: int,
-) -> None:
-    if home.exists():
-        raise InstallError(f"{home} already exists. Inspect the previous install before retrying.")
-    command("sudo", "-v")
-    command("apt-get", "update", sudo=True)
-    command(
-        "apt-get",
-        "install",
-        "-y",
-        "ca-certificates",
-        "git",
-        "libicu74",
-        "libssl3t64",
-        "libkrb5-3",
-        "zlib1g",
-        sudo=True,
+            f"Add this top-level line at the end of {NFT_CONFIG}: {firewall.HOST_INCLUDE}"
+        )
+    drop_in = SYSTEMD / "nftables.service.d"
+    check_root(drop_in)
+    args = {
+        "ExecStart": f"{runtime.NFT} -f {NFT_CONFIG}",
+        "ExecReload": f"{runtime.NFT} -f {NFT_CONFIG}",
+        "ExecStop": f"{runtime.NFT} --file {NFT_STOP}",
+    }
+    stock_stop = f"{runtime.NFT} flush ruleset"
+    show = command(
+        "systemctl",
+        "show",
+        "nftables.service",
+        "-p",
+        "ExecStart",
+        "-p",
+        "ExecReload",
+        "-p",
+        "ExecStop",
+        capture=True,
     )
-    runner = staging / "actions-runner.tar.gz"
-    scanner = staging / "gitleaks.tar.gz"
+    for key, value in args.items():
+        line = next((line for line in show.splitlines() if line.startswith(key + "=")), "")
+        allowed = [value, stock_stop] if key == "ExecStop" and not installed else [value]
+        if line.count("argv[]=") != 1 or not any(f"argv[]={item} ;" in line for item in allowed):
+            raise InstallError(f"Unexpected nftables.service {key}. Review the host firewall unit.")
+    command(runtime.NFT, "--check", "--file", str(NFT_CONFIG), sudo=True)
+    if installed:
+        if root_text(NFT_STOP) != firewall.HOST_STOP_RULES:
+            raise InstallError(f"Host firewall stop policy changed: {NFT_STOP}.")
+        command(runtime.NFT, "--check", "--file", str(NFT_STOP), sudo=True)
+
+
+def install_firewall_stop(stage: Path) -> None:
+    drop_in = SYSTEMD / "nftables.service.d"
+    directory(drop_in)
+    for path, content in (
+        (NFT_STOP, firewall.HOST_STOP_RULES),
+        (
+            drop_in / NFT_DROP_IN,
+            f"[Service]\nExecStop=\nExecStop={runtime.NFT} --file {NFT_STOP}\n",
+        ),
+    ):
+        try:
+            if root_text(path) != content:
+                raise InstallError(f"Unexpected content in {path}. Review the host firewall setup.")
+        except FileNotFoundError:
+            staged = stage / path.name
+            staged.write_text(content, encoding="utf-8")
+            put(staged, path)
+
+
+def packages(stage: Path) -> Path:
+    runner = stage / "actions-runner.tar.gz"
+    scanner = stage / "gitleaks.tar.gz"
     download(
         f"https://github.com/actions/runner/releases/download/v{RUNNER_VERSION}/"
         f"actions-runner-linux-x64-{RUNNER_VERSION}.tar.gz",
@@ -137,6 +157,10 @@ def install(
         scanner,
         GITLEAKS_SHA256,
     )
+    bundle = stage / "runner"
+    bundle.mkdir()
+    with tarfile.open(runner) as archive:
+        archive.extractall(bundle, filter="data")
     with tarfile.open(scanner) as archive:
         matches = [
             item for item in archive if item.name.removeprefix("./") == "gitleaks" and item.isfile()
@@ -146,148 +170,262 @@ def install(
         stream = archive.extractfile(matches[0])
         if stream is None:
             raise InstallError("Could not read the Gitleaks binary.")
-        with stream:
-            (staging / "gitleaks").write_bytes(stream.read())
+        with stream, (stage / "gitleaks").open("wb") as target:
+            shutil.copyfileobj(stream, target)
+    return bundle
+
+
+def plan(spec: HostSettings) -> str:
+    return json.dumps(asdict(spec), sort_keys=True, default=str) + "\n"
+
+
+def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
+    if any(
+        path.exists()
+        for path in (
+            spec.home,
+            data,
+            *(
+                SYSTEMD / name
+                for name in units.files(spec, data)
+                if name.endswith((".service", ".timer"))
+            ),
+        )
+    ):
+        raise InstallError("Runner installation paths already exist. Inspect the earlier attempt.")
+    command("sudo", "-v")
+    check_firewall(installed=False)
+    bundle = packages(stage)
+    check_storage(spec, data)
+    directory(data.parent)
+    command("mkdir", "-m", "0750", str(data), sudo=True)
+    initialize_account(spec.user, spec.group, spec.home)
+    command("chgrp", spec.group, str(data), sudo=True)
+    account = pwd.getpwnam(spec.user)
+    uid = account.pw_uid
+    table = "engsys_" + hashlib.sha256(spec.owner.encode()).hexdigest()[:24]
+    manifest = runtime.Runtime(
+        str(spec.mount),
+        spec.uuid,
+        str(spec.home),
+        table,
+        f"{spec.unit}.service",
+        spec.free_bytes,
+        spec.days,
+        spec.log_bytes * (spec.log_backups + 1),
+        spec.user,
+        spec.group,
+        uid,
+        account.pw_gid,
+    )
+    # Keep the whole tree unreachable by the runner UID during privileged writes.
+    directory(spec.home, group=spec.group, mode="0700")
+    entries = sorted(bundle.iterdir())
+    installed = tuple(str(spec.home / entry.name) for entry in entries)
     command(
-        "install",
-        "-m",
-        "0755",
-        str(staging / "gitleaks"),
-        "/usr/local/bin/gitleaks",
+        "cp",
+        "-a",
+        "--no-preserve=ownership",
+        *(str(entry) for entry in entries),
+        str(spec.home),
         sudo=True,
     )
-    if command("/usr/local/bin/gitleaks", "version", capture=True).strip() != GITLEAKS_VERSION:
-        raise InstallError("Gitleaks did not report the expected release version.")
+    command("chgrp", "-Rh", spec.group, *installed, sudo=True)
+    command("chmod", "-R", "u=rwX,g=rX,o=", *installed, sudo=True)
+    for name in ("_work", "_work/_home", "_diag", "_temp", "_temp/registration"):
+        directory(spec.home / name, mode="0700")
+    registration = spec.home / "_temp" / "registration"
+    command("cp", "-a", "--no-preserve=ownership", str(bundle) + "/.", str(registration), sudo=True)
+    command(
+        "chown",
+        "-Rh",
+        f"{spec.user}:{spec.group}",
+        *(str(spec.home / name) for name in ("_work", "_diag", "_temp")),
+        sudo=True,
+    )
+    command("chmod", "0750", str(spec.home), sudo=True)
+    put(Path(runtime.__file__).resolve(), data / "runtime.py", "0640", spec.group)
+    put(stage / "gitleaks", data / "gitleaks", "0750", spec.group)
 
+    files = units.files(spec, data) | {
+        "egress.nft": firewall.policy(table, uid, spec.dns, spec.denied_networks),
+        "runtime.json": json.dumps(asdict(manifest)) + "\n",
+    }
+    journal = Path(f"/etc/systemd/journald@{spec.unit}.conf.d")
+    directory(journal)
+    for name, value in files.items():
+        source = stage / name
+        source.write_text(value, encoding="utf-8")
+        if name.endswith((".service", ".timer")):
+            put(source, SYSTEMD / name)
+        elif name == "retention.conf":
+            put(source, journal / name)
+        elif name == "reserve.sh":
+            put(source, data / name, "0750", spec.group)
+        else:
+            put(source, data / name, "0640", spec.group)
+    install_firewall_stop(stage)
+    command("systemctl", "daemon-reload", sudo=True)
+    check_firewall(installed=True)
+    command("systemctl", "start", f"{spec.unit}-egress.service", sudo=True)
+    saved_plan = stage / "plan.json"
+    saved_plan.write_text(plan(spec), encoding="utf-8")
+    put(saved_plan, data / "plan.json", "0640", spec.group)
+
+
+def transient(
+    spec: HostSettings, data: Path, action: str, *args: str, stdin: str | None = None
+) -> None:
+    writable = " ".join(str(spec.home / name) for name in ("_work", "_diag", "_temp"))
+    mount = units.mount_unit(spec.mount)
+    command(
+        "systemd-run",
+        "--quiet",
+        "--wait",
+        "--pipe",
+        "--collect",
+        f"--unit={spec.unit}-{action}",
+        "--property=Type=exec",
+        f"--property=Requires={spec.unit}-egress.service {spec.unit}-watch.timer",
+        f"--property=BindsTo={mount}",
+        f"--property=After={mount} {spec.unit}-egress.service {spec.unit}-watch.timer",
+        f"--property=ExecStartPre=+{units.program(data, 'verify')}",
+        *(f"--property={option}" for option in units.sandbox(spec, writable)),
+        f"--setenv=HOME={spec.home}/_temp",
+        "/usr/bin/python3",
+        "-I",
+        str(data / "runtime.py"),
+        action,
+        str(data / "runtime.json"),
+        *args,
+        sudo=True,
+        stdin=stdin,
+    )
+
+
+def verify_sandbox(spec: HostSettings, data: Path) -> None:
+    # Create empty, exclusive fixtures in the host namespaces under test.
+    with (
+        NamedTemporaryFile(dir=Path.home(), prefix=".engsys-probe-") as home,
+        NamedTemporaryFile(dir="/tmp", prefix="engsys-probe-") as scratch,  # nosec B108
+        NamedTemporaryFile(dir="/dev/shm", prefix="engsys-probe-") as shared,  # nosec B108
+        socket.create_server(("127.0.0.1", 0)) as server,
+    ):
+        for item in (home, scratch, shared):
+            os.chmod(item.name, 0o644)
+        transient(
+            spec,
+            data,
+            "probe",
+            str(server.getsockname()[1]),
+            home.name,
+            scratch.name,
+            shared.name,
+            f"/proc/{os.getpid()}/cmdline",
+        )
+
+
+def register(spec: HostSettings, data: Path) -> None:
+    check_root(data, must_exist=True)
+    check_root(spec.home, must_exist=True)
+    saved = command("cat", str(data / "plan.json"), sudo=True, capture=True)
+    if saved != plan(spec):
+        raise InstallError("The runner settings differ from the prepared installation.")
+    if "registering" in command("ls", "-1A", str(data), sudo=True, capture=True).splitlines():
+        raise InstallError("Registration already started. Reconcile it in GitHub before retrying.")
+    registration = spec.home / "_temp" / "registration"
+    for root in (registration, spec.home):
+        present = command(
+            "find",
+            str(root),
+            "-maxdepth",
+            "1",
+            "(",
+            "-name",
+            ".runner",
+            "-o",
+            "-name",
+            ".credentials",
+            "-o",
+            "-name",
+            ".credentials_rsaparams",
+            ")",
+            "-print",
+            "-quit",
+            sudo=True,
+            capture=True,
+        )
+        if present:
+            raise InstallError(
+                "Registration already started. Reconcile it in GitHub before retrying."
+            )
+    verify_sandbox(spec, data)
     token = getpass.getpass("Short-lived GitHub repository runner registration token: ").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{12,512}", token):
         raise InstallError("The runner registration token format is invalid.")
-    initialize_account(user, group, home)
-    command("install", "-d", "-m", "0750", "-o", user, "-g", group, str(home), sudo=True)
-    # Only the verified public runner archive is exposed to the unprivileged account.
-    staging.chmod(0o711)
-    runner.chmod(0o644)
-    command(
-        "sudo",
-        "-u",
-        user,
-        "-H",
-        "--",
-        "/usr/bin/python3",
-        "-c",
-        EXTRACT,
-        str(runner),
-        str(home),
-    )
-    command(
-        "sudo",
-        "-u",
-        user,
-        "-H",
-        "--",
-        "/usr/bin/python3",
-        "-c",
-        REGISTER,
-        str(home),
+    control = ("/usr/bin/python3", "-I", str(data / "runtime.py"))
+    manifest = str(data / "runtime.json")
+    command(*control, "mark", manifest, sudo=True)
+    transient(
+        spec,
+        data,
+        "register",
+        str(registration),
         "--url",
-        f"https://github.com/{repository}",
+        f"https://github.com/{spec.repository}",
         "--name",
-        name,
+        spec.name,
         "--no-default-labels",
         "--labels",
-        label,
+        spec.label,
         "--work",
         "_work",
         stdin=token,
     )
     del token
-    command("chown", "-R", "--no-dereference", f"root:{group}", str(home), sudo=True)
-    command("chmod", "-R", "g=rX,o=", str(home), sudo=True)
     command(
-        "install",
-        "-d",
-        "-m",
-        "0700",
-        "-o",
-        user,
-        "-g",
-        group,
-        str(home / "_work"),
-        str(home / "_work" / "_home"),
-        str(home / "_diag"),
+        *control,
+        "seal",
+        manifest,
+        str(registration),
         sudo=True,
     )
-    command("chown", "-R", "--no-dereference", f"{user}:{group}", str(home / "_diag"), sudo=True)
-
-    service = staging / "engsys-runner.service"
-    service.write_text(runner_service(user, group, home, days, size), encoding="utf-8")
-    journal = staging / "retention.conf"
-    limit = size * (backups + 1)
-    journal.write_text(
-        f"[Journal]\nSystemMaxUse={limit}\nRuntimeMaxUse={limit}\nMaxRetentionSec={days}day\n",
-        encoding="utf-8",
-    )
-    directory = "/etc/systemd/journald@engsys.conf.d"
-    command("install", "-d", "-m", "0755", directory, sudo=True)
-    command("install", "-m", "0644", str(journal), directory + "/retention.conf", sudo=True)
-    command(
-        "install",
-        "-m",
-        "0644",
-        str(service),
-        "/etc/systemd/system/engsys-runner.service",
-        sudo=True,
-    )
-    command("systemctl", "daemon-reload", sudo=True)
-    command("systemctl", "enable", "--now", "engsys-runner.service", sudo=True)
-    command("systemctl", "is-active", "engsys-runner.service", sudo=True)
+    command("sudo", "-u", spec.user, "--", "rm", "-r", "--", str(registration))
+    command("systemctl", "enable", "--now", f"{spec.unit}.service", sudo=True)
+    command("systemctl", "is-active", f"{spec.unit}.service", sudo=True)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, required=True)
-    parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--apply", action="store_true", help="prepare the host and verify the sandbox"
+    )
+    mode.add_argument(
+        "--register", action="store_true", help="register and start a prepared runner"
+    )
+    args = parser.parse_args(argv)
     try:
         guard_operator()
-        values = settings(args.env_file)
-        account = r"[a-z_][a-z0-9_-]{0,30}"
-        vm = setting(values, "ENGSYS_GUEST_NAME", GUEST_NAME)
-        require_guest(vm)
-        require_ubuntu("24.04")
+        require_ubuntu("24.04", "26.04")
         if platform.machine() != "x86_64":
-            raise InstallError("The pinned pilot runner and scanner are Linux x86-64 builds.")
-        user = setting(values, "ENGSYS_RUNNER_USER", account)
-        group = setting(values, "ENGSYS_RUNNER_GROUP", account)
-        home = Path(setting(values, "ENGSYS_GUEST_RUNNER_HOME", r"/var/lib/[a-zA-Z0-9_/-]+"))
-        if home != home.resolve() or user == "root" or group == "root":
-            raise InstallError("Use a canonical dedicated home and a non-root service identity.")
-        repository = setting(values, "ENGSYS_GITHUB_REPOSITORY", r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-        label = setting(values, "ENGSYS_RUNNER_LABEL", r"[a-zA-Z0-9][a-zA-Z0-9_-]+")
-        name = setting(values, "ENGSYS_RUNNER_NAME", r"[a-zA-Z0-9][a-zA-Z0-9_-]+")
-        days = int(setting(values, "ENGSYS_LOG_RETENTION_DAYS", r"[1-9][0-9]{0,2}"))
-        size = int(setting(values, "ENGSYS_LOG_MAX_BYTES", r"[1-9][0-9]{0,9}"))
-        backups = int(setting(values, "ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?"))
-        validate_label(label)
-        print(
-            f"Pilot guest {vm}: runner {name}, repository {repository}, label {label}, home {home}."
-        )
+            raise InstallError("The pinned runner and scanner require Linux x86-64.")
+        spec = host_settings(settings(args.env_file))
+        data = CONTROL / spec.owner
+        check_storage(spec, data)
+        print(f"{spec.repository} → {spec.unit}.service ({spec.user}:{spec.group})")
+        print(f"Workspace: {spec.home}; label: {spec.label}; resolver: {spec.dns}")
         if args.apply:
+            with TemporaryDirectory(prefix="engsys-runner-") as folder:
+                prepare(spec, data, Path(folder))
+            verify_sandbox(spec, data)
+        elif args.register:
             if not sys.stdin.isatty():
-                raise InstallError("Use an interactive guest login for the registration prompt.")
-            with TemporaryDirectory(prefix="engsys-guest-install-") as directory:
-                install(
-                    Path(directory),
-                    name,
-                    user,
-                    group,
-                    home,
-                    repository,
-                    label,
-                    days,
-                    size,
-                    backups,
-                )
+                raise InstallError("Use an interactive operator login to register the runner.")
+            command("sudo", "-v")
+            check_firewall(installed=True)
+            register(spec, data)
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Runner installer stopped: {error}", file=sys.stderr)

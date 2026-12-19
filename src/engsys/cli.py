@@ -22,6 +22,7 @@ from .evidence import (
     read_json,
     write_json,
 )
+from .host_config import host_settings
 from .workspace import checkout_identity, git, snapshot
 
 COVERAGE_MIN = 90
@@ -165,7 +166,10 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         else:
             checkout = Path(__file__).resolve().parents[2]
             path = args.env_file or checkout / (".env.example" if args.example else ".env")
-            validate_runner(read_env(path, example=args.example))
+            values = read_env(path, example=args.example)
+            validate_runner(values)
+            if args.example:
+                host_settings(values)
         print("Runner settings: PASS")
         return 0
     if args.check == "secret-scan":

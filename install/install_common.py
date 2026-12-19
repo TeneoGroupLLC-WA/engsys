@@ -25,7 +25,6 @@ from engsys.evidence import EvidenceError as InstallError
 __all__ = ["InstallError", "settings"]
 
 
-GUEST_NAME = r"[a-z](?:[a-z0-9-]{0,10}[a-z0-9])?"
 ACCOUNT_RECORDS = Path("/etc/engsys/identities")
 
 
@@ -119,8 +118,11 @@ def initialize_account(user: str, group: str, home: Path) -> None:
         or account.pw_shell != "/usr/sbin/nologin"
         or set(os.getgrouplist(user, entry.gr_gid)) != {entry.gr_gid}
         or set(entry.gr_mem) - {user}
+        or any(alias.gr_name != group and alias.gr_gid == entry.gr_gid for alias in grp.getgrall())
         or any(
-            member.pw_gid == entry.gr_gid and member.pw_name != user for member in pwd.getpwall()
+            member.pw_name != user
+            and (member.pw_gid == entry.gr_gid or member.pw_uid == account.pw_uid)
+            for member in pwd.getpwall()
         )
     ):
         raise InstallError("The account and group do not match the dedicated service identity.")

@@ -28,7 +28,7 @@ The manual `Pilot CI` workflow runs the same commands as separately named checks
 
 ## Install the pilot runner
 
-The [host installation design](docs/installation.md) specifies the pilot service, its workspace, and the verification required before registration. The replacement host installer is follow-up work. The existing installer entry points are for the earlier nested-guest design.
+Use the [host installation runbook](docs/installation.md) to preview, prepare, and register the pilot service. The preparation step verifies the sandbox before registration starts.
 
 ## Project documents
 

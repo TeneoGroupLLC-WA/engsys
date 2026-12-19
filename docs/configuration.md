@@ -22,7 +22,11 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 
 ### Host runner settings
 
-Keep one private configuration per owner and registration. The host installer design uses the verified data mount, independently recorded filesystem UUID, GitHub owner, registration scope, configured runner name, Linux identity, and resource limits. Derive the runner directory from the mount, a normalized GitHub owner, and the runner name. Validate the owner, repository, and label against the intended registration scope before supplying a token. The current example's `ENGSYS_GUEST_*` settings belong to the superseded nested-guest installer. See the [host installation design](installation.md).
+Use `engsys-<owner>` for both the Linux service user and its private primary group. Choose a stable, lowercase Linux-safe owner slug, such as `engsys-example-org`. Reserve `engsys:engsys` for a future host-level service. Keep each runner out of shared groups so group permissions remain scoped to its owner.
+
+Keep one private configuration per owner and registration. Set `ENGSYS_DATA_MOUNT`, the independently recorded `ENGSYS_DATA_UUID`, and `ENGSYS_DNS_RESOLVER`. Specify any site-private routes with `ENGSYS_PRIVATE_NETWORKS`, a comma-separated list of IPv4 and IPv6 CIDRs. Configure the runner name and repo scope with `ENGSYS_RUNNER_NAME` and `ENGSYS_GITHUB_REPOSITORY`. The installer derives the runner directory from the mount, lowercase GitHub owner, and runner name. Verify the intended GitHub registration scope before supplying a token.
+
+Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTES` when the defaults need tuning for the host. Defaults are 3 GiB soft memory pressure, 4 GiB hard memory, and an 8 GiB disk-space reserve. The configured byte values remain stable when the host's memory allocation varies. See the [host runbook](installation.md).
 
 ### Workflow routing
 
