@@ -20,6 +20,9 @@ NON_PUBLIC_V4 = (
     "203.0.113.0/24",
     "224.0.0.0/3",
 )
+NON_PUBLIC_V6 = ("::/3", "4000::/2", "8000::/1")
+HOST_INCLUDE = 'include "/etc/engsys/runners/*/egress.nft"'
+HOST_STOP_RULES = "flush ruleset\n" + HOST_INCLUDE + "\n"
 
 
 def policy(table: str, uid: int, resolver: str, private: tuple[str, ...]) -> str:

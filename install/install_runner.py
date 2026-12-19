@@ -40,6 +40,9 @@ GITLEAKS_VERSION = "8.30.1"
 GITLEAKS_SHA256 = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
 CONTROL = Path("/etc/engsys/runners")
 SYSTEMD = Path("/etc/systemd/system")
+NFT_CONFIG = Path("/etc/nftables.conf")
+NFT_DROP_IN = "60-engsys-policy.conf"
+NFT_STOP = Path("/etc/engsys/nftables-stop.nft")
 
 
 def check_root(path: Path, *, must_exist: bool = False) -> None:
@@ -69,6 +72,74 @@ def directory(path: Path, owner: str = "root", group: str = "root", mode: str = 
 
 def put(source: Path, path: Path, mode: str = "0644", group: str = "root") -> None:
     command("install", "-m", mode, "-o", "root", "-g", group, str(source), str(path), sudo=True)
+
+
+def root_text(path: Path) -> str:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise InstallError(f"Expected a root-owned configuration file: {path}.")
+    return command("cat", str(path), sudo=True, capture=True)
+
+
+def check_firewall(*, installed: bool) -> None:
+    lines = [
+        line.strip()
+        for line in root_text(NFT_CONFIG).splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if lines[-1:] != [firewall.HOST_INCLUDE]:
+        raise InstallError(
+            f"Add this top-level line at the end of {NFT_CONFIG}: {firewall.HOST_INCLUDE}"
+        )
+    drop_in = SYSTEMD / "nftables.service.d"
+    check_root(drop_in)
+    args = {
+        "ExecStart": f"{runtime.NFT} -f {NFT_CONFIG}",
+        "ExecReload": f"{runtime.NFT} -f {NFT_CONFIG}",
+        "ExecStop": f"{runtime.NFT} --file {NFT_STOP}",
+    }
+    stock_stop = f"{runtime.NFT} flush ruleset"
+    show = command(
+        "systemctl",
+        "show",
+        "nftables.service",
+        "-p",
+        "ExecStart",
+        "-p",
+        "ExecReload",
+        "-p",
+        "ExecStop",
+        capture=True,
+    )
+    for key, value in args.items():
+        line = next((line for line in show.splitlines() if line.startswith(key + "=")), "")
+        allowed = [value, stock_stop] if key == "ExecStop" and not installed else [value]
+        if line.count("argv[]=") != 1 or not any(f"argv[]={item} ;" in line for item in allowed):
+            raise InstallError(f"Unexpected nftables.service {key}. Review the host firewall unit.")
+    command(runtime.NFT, "--check", "--file", str(NFT_CONFIG), sudo=True)
+    if installed:
+        if root_text(NFT_STOP) != firewall.HOST_STOP_RULES:
+            raise InstallError(f"Host firewall stop policy changed: {NFT_STOP}.")
+        command(runtime.NFT, "--check", "--file", str(NFT_STOP), sudo=True)
+
+
+def install_firewall_stop(stage: Path) -> None:
+    drop_in = SYSTEMD / "nftables.service.d"
+    directory(drop_in)
+    for path, content in (
+        (NFT_STOP, firewall.HOST_STOP_RULES),
+        (
+            drop_in / NFT_DROP_IN,
+            f"[Service]\nExecStop=\nExecStop={runtime.NFT} --file {NFT_STOP}\n",
+        ),
+    ):
+        try:
+            if root_text(path) != content:
+                raise InstallError(f"Unexpected content in {path}. Review the host firewall setup.")
+        except FileNotFoundError:
+            staged = stage / path.name
+            staged.write_text(content, encoding="utf-8")
+            put(staged, path)
 
 
 def packages(stage: Path) -> Path:
@@ -123,6 +194,7 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     ):
         raise InstallError("Runner installation paths already exist. Inspect the earlier attempt.")
     command("sudo", "-v")
+    check_firewall(installed=False)
     bundle = packages(stage)
     check_storage(spec, data)
     directory(data.parent)
@@ -146,15 +218,32 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
         uid,
         account.pw_gid,
     )
-    directory(spec.home, group=spec.group, mode="0750")
-    command("cp", "-a", "--no-preserve=ownership", str(bundle) + "/.", str(spec.home), sudo=True)
-    command("chgrp", "-Rh", spec.group, str(spec.home), sudo=True)
-    command("chmod", "-R", "u=rwX,g=rX,o=", str(spec.home), sudo=True)
+    # Keep the whole tree unreachable by the runner UID during privileged writes.
+    directory(spec.home, group=spec.group, mode="0700")
+    entries = sorted(bundle.iterdir())
+    installed = tuple(str(spec.home / entry.name) for entry in entries)
+    command(
+        "cp",
+        "-a",
+        "--no-preserve=ownership",
+        *(str(entry) for entry in entries),
+        str(spec.home),
+        sudo=True,
+    )
+    command("chgrp", "-Rh", spec.group, *installed, sudo=True)
+    command("chmod", "-R", "u=rwX,g=rX,o=", *installed, sudo=True)
     for name in ("_work", "_work/_home", "_diag", "_temp", "_temp/registration"):
-        directory(spec.home / name, spec.user, spec.group, "0700")
+        directory(spec.home / name, mode="0700")
     registration = spec.home / "_temp" / "registration"
     command("cp", "-a", "--no-preserve=ownership", str(bundle) + "/.", str(registration), sudo=True)
-    command("chown", "-Rh", f"{spec.user}:{spec.group}", str(registration), sudo=True)
+    command(
+        "chown",
+        "-Rh",
+        f"{spec.user}:{spec.group}",
+        *(str(spec.home / name) for name in ("_work", "_diag", "_temp")),
+        sudo=True,
+    )
+    command("chmod", "0750", str(spec.home), sudo=True)
     put(Path(runtime.__file__).resolve(), data / "runtime.py", "0640", spec.group)
     put(stage / "gitleaks", data / "gitleaks", "0750", spec.group)
 
@@ -175,7 +264,9 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
             put(source, data / name, "0750", spec.group)
         else:
             put(source, data / name, "0640", spec.group)
+    install_firewall_stop(stage)
     command("systemctl", "daemon-reload", sudo=True)
+    check_firewall(installed=True)
     command("systemctl", "start", f"{spec.unit}-egress.service", sudo=True)
     saved_plan = stage / "plan.json"
     saved_plan.write_text(plan(spec), encoding="utf-8")
@@ -186,6 +277,7 @@ def transient(
     spec: HostSettings, data: Path, action: str, *args: str, stdin: str | None = None
 ) -> None:
     writable = " ".join(str(spec.home / name) for name in ("_work", "_diag", "_temp"))
+    mount = units.mount_unit(spec.mount)
     command(
         "systemd-run",
         "--quiet",
@@ -193,8 +285,10 @@ def transient(
         "--pipe",
         "--collect",
         f"--unit={spec.unit}-{action}",
+        "--property=Type=exec",
         f"--property=Requires={spec.unit}-egress.service {spec.unit}-watch.timer",
-        f"--property=After={spec.unit}-egress.service {spec.unit}-watch.timer",
+        f"--property=BindsTo={mount}",
+        f"--property=After={mount} {spec.unit}-egress.service {spec.unit}-watch.timer",
         f"--property=ExecStartPre=+{units.program(data, 'verify')}",
         *(f"--property={option}" for option in units.sandbox(spec, writable)),
         f"--setenv=HOME={spec.home}/_temp",
@@ -210,12 +304,14 @@ def transient(
 
 
 def verify_sandbox(spec: HostSettings, data: Path) -> None:
+    # Create empty, exclusive fixtures in the host namespaces under test.
     with (
         NamedTemporaryFile(dir=Path.home(), prefix=".engsys-probe-") as home,
         NamedTemporaryFile(dir="/tmp", prefix="engsys-probe-") as scratch,  # nosec B108
+        NamedTemporaryFile(dir="/dev/shm", prefix="engsys-probe-") as shared,  # nosec B108
         socket.create_server(("127.0.0.1", 0)) as server,
     ):
-        for item in (home, scratch):
+        for item in (home, scratch, shared):
             os.chmod(item.name, 0o644)
         transient(
             spec,
@@ -224,6 +320,7 @@ def verify_sandbox(spec: HostSettings, data: Path) -> None:
             str(server.getsockname()[1]),
             home.name,
             scratch.name,
+            shared.name,
             f"/proc/{os.getpid()}/cmdline",
         )
 
@@ -327,6 +424,7 @@ def main(argv: list[str] | None = None) -> int:
             if not sys.stdin.isatty():
                 raise InstallError("Use an interactive operator login to register the runner.")
             command("sudo", "-v")
+            check_firewall(installed=True)
             register(spec, data)
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

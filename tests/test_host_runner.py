@@ -96,6 +96,7 @@ def test_host_settings_reject_unsafe_syntax(values, key, bad, message):
 
 
 def test_units_render_sandbox_dependency_and_reserved_outputs(spec):
+    spec = replace(spec, denied_networks=("203.0.114.0/24", "2001:db8:100::/48"))
     data = Path("/etc/engsys/runners/example-org")
     files = units.files(replace(spec, log_bytes=(1 << 20) + 1), data)
     assert set(files) == {
@@ -112,6 +113,8 @@ def test_units_render_sandbox_dependency_and_reserved_outputs(spec):
         "Group=ci-group",
         "ProtectHome=yes",
         "PrivateTmp=yes",
+        "PrivateIPC=yes",
+        "TemporaryFileSystem=/dev/shm:rw,nosuid,nodev,noexec,mode=1777",
         "ProtectProc=invisible",
         "ProcSubset=pid",
         "ProtectSystem=strict",
@@ -122,9 +125,16 @@ def test_units_render_sandbox_dependency_and_reserved_outputs(spec):
         "ProtectKernelTunables=yes",
         "ProtectKernelModules=yes",
         "ProtectKernelLogs=yes",
+        "ProtectControlGroups=yes",
+        "ProtectClock=yes",
+        "ProtectHostname=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
         "RestrictNamespaces=yes",
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
         "SystemCallArchitectures=native",
+        "Type=exec",
+        "IPAddressAllow=127.0.0.53",
         "UMask=0077",
         "MemoryHigh=3221225472",
         "MemoryMax=4294967296",
@@ -138,6 +148,9 @@ def test_units_render_sandbox_dependency_and_reserved_outputs(spec):
         "Environment=WORKER_LOGRETENTION=7",
         "LogNamespace=engsys-example-org",
         f"RequiresMountsFor={spec.mount}",
+        f"BindsTo={units.mount_unit(spec.mount)}",
+        f"After=network-online.target {units.mount_unit(spec.mount)} "
+        "engsys-example-org-egress.service engsys-example-org-watch.timer",
         f"ConditionPathExists={data}/registered",
         "Requires=engsys-example-org-egress.service engsys-example-org-watch.timer",
         f"ExecStart={spec.home}/bin/runsvc.sh",
@@ -158,7 +171,16 @@ def test_units_render_sandbox_dependency_and_reserved_outputs(spec):
     )
     assert "RemainAfterExit=yes" in files["engsys-example-org-egress.service"]
     assert "After=nftables.service" in files["engsys-example-org-egress.service"]
-    assert "OnUnitActiveSec=15s" in files["engsys-example-org-watch.timer"]
+    assert "OnUnitInactiveSec=15s" in files["engsys-example-org-watch.timer"]
+    address_block = next(line for line in service.splitlines() if line.startswith("IPAddressDeny="))
+    assert address_block.removeprefix("IPAddressDeny=").split() == [
+        *runner.firewall.NON_PUBLIC_V4,
+        "::/3",
+        "4000::/2",
+        "8000::/1",
+        *spec.denied_networks,
+    ]
+    assert units.mount_unit(Path("/srv/test-disk/next_dir")) == r"srv-test\x2ddisk-next_dir.mount"
     assert (
         f"{data}/runtime.py watch {data}/runtime.json" in files["engsys-example-org-watch.service"]
     )
@@ -181,6 +203,155 @@ def test_root_paths_refuse_links_and_non_root_state(tmp_path, monkeypatch):
         )
         with pytest.raises(InstallError, match="root-owned directory"):
             runner.check_root(missing)
+
+
+@pytest.mark.parametrize("damage", [None, "mode", "owner", "link", "directory"])
+def test_firewall_input_must_be_a_protected_regular_file(tmp_path, monkeypatch, damage):
+    path = tmp_path / "config"
+    path.write_text("private config")
+    path.chmod(0o644)
+    if damage == "link":
+        path.rename(tmp_path / "original")
+        path.symlink_to(tmp_path / "original")
+    elif damage == "directory":
+        path.unlink()
+        path.mkdir()
+    elif damage == "mode":
+        path.chmod(0o664)
+    info = path.lstat()
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda _: SimpleNamespace(st_uid=int(damage == "owner"), st_mode=info.st_mode),
+    )
+    calls = []
+
+    def read(*args, **options):
+        calls.append((args, options))
+        return path.read_text()
+
+    monkeypatch.setattr(runner, "command", read)
+    if damage:
+        with pytest.raises(InstallError, match="root-owned configuration file"):
+            runner.root_text(path)
+        assert not calls
+    else:
+        assert runner.root_text(path) == "private config"
+        assert calls == [(("cat", str(path)), {"sudo": True, "capture": True})]
+
+
+@pytest.mark.parametrize(
+    ("installed", "variation", "error"),
+    [
+        (False, "stock", None),
+        (False, "managed", None),
+        (True, "managed", None),
+        (True, "stock", "ExecStop"),
+        (True, "changed-stop-rules", "stop policy changed"),
+        (False, "missing-include", "top-level line"),
+        (False, "include-before-flush", "top-level line"),
+        (False, "wrong-start", "ExecStart"),
+        (False, "extra-reload", "ExecReload"),
+        (False, "missing-reload", "ExecReload"),
+    ],
+)
+def test_firewall_requires_atomic_host_reload_and_stop(
+    tmp_path, monkeypatch, installed, variation, error
+):
+    monkeypatch.setattr(runner, "SYSTEMD", tmp_path)
+    include = 'include "/etc/engsys/runners/*/egress.nft"'
+    config = "flush ruleset\n" + include + "\n\n# footer\n"
+    if variation == "missing-include":
+        config = "flush ruleset\n"
+    elif variation == "include-before-flush":
+        config = include + "\nflush ruleset\n"
+    stop_rules = "flush ruleset\n" + include + "\n"
+    if variation == "changed-stop-rules":
+        stop_rules = "flush ruleset\n"
+    contents = {runner.NFT_CONFIG: config, runner.NFT_STOP: stop_rules}
+    monkeypatch.setattr(runner, "root_text", contents.__getitem__)
+    nft = "/usr/sbin/nft"
+    launch = f"{nft} -f /etc/nftables.conf"
+    stop = f"{nft} --file /etc/engsys/nftables-stop.nft"
+    if variation == "stock":
+        stop = f"{nft} flush ruleset"
+    start = launch + ".local" if variation == "wrong-start" else launch
+    output = f"ExecStart={{ argv[]={start} ; }}\nExecStop={{ argv[]={stop} ; }}\n"
+    if variation != "missing-reload":
+        reload = f"{{ argv[]={launch} ; }}"
+        output += "ExecReload=" + (reload * 2 if variation == "extra-reload" else reload) + "\n"
+    calls = []
+
+    def command(*args, **kwargs):
+        calls.append((args, kwargs))
+        if args[0] == "systemctl":
+            return output
+        return ""
+
+    monkeypatch.setattr(runner, "command", command)
+    if error:
+        with pytest.raises(InstallError, match=error):
+            runner.check_firewall(installed=installed)
+        if error == "top-level line":
+            assert not calls
+        return
+    runner.check_firewall(installed=installed)
+    assert calls == [
+        (
+            (
+                "systemctl",
+                "show",
+                "nftables.service",
+                "-p",
+                "ExecStart",
+                "-p",
+                "ExecReload",
+                "-p",
+                "ExecStop",
+            ),
+            {"capture": True},
+        ),
+        ((nft, "--check", "--file", "/etc/nftables.conf"), {"sudo": True}),
+        *(
+            [((nft, "--check", "--file", "/etc/engsys/nftables-stop.nft"), {"sudo": True})]
+            if installed
+            else []
+        ),
+    ]
+
+
+def test_installs_shared_nftables_stop_without_overwriting_operator_changes(tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    drop_in = tmp_path / "nftables.service.d"
+    nft_stop = tmp_path / "nftables-stop.nft"
+    command_file = drop_in / "60-engsys-policy.conf"
+    monkeypatch.setattr(runner, "SYSTEMD", tmp_path)
+    monkeypatch.setattr(runner, "NFT_STOP", nft_stop)
+    monkeypatch.setattr(runner, "root_text", lambda path: path.read_text())
+    monkeypatch.setattr(runner, "directory", lambda path: path.mkdir(exist_ok=True))
+
+    written = []
+
+    def put(source, path):
+        assert source.parent == stage and source.name == path.name
+        written.append(path)
+        path.write_text(source.read_text())
+
+    monkeypatch.setattr(runner, "put", put)
+    runner.install_firewall_stop(stage)
+    assert written == [nft_stop, command_file]
+    assert nft_stop.read_text() == 'flush ruleset\ninclude "/etc/engsys/runners/*/egress.nft"\n'
+    assert command_file.read_text() == (
+        f"[Service]\nExecStop=\nExecStop=/usr/sbin/nft --file {nft_stop}\n"
+    )
+    runner.install_firewall_stop(stage)
+    assert written == [nft_stop, command_file]
+    nft_stop.write_text("operator changes")
+    with pytest.raises(InstallError, match="Unexpected content"):
+        runner.install_firewall_stop(stage)
+    assert nft_stop.read_text() == "operator changes"
+    assert written == [nft_stop, command_file]
 
 
 def test_storage_checks_configured_mount_and_parent_paths(spec, tmp_path, monkeypatch):
@@ -318,16 +489,25 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
     data = tmp_path / "control"
     stage = tmp_path / "stage"
     stage.mkdir()
+    bundle = stage / "runner"
+    bundle.mkdir()
+    (bundle / "bin").mkdir()
+    (bundle / "config.sh").touch()
     monkeypatch.setattr(runner, "command", lambda *args, **kwargs: calls.append((args, kwargs)))
     monkeypatch.setattr(runner, "packages", lambda path: path / "runner")
+    monkeypatch.setattr(runner, "check_firewall", lambda **kw: calls.append(("firewall-check", kw)))
+    monkeypatch.setattr(
+        runner, "install_firewall_stop", lambda path: calls.append(("firewall-stop", path))
+    )
     monkeypatch.setattr(runner, "check_storage", lambda *args: calls.append(args))
     monkeypatch.setattr(runner, "initialize_account", lambda *args: calls.append(args))
     monkeypatch.setattr(
         runner.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=388, pw_gid=402)
     )
     runner.prepare(spec, data, stage)
-    assert calls[:7] == [
+    assert calls[:8] == [
         (("sudo", "-v"), {}),
+        ("firewall-check", {"installed": False}),
         (spec, data),
         (
             ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", str(data.parent)),
@@ -337,17 +517,24 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
         (spec.user, spec.group, spec.home),
         (("chgrp", spec.group, str(data)), {"sudo": True}),
         (
-            ("install", "-d", "-m", "0750", "-o", "root", "-g", spec.group, str(spec.home)),
+            ("install", "-d", "-m", "0700", "-o", "root", "-g", spec.group, str(spec.home)),
             {"sudo": True},
         ),
     ]
     journal = "/etc/systemd/journald@engsys-example-org.conf.d"
     registration = spec.home / "_temp/registration"
-    bundle = str(stage / "runner") + "/."
+    program = tuple(str(spec.home / name) for name in ("bin", "config.sh"))
     expected = [
-        ("cp", "-a", "--no-preserve=ownership", bundle, str(spec.home)),
-        ("chgrp", "-Rh", spec.group, str(spec.home)),
-        ("chmod", "-R", "u=rwX,g=rX,o=", str(spec.home)),
+        (
+            "cp",
+            "-a",
+            "--no-preserve=ownership",
+            str(bundle / "bin"),
+            str(bundle / "config.sh"),
+            str(spec.home),
+        ),
+        ("chgrp", "-Rh", spec.group, *program),
+        ("chmod", "-R", "u=rwX,g=rX,o=", *program),
         *(
             (
                 "install",
@@ -355,15 +542,21 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
                 "-m",
                 "0700",
                 "-o",
-                spec.user,
+                "root",
                 "-g",
-                spec.group,
+                "root",
                 str(spec.home / name),
             )
             for name in ("_work", "_work/_home", "_diag", "_temp", "_temp/registration")
         ),
-        ("cp", "-a", "--no-preserve=ownership", bundle, str(registration)),
-        ("chown", "-Rh", f"{spec.user}:{spec.group}", str(registration)),
+        ("cp", "-a", "--no-preserve=ownership", str(bundle) + "/.", str(registration)),
+        (
+            "chown",
+            "-Rh",
+            f"{spec.user}:{spec.group}",
+            *(str(spec.home / name) for name in ("_work", "_diag", "_temp")),
+        ),
+        ("chmod", "0750", str(spec.home)),
         (
             "install",
             "-m",
@@ -456,7 +649,10 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
             str(data / "plan.json"),
         ),
     ]
-    assert calls[7:] == [(args, {"sudo": True}) for args in expected]
+    remaining = [(args, {"sudo": True}) for args in expected]
+    remaining.insert(-3, ("firewall-stop", stage))
+    remaining.insert(-2, ("firewall-check", {"installed": True}))
+    assert calls[8:] == remaining
     manifest = runtime.Runtime.load(stage / "runtime.json")
     assert manifest == runtime.Runtime(
         str(spec.mount),
@@ -515,9 +711,14 @@ def test_transient_uses_the_same_policy_unit_and_pipes_registration_token(
         "--property=Requires=engsys-example-org-egress.service engsys-example-org-watch.timer"
         in args
     )
+    mount = units.mount_unit(spec.mount)
+    assert f"--property=BindsTo={mount}" in args
     assert (
-        "--property=After=engsys-example-org-egress.service engsys-example-org-watch.timer" in args
+        f"--property=After={mount} engsys-example-org-egress.service engsys-example-org-watch.timer"
+        in args
     )
+    assert "--property=Type=exec" in args
+    assert "--property=IPAddressAllow=127.0.0.53" in args
     assert (
         f"--property=ExecStartPre=+/usr/bin/python3 -I {data}/runtime.py verify {data}/runtime.json"
         in args
@@ -658,6 +859,7 @@ def test_cli_preview_apply_and_registration_are_distinct(
     monkeypatch.setattr(runner, "prepare", lambda *args: calls.append(("prepare", *args)))
     monkeypatch.setattr(runner, "verify_sandbox", lambda *args: calls.append(("probe", *args)))
     monkeypatch.setattr(runner, "register", lambda *args: calls.append(("register", *args)))
+    monkeypatch.setattr(runner, "check_firewall", lambda **kw: calls.append(("firewall", kw)))
     monkeypatch.setattr(runner, "command", lambda *args: calls.append(args))
     monkeypatch.setattr(runner.sys, "stdin", SimpleNamespace(isatty=lambda: tty))
     assert runner.main(["--env-file", str(config), *args]) == expected
@@ -668,7 +870,11 @@ def test_cli_preview_apply_and_registration_are_distinct(
         assert not calls[3][3].exists()
         assert calls[4:] == [("probe", spec, data)]
     elif args == ["--register"] and tty:
-        assert calls[3:] == [("sudo", "-v"), ("register", spec, data)]
+        assert calls[3:] == [
+            ("sudo", "-v"),
+            ("firewall", {"installed": True}),
+            ("register", spec, data),
+        ]
     else:
         assert len(calls) == 3
 
@@ -712,6 +918,7 @@ def test_policy_load_validation_and_loss_shut_down_only_the_intended_listener(
         runtime, "policy_digest", lambda table: digest if table == service.table else ""
     )
     monkeypatch.setattr(runtime, "identity_check", lambda actual: None)
+    monkeypatch.setattr(runtime, "mount_check", lambda path, uuid: None)
     runtime.load_policy(service, tmp_path)
     rules = str(tmp_path / "egress.nft")
     assert calls == [
@@ -723,35 +930,49 @@ def test_policy_load_validation_and_loss_shut_down_only_the_intended_listener(
     runtime.watch(service, tmp_path)
     assert len(calls) == 2
     digest = "changed"
-    with pytest.raises(ValueError, match="changed"):
-        runtime.watch(service, tmp_path)
-    assert calls[-1] == (
+    targets = (service.unit, "engsys-example-probe.service", "engsys-example-register.service")
+    shutdown = [
+        (
+            ((runtime.SYSTEMCTL, "kill", "--kill-whom=all", "--signal=SIGKILL", *targets),),
+            {"check": False},
+        ),
         (
             (
-                runtime.SYSTEMCTL,
-                "stop",
-                service.unit,
-                "engsys-example-probe.service",
-                "engsys-example-register.service",
+                (
+                    runtime.SYSTEMCTL,
+                    "stop",
+                    *targets,
+                    "engsys-example-egress.service",
+                    "engsys-example-watch.timer",
+                ),
             ),
+            {"check": False},
         ),
-        {"check": False},
-    )
+    ]
+    with pytest.raises(ValueError, match="changed"):
+        runtime.watch(service, tmp_path)
+    assert calls[-2:] == shutdown
     receipt.unlink()
     with pytest.raises(FileNotFoundError):
         runtime.watch(service, tmp_path)
-    assert calls[-1] == (
-        (
-            (
-                runtime.SYSTEMCTL,
-                "stop",
-                service.unit,
-                "engsys-example-probe.service",
-                "engsys-example-register.service",
-            ),
-        ),
-        {"check": False},
-    )
+    assert calls[-2:] == shutdown
+
+    def missing_mount(path, uuid):
+        assert (path, uuid) == (Path(service.mount), service.uuid)
+        raise ValueError("mount unavailable")
+
+    monkeypatch.setattr(runtime, "mount_check", missing_mount)
+    with pytest.raises(ValueError, match="mount unavailable"):
+        runtime.watch(service, tmp_path)
+    assert calls[-2:] == shutdown
+
+    def invalid_mount_table(_path, _uuid):
+        raise TypeError("invalid mount data")
+
+    monkeypatch.setattr(runtime, "mount_check", invalid_mount_table)
+    with pytest.raises(TypeError, match="invalid mount data"):
+        runtime.watch(service, tmp_path)
+    assert calls[-2:] == shutdown
 
 
 def test_register_executes_config_under_the_runner_using_stdin(monkeypatch, tmp_path):
@@ -995,23 +1216,32 @@ def test_runtime_fails_on_missing_manifest(tmp_path, capsys):
 def test_sandbox_verification_supplies_live_world_readable_fixtures(spec, tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     seen = []
+    factory = runner.NamedTemporaryFile
+    shm = tmp_path / "shm"
+    shm.mkdir()
 
-    def transient(actual_spec, data, mode, port, operator_home, scratch, process):
+    def temporary(*, dir, prefix):
+        return factory(dir=shm if dir == "/dev/shm" else dir, prefix=prefix)
+
+    monkeypatch.setattr(runner, "NamedTemporaryFile", temporary)
+
+    def transient(actual_spec, data, mode, port, operator_home, scratch, shared, process):
         assert actual_spec is spec and data == tmp_path and mode == "probe"
         assert int(port) >= 1024
         assert Path(operator_home).parent == tmp_path
         assert Path(scratch).parent == Path("/tmp")
+        assert Path(shared).parent == shm
         assert process == f"/proc/{os.getpid()}/cmdline"
         assert Path(operator_home).name.startswith(".engsys-probe-")
         assert Path(scratch).name.startswith("engsys-probe-")
-        for name in (operator_home, scratch):
+        for name in (operator_home, scratch, shared):
             assert stat.S_IMODE(Path(name).stat().st_mode) == 0o644
             assert Path(name).read_bytes() == b""
             seen.append(Path(name))
 
     monkeypatch.setattr(runner, "transient", transient)
     runner.verify_sandbox(spec, tmp_path)
-    assert len(seen) == 2 and all(not path.exists() for path in seen)
+    assert len(seen) == 3 and all(not path.exists() for path in seen)
 
 
 @pytest.mark.parametrize(

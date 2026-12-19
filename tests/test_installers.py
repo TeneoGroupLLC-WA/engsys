@@ -132,7 +132,7 @@ def test_command_elevates_arguments_without_shell_or_stdin_in_argv(monkeypatch):
 def identities(pilot, monkeypatch, tmp_path):
     records = tmp_path / "identities"
     receipt = records / f"{pilot.service_user}.json"
-    group = SimpleNamespace(gr_gid=302, gr_mem=[])
+    group = SimpleNamespace(gr_name=pilot.service_group, gr_gid=302, gr_mem=[])
     user = SimpleNamespace(
         pw_name=pilot.service_user,
         pw_uid=303,
@@ -181,6 +181,7 @@ def identities(pilot, monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "lstat", lookup)
     monkeypatch.setattr(common, "ACCOUNT_RECORDS", records)
     monkeypatch.setattr(common.grp, "getgrnam", state.groups.__getitem__)
+    monkeypatch.setattr(common.grp, "getgrall", lambda: list(state.groups.values()))
     monkeypatch.setattr(common.pwd, "getpwnam", state.users.__getitem__)
     monkeypatch.setattr(common.pwd, "getpwall", lambda: list(state.users.values()))
     monkeypatch.setattr(os, "getgrouplist", lambda *_args: state.memberships)
@@ -257,11 +258,13 @@ def test_refuses_to_reuse_an_identity_with_drift(pilot, identities, target, fiel
     assert len(identities.calls) == 4
 
 
-@pytest.mark.parametrize("primary", [True, False])
-def test_refuses_to_reuse_a_shared_or_privileged_identity(pilot, identities, primary):
+@pytest.mark.parametrize("shared", ["primary", "supplementary", "alias"])
+def test_refuses_to_reuse_a_shared_or_privileged_identity(pilot, identities, shared):
     common.initialize_account(pilot.service_user, pilot.service_group, pilot.mount)
-    if primary:
+    if shared == "primary":
         identities.users["other"] = SimpleNamespace(pw_name="other", pw_gid=302)
+    elif shared == "alias":
+        identities.groups["other"] = SimpleNamespace(gr_name="other", gr_gid=302)
     else:
         identities.memberships.append(456)
     with pytest.raises(common.InstallError, match="do not match"):

@@ -18,6 +18,7 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 NFT = "/usr/sbin/nft"
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -115,7 +116,11 @@ def load_policy(spec: Runtime, directory: Path) -> None:
     rules = str(directory / "egress.nft")
     subprocess.run((NFT, "--check", "--file", rules), check=True)
     subprocess.run((NFT, "--file", rules), check=True)
-    (directory / "policy.sha256").write_text(policy_digest(spec.table) + "\n", encoding="ascii")
+    digest = policy_digest(spec.table)
+    with TemporaryDirectory(dir=directory) as stage:
+        replacement = Path(stage) / "policy.sha256"
+        replacement.write_text(digest + "\n", encoding="ascii")
+        replacement.replace(directory / replacement.name)
 
 
 def verify_policy(spec: Runtime, directory: Path) -> None:
@@ -126,12 +131,20 @@ def verify_policy(spec: Runtime, directory: Path) -> None:
 
 def watch(spec: Runtime, directory: Path) -> None:
     try:
+        mount_check(Path(spec.mount), spec.uuid)
         identity_check(spec)
         verify_policy(spec, directory)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+    except Exception:
         prefix = spec.unit.removesuffix(".service")
+        runners = (spec.unit, f"{prefix}-probe.service", f"{prefix}-register.service")
         subprocess.run(
-            (SYSTEMCTL, "stop", spec.unit, f"{prefix}-probe.service", f"{prefix}-register.service"),
+            (SYSTEMCTL, "kill", "--kill-whom=all", "--signal=SIGKILL", *runners),
+            check=False,
+        )
+        # The two transient units may already have exited. Always reset the
+        # persistent policy unit so a later start reloads the isolated table.
+        subprocess.run(
+            (SYSTEMCTL, "stop", *runners, f"{prefix}-egress.service", f"{prefix}-watch.timer"),
             check=False,
         )
         raise
@@ -187,9 +200,9 @@ def seal(spec: Runtime, source: Path) -> None:
         path = Path(spec.home) / name
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(data)
+            stream.flush()
             os.fchown(stream.fileno(), 0, spec.gid)
             os.fchmod(stream.fileno(), 0o640)
-            stream.flush()
             os.fsync(stream.fileno())
     sync_directory(Path(spec.home))
 

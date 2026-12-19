@@ -118,6 +118,7 @@ def initialize_account(user: str, group: str, home: Path) -> None:
         or account.pw_shell != "/usr/sbin/nologin"
         or set(os.getgrouplist(user, entry.gr_gid)) != {entry.gr_gid}
         or set(entry.gr_mem) - {user}
+        or any(alias.gr_name != group and alias.gr_gid == entry.gr_gid for alias in grp.getgrall())
         or any(
             member.pw_name != user
             and (member.pw_gid == entry.gr_gid or member.pw_uid == account.pw_uid)
