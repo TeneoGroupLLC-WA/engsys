@@ -142,6 +142,15 @@ def install_firewall_stop(stage: Path) -> None:
             put(staged, path)
 
 
+def publish_egress(source: Path, data: Path, group: str) -> None:
+    pending = data / ".egress.nft.pending"
+    put(source, pending, "0640", group)
+    for base in (NFT_CONFIG, NFT_STOP):
+        batch = f'include "{base}"\ninclude "{pending}"\n'
+        command(runtime.NFT, "--check", "--file", "-", sudo=True, stdin=batch)
+    command("mv", "-T", "--", str(pending), str(data / "egress.nft"), sudo=True)
+
+
 def packages(stage: Path) -> Path:
     runner = stage / "actions-runner.tar.gz"
     scanner = stage / "gitleaks.tar.gz"
@@ -247,10 +256,7 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     put(Path(runtime.__file__).resolve(), data / "runtime.py", "0640", spec.group)
     put(stage / "gitleaks", data / "gitleaks", "0750", spec.group)
 
-    files = units.files(spec, data) | {
-        "egress.nft": firewall.policy(table, uid, spec.dns, spec.denied_networks),
-        "runtime.json": json.dumps(asdict(manifest)) + "\n",
-    }
+    files = units.files(spec, data) | {"runtime.json": json.dumps(asdict(manifest)) + "\n"}
     journal = Path(f"/etc/systemd/journald@{spec.unit}.conf.d")
     directory(journal)
     for name, value in files.items():
@@ -267,6 +273,9 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     install_firewall_stop(stage)
     command("systemctl", "daemon-reload", sudo=True)
     check_firewall(installed=True)
+    egress = stage / "egress.nft"
+    egress.write_text(firewall.policy(table, uid, spec.dns, spec.denied_networks), encoding="utf-8")
+    publish_egress(egress, data, spec.group)
     command("systemctl", "start", f"{spec.unit}-egress.service", sudo=True)
     saved_plan = stage / "plan.json"
     saved_plan.write_text(plan(spec), encoding="utf-8")

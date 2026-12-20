@@ -26,6 +26,8 @@ If the watch stops the runner, inspect its systemd watch journal, then restore t
 
 When retiring an owner, remove its GitHub registration and stop its runner units before removing its `egress.nft` fragment. Remove that owner's table before releasing its reserved UID. The host firewall transactions keep loading fragments that remain on disk, even while a runner is offline.
 
+The installer validates the complete host load and stop transactions with the candidate runner fragment before moving it into the include pattern. If validation fails, inspect the pending fragment in the runner's control directory. The active include path retains its prior contents.
+
 ## Prepare the dedicated storage
 
 Mount the ext4 data disk by filesystem UUID under `/srv`. The operator records the UUID independently for installation and restart validation. The disk root and the owner and runner parent directories are operator-controlled. Keep operator checkouts and private configuration outside the runner tree.

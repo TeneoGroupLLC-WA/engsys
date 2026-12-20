@@ -50,6 +50,23 @@ def test_kernel_preserves_filter_during_host_reload_with_a_live_worker(tmp_path)
         + "\n"
     )
     stop_path.write_text(HOST_STOP_RULES.replace("/etc/engsys/runners/*/egress.nft", include_path))
+    pending = owner / ".egress.nft.pending"
+    check = (*namespace, "nft", "--check", "--file", "-")
+    for base in (start_path, stop_path):
+        batch = f'include "{base}"\ninclude "{pending}"\n'
+        pending.write_text(policy("engsys_candidate", 302, "127.0.0.53", ()))
+        result = subprocess.run(check, input=batch, text=True, capture_output=True, check=False)
+        assert result.returncode == 0, result.stderr
+        pending.write_text("invalid nftables fragment\n")
+        result = subprocess.run(check, input=batch, text=True, capture_output=True, check=False)
+        assert result.returncode != 0
+        result = subprocess.run(
+            (*namespace, "nft", "--check", "--file", str(base)),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
     script = """
 import socket
 import subprocess
