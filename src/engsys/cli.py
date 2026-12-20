@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import TextIO
 
 from . import mutation
-from .config import read_env, validate_routing, validate_runner
+from .config import read_env, runner_target, validate_routing, validate_runner
 from .evidence import (
     EvidenceError,
     Identity,
@@ -145,6 +145,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
         if name == "mutation":
             check.add_argument("--shards", type=int, default=1)
             check.add_argument("--parallel", type=int, default=1)
+    commands.add_parser("runner-target")
     config = commands.add_parser("config")
     config.add_argument("--env-file", type=Path)
     profile = config.add_mutually_exclusive_group()
@@ -158,6 +159,9 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         return python(*PYTHON_CHECKS[args.check], directory=root)
     if args.check == "dependency-audit":
         return audit_dependencies(root)
+    if args.check == "runner-target":
+        print(f"runner-target={runner_target(dict(os.environ))}")
+        return 0
     if args.check == "config":
         if args.deployed:
             if args.env_file:

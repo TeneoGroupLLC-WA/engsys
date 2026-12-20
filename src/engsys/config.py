@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -15,6 +16,7 @@ ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]*")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+GITHUB_GROUP = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
 PILOT_LABEL = re.compile(r"engsys-[a-z0-9][a-z0-9_-]*", re.IGNORECASE)
 REQUIRED = {
     "ENGSYS_SSH_HOST": HOST,
@@ -76,12 +78,45 @@ def validate_label(label: str) -> None:
         raise EvidenceError("Use a dedicated runner label beginning with engsys-.")
 
 
+def github_runner_group(values: dict[str, str]) -> str:
+    group = values.get("ENGSYS_GITHUB_RUNNER_GROUP", "")
+    if group and not GITHUB_GROUP.fullmatch(group):
+        raise EvidenceError("Invalid ENGSYS_GITHUB_RUNNER_GROUP.")
+    return group
+
+
+def runner_target(values: dict[str, str]) -> str:
+    validate_routing(values, deployed=True)
+    group = github_runner_group(values)
+    visibility = values.get("ENGSYS_REPOSITORY_VISIBILITY")
+    if visibility == "public":
+        operators = {
+            item.strip().lower() for item in values.get("ENGSYS_RUNNER_OPERATORS", "").split(",")
+        } - {""}
+        if (
+            not group
+            or values.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or values.get("GITHUB_REF_PROTECTED") != "true"
+            or values.get("GITHUB_ACTOR", "").lower() not in operators
+            or values.get("GITHUB_TRIGGERING_ACTOR", "").lower() not in operators
+        ):
+            raise EvidenceError(
+                "Public runner access requires an approved operator, a protected default "
+                "branch, manual dispatch and an assigned runner group."
+            )
+    elif visibility != "private":
+        raise EvidenceError("Expected a public or private repository.")
+    label = values["ENGSYS_RUNNER_LABEL"]
+    return json.dumps({"group": group, "labels": label} if group else label)
+
+
 def validate_runner(values: dict[str, str]) -> None:
     for key, pattern in REQUIRED.items():
         if not pattern.fullmatch(values.get(key, "")):
             raise EvidenceError(f"Missing or invalid {key}.")
     if not re.fullmatch(r"[1-9][0-9]*", values.get("ENGSYS_RUNNER_SLOTS", "1")):
         raise EvidenceError("Expected a positive integer for ENGSYS_RUNNER_SLOTS.")
+    github_runner_group(values)
     validate_routing(values)
 
 

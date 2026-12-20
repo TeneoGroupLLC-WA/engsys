@@ -487,3 +487,13 @@ def test_pinned_scanner_redacts_worktree_and_history_despite_checkout_policy(tmp
     assert cli.scan_secrets(root) == 1
     second = capfd.readouterr()
     assert token not in second.out + second.err
+
+
+def test_runner_target_cli_writes_only_the_workflow_output(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("ENGSYS_DEFAULT_BRANCH", "main")
+    monkeypatch.setenv("ENGSYS_REPOSITORY_VISIBILITY", "private")
+    monkeypatch.setenv("ENGSYS_RUNNER_LABEL", "engsys-example")
+    monkeypatch.delenv("ENGSYS_GITHUB_RUNNER_GROUP", raising=False)
+    assert cli.main(["runner-target"]) == 0
+    assert capsys.readouterr().out == 'runner-target="engsys-example"\n'

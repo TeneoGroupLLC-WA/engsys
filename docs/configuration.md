@@ -9,7 +9,8 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | `ENGSYS_SSH_HOST`, `ENGSYS_SSH_USER`, `ENGSYS_SSH_PORT` | Management endpoint and SSH identity, separate from the runtime account. |
 | `ENGSYS_RUNNER_USER`, `ENGSYS_RUNNER_GROUP` | Configured non-login account and private primary group. Use a distinct UID and GID for each owner. |
 | `ENGSYS_RUNNER_NAME`, `ENGSYS_RUNNER_WORKSPACE` | Deployment-assigned registration name and working directory when supplied. |
-| `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` | GitHub scheduler label and optional access-controlled runner group. |
+| `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` | GitHub scheduler label and organization runner group. Set the group in the host settings and repository Actions variables for organization registration. |
+| `ENGSYS_RUNNER_OPERATORS` | Comma-separated GitHub logins allowed to dispatch or rerun the public pilot. Set this as a repository Actions variable. |
 | `ENGSYS_GITHUB_REPOSITORY` | Repository used for the initial repo-scoped registration. Keep the full enrollment inventory in the private deployment workspace. |
 | `ENGSYS_GITHUB_APP_ID`, `ENGSYS_GITHUB_APP_KEY_FILE` | Optional registrar App identity and a path to its protected credential, used only by the registrar. For manual registration, submit a short-lived token through a protected operator prompt or credential channel. |
 | `ENGSYS_REVIEW_ENABLED`, `ENGSYS_MODEL_GATEWAY_URL`, `ENGSYS_MODEL_GATEWAY_KEY_FILE` | Later review-service settings. When enabled, keep model selections and review authorization in private configuration. |
@@ -30,12 +31,12 @@ Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTE
 
 ### Workflow routing
 
-Register a pilot runner directly to an approved private repository. For an organization runner, use a runner group with selected repositories and public access disabled. Restrict the group to approved workflows when available. A label identifies a scheduling target. GitHub's repository and runner group settings enforce access. The pilot workflow rejects public repositories before any self-hosted job can run. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
+Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access on that group alone. Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies manual dispatch, branch protection, and both the original and current operator before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
-Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, private label, and shard limits before routing any work. `Config template` separately checks the example. The pilot allows one to four parallel shards, bounded by the declared total. Confirm the label and observed job execution during enrollment. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, dedicated label, and shard limits before routing any work. `Config template` separately checks the example. The pilot allows one to four parallel shards, bounded by the declared total. Confirm the label and observed job execution during enrollment. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 
 ```yaml
-runs-on: "${{ needs.guard.outputs.runner-label }}"
+runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
 ```
 
 ### Private inputs
