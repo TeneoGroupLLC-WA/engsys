@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from engsys.config import parse_env, read_env, validate_routing, validate_runner
+from engsys.config import parse_env, read_env, runner_target, validate_routing, validate_runner
 from engsys.evidence import EvidenceError
 
 VALID = (
@@ -148,3 +148,53 @@ def test_deployed_values_are_checked_without_a_config_file(routing, message):
     validate_routing(valid, deployed=True)
     with pytest.raises(EvidenceError, match=message):
         validate_routing(valid | routing, deployed=True)
+
+
+def public_routing():
+    return {
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REF_PROTECTED": "true",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_ACTOR": "Example",
+        "GITHUB_TRIGGERING_ACTOR": "example-app[bot]",
+        "ENGSYS_DEFAULT_BRANCH": "main",
+        "ENGSYS_RUNNER_LABEL": "engsys-build",
+        "ENGSYS_REPOSITORY_VISIBILITY": "public",
+        "ENGSYS_GITHUB_RUNNER_GROUP": "example-group",
+        "ENGSYS_RUNNER_OPERATORS": "example, EXAMPLE-APP[bot], ",
+    }
+
+
+def test_runner_target_preserves_legacy_private_label():
+    values = public_routing() | {
+        "ENGSYS_REPOSITORY_VISIBILITY": "private",
+        "ENGSYS_GITHUB_RUNNER_GROUP": "",
+        "ENGSYS_RUNNER_OPERATORS": "",
+        "GITHUB_REF_PROTECTED": "",
+        "GITHUB_EVENT_NAME": "",
+    }
+    assert runner_target(values) == '"engsys-build"'
+
+
+def test_public_runner_target_contains_group_and_label():
+    assert runner_target(public_routing()) == '{"group": "example-group", "labels": "engsys-build"}'
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "error"),
+    [
+        ("ENGSYS_REPOSITORY_VISIBILITY", "", "public or private"),
+        ("ENGSYS_REPOSITORY_VISIBILITY", "internal", "public or private"),
+        ("ENGSYS_GITHUB_RUNNER_GROUP", "not a group", "RUNNER_GROUP"),
+        ("ENGSYS_GITHUB_RUNNER_GROUP", "", "approved operator"),
+        ("ENGSYS_RUNNER_OPERATORS", "", "approved operator"),
+        ("GITHUB_REF", "refs/heads/topic", "exact default branch"),
+        ("GITHUB_REF_PROTECTED", "false", "protected default branch"),
+        ("GITHUB_EVENT_NAME", "pull_request", "manual dispatch"),
+        ("GITHUB_ACTOR", "unlisted", "approved operator"),
+        ("GITHUB_TRIGGERING_ACTOR", "unlisted", "approved operator"),
+    ],
+)
+def test_runner_target_rejects_unenrolled_execution(key, value, error):
+    with pytest.raises(EvidenceError, match=error):
+        runner_target(public_routing() | {key: value})

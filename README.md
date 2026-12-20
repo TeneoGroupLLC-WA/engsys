@@ -4,7 +4,7 @@
 
 The pilot runs one job at a time on an Ubuntu `systemd` runner with a dedicated Linux account, workspace, and network policy. Lint, formatting, type checks, security scans, unit tests, coverage, and mutation tests each report separately. Mutation testing can use multiple shards inside one job and can focus on changed functions. Each GitHub owner gets a separate runner identity as the rollout expands.
 
-This public repository publishes the tooling and reference design. Enroll approved private repositories for self-hosted execution. Keep credentials, host configuration, and enrollment records in your private deployment workspace. [Runner access and deployment configuration](docs/configuration.md)
+This public repository publishes the tooling and reference design. Use repository-scoped runners for approved private repositories. Public repositories require a dedicated organization runner group restricted to the reviewed workflow on the protected default branch. Keep credentials, host configuration, and enrollment records in your private deployment workspace. [Runner access and deployment configuration](docs/configuration.md)
 
 The deployment design advances a release branch to an already verified commit on the source branch, then has a read-only deploy runner sync and load that exact revision. Standalone model-assisted code review is planned as a separate service.
 
@@ -28,9 +28,9 @@ uv run --locked engsys mutation --report .engsys/mutation.json
 
 Run unit tests before coverage to create fresh evidence. The thresholds are 90% line coverage and 85% mutation score. A full mutation run works on a copy of the source checkout. For a committed diff, run `engsys mutation --scope functions --base <full-base-sha> --report .engsys/mutation.json`. Use `--scope files` for the whole-changed-file backstop. Use the same scope and base with `mutation-score` to recompute the plan before reading a saved report. `--shards` and `--parallel` default to one.
 
-In an enrolled private repository, the manual `Pilot CI` workflow runs the same commands as separately named checks. Two lightweight GitHub-hosted jobs validate routing and report the aggregate `CI gate`. The work jobs run on the self-hosted runner. Hosted jobs draw from the included GitHub Actions allowance in private repositories. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before dispatching it from the reviewed default branch. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER` as an Actions variable to control concurrent shards inside the mutation job. If you set a separate `ENGSYS_MUTATION_SHARDS` count, keep it at least as high as that concurrency limit. Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. The first manual dispatch follows merge to the reviewed default branch.
+In an enrolled repository, the manual `Pilot CI` workflow runs the same commands as separately named checks. Two lightweight GitHub-hosted jobs validate routing and report the aggregate `CI gate`. The work jobs run on the self-hosted runner. Hosted jobs draw from the included GitHub Actions allowance in private repositories. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before dispatching it from the reviewed default branch. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER` as an Actions variable to control concurrent shards inside the mutation job. If you set a separate `ENGSYS_MUTATION_SHARDS` count, keep it at least as high as that concurrency limit. Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. The first manual dispatch follows merge to the reviewed default branch.
 
-## Install a runner for an enrolled private repository
+## Install a runner for an enrolled repository
 
 Use the [host installation runbook](docs/installation.md) to preview, prepare, and register the pilot service. The preparation step verifies the sandbox before registration starts.
 

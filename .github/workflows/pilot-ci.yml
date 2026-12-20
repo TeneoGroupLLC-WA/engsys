@@ -19,13 +19,8 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 3
     outputs:
-      runner-label: ${{ steps.routing.outputs.runner-label }}
+      runner-target: ${{ steps.routing.outputs.runner-target }}
     steps:
-      - name: Enforce private repository enrollment
-        if: ${{ github.event.repository.visibility != 'private' }}
-        run: |
-          echo "::error::This self-hosted workflow requires a private repository."
-          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/${{ github.event.repository.default_branch }}
@@ -35,17 +30,18 @@ jobs:
         env:
           PYTHONPATH: src
           ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          ENGSYS_GITHUB_RUNNER_GROUP: ${{ vars.ENGSYS_GITHUB_RUNNER_GROUP }}
+          ENGSYS_RUNNER_OPERATORS: ${{ vars.ENGSYS_RUNNER_OPERATORS }}
           ENGSYS_RUNNER_LABEL: ${{ vars.ENGSYS_RUNNER_LABEL }}
           ENGSYS_MUTATION_SHARDS_PER_RUNNER: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '1' }}
           ENGSYS_MUTATION_SHARDS: ${{ vars.ENGSYS_MUTATION_SHARDS || vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '1' }}
-        run: |
-          python3 -m engsys.cli config --deployed
-          printf 'runner-label=%s\n' "$ENGSYS_RUNNER_LABEL" >> "$GITHUB_OUTPUT"
+        run: python3 -m engsys.cli runner-target >> "$GITHUB_OUTPUT"
 
   checks:
     needs: guard
     name: ${{ matrix.name }}
-    runs-on: "${{ needs.guard.outputs.runner-label }}"
+    runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -84,7 +80,7 @@ jobs:
   unit:
     needs: guard
     name: Unit tests
-    runs-on: "${{ needs.guard.outputs.runner-label }}"
+    runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
     timeout-minutes: 15
     outputs:
       coverage-id: ${{ steps.coverage-upload.outputs.artifact-id }}
@@ -113,7 +109,7 @@ jobs:
     name: Coverage
     needs: [guard, unit]
     if: ${{ !cancelled() && needs.guard.result == 'success' }}
-    runs-on: "${{ needs.guard.outputs.runner-label }}"
+    runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
     timeout-minutes: 15
     steps:
       - *job-home
@@ -138,7 +134,7 @@ jobs:
   mutation:
     needs: guard
     name: Mutation tests
-    runs-on: "${{ needs.guard.outputs.runner-label }}"
+    runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
     timeout-minutes: 45
     steps:
       - *job-home

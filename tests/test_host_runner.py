@@ -53,6 +53,12 @@ def service(spec):
     )
 
 
+def test_host_settings_accepts_an_explicit_github_runner_group(values):
+    settings = host_settings(values | {"ENGSYS_GITHUB_RUNNER_GROUP": "engsys-example"})
+    assert settings.github_group == "engsys-example"
+    assert settings.group == "ci-group"
+
+
 def test_host_settings_define_distinct_owner_storage_and_limits(values):
     values["ENGSYS_PRIVATE_NETWORKS"] = "10.2.0.0/16,2001:db8:1234::/48"
     conf = host_settings(values)
@@ -741,13 +747,30 @@ def test_transient_uses_the_same_policy_unit_and_pipes_registration_token(
     assert "placeholder-token" not in args
 
 
-@pytest.mark.parametrize("blocker", [None, "mismatch", "existing", "token", "marker"])
+@pytest.mark.parametrize(
+    ("blocker", "group"),
+    [
+        (None, ""),
+        (None, "engsys-example"),
+        ("mismatch", ""),
+        ("existing", ""),
+        ("token", ""),
+        ("marker", ""),
+    ],
+)
 def test_registration_validates_previous_state_before_asking_for_the_token(
     spec,
     tmp_path,
     monkeypatch,
     blocker,
+    group,
 ):
+    spec = replace(spec, github_group=group)
+    saved_plan = json.loads(runner.plan(spec))
+    if group:
+        assert saved_plan["github_group"] == group
+    else:
+        assert "github_group" not in saved_plan
     calls = []
     token = "example-short-lived-token"
     data = tmp_path / "control"
@@ -809,10 +832,17 @@ def test_registration_validates_previous_state_before_asking_for_the_token(
     )
     launch, options = calls[6]
     assert options == {"sudo": True, "stdin": token}
-    assert launch[-10:] == (
+    url = (
+        "https://github.com/example-org"
+        if group
+        else "https://github.com/Example-Org/example-project"
+    )
+    group_args = ("--runnergroup", group) if group else ()
+    assert launch[-(10 + len(group_args)) :] == (
         registration,
         "--url",
-        "https://github.com/Example-Org/example-project",
+        url,
+        *group_args,
         "--name",
         "pilot",
         "--no-default-labels",
