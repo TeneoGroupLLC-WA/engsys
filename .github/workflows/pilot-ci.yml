@@ -21,6 +21,11 @@ jobs:
     outputs:
       runner-label: ${{ vars.ENGSYS_RUNNER_LABEL }}
     steps:
+      - name: Enforce private repository enrollment
+        if: ${{ github.event.repository.private != true }}
+        run: |
+          echo "::error::This self-hosted workflow requires a private repository."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/${{ github.event.repository.default_branch }}

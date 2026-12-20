@@ -30,6 +30,8 @@ Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTE
 
 ### Workflow routing
 
+Register a pilot runner directly to an approved private repository. For an organization runner, use a runner group with selected repositories and public access disabled. Restrict the group to approved workflows when available. A label identifies a scheduling target. GitHub's repository and runner group settings enforce access. The pilot workflow rejects public repositories before any self-hosted job can run. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
+
 Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, private label, and shard limits before routing any work. `Config template` separately checks the example. The pilot allows one to four parallel shards, bounded by the declared total. Confirm the label and observed job execution during enrollment. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 
 ```yaml
