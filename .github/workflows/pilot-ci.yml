@@ -19,10 +19,10 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 3
     outputs:
-      runner-label: ${{ vars.ENGSYS_RUNNER_LABEL }}
+      runner-label: ${{ steps.routing.outputs.runner-label }}
     steps:
       - name: Enforce private repository enrollment
-        if: ${{ github.event.repository.private != true }}
+        if: ${{ github.event.repository.visibility != 'private' }}
         run: |
           echo "::error::This self-hosted workflow requires a private repository."
           exit 1
@@ -30,13 +30,17 @@ jobs:
         with:
           ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - env:
+      - name: Validate runner routing
+        id: routing
+        env:
           PYTHONPATH: src
           ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           ENGSYS_RUNNER_LABEL: ${{ vars.ENGSYS_RUNNER_LABEL }}
           ENGSYS_MUTATION_SHARDS_PER_RUNNER: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '1' }}
           ENGSYS_MUTATION_SHARDS: ${{ vars.ENGSYS_MUTATION_SHARDS || vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '1' }}
-        run: python3 -m engsys.cli config --deployed
+        run: |
+          python3 -m engsys.cli config --deployed
+          printf 'runner-label=%s\n' "$ENGSYS_RUNNER_LABEL" >> "$GITHUB_OUTPUT"
 
   checks:
     needs: guard
