@@ -3,6 +3,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import tarfile
 from dataclasses import replace
 from pathlib import Path
@@ -486,10 +487,12 @@ def test_verified_packages_are_extracted_from_the_pinned_release(
     ]
 
 
+@pytest.mark.parametrize("ubuntu_version", ["24.04", "26.04"])
 def test_prepare_installs_private_paths_and_starts_filter_before_registration(
     spec,
     tmp_path,
     monkeypatch,
+    ubuntu_version,
 ):
     calls = []
     data = tmp_path / "control"
@@ -499,6 +502,14 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
     bundle.mkdir()
     (bundle / "bin").mkdir()
     (bundle / "config.sh").touch()
+    bsdtar = tmp_path / "bsdtar"
+    if ubuntu_version == "26.04":
+        bsdtar.touch()
+        bsdtar.chmod(0o755)
+    monkeypatch.setattr(runner, "BSDTAR", bsdtar)
+    monkeypatch.setattr(
+        runner.platform, "freedesktop_os_release", lambda: {"VERSION_ID": ubuntu_version}
+    )
     monkeypatch.setattr(runner, "command", lambda *args, **kwargs: calls.append((args, kwargs)))
     monkeypatch.setattr(runner, "packages", lambda path: path / "runner")
     monkeypatch.setattr(runner, "check_firewall", lambda **kw: calls.append(("firewall-check", kw)))
@@ -585,6 +596,7 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
             str(stage / "gitleaks"),
             str(data / "gitleaks"),
         ),
+        *([("ln", "-sT", str(bsdtar), str(data / "tar"))] if ubuntu_version == "26.04" else []),
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", journal),
         *(
             (
@@ -697,6 +709,17 @@ def test_prepare_refuses_existing_paths_without_elevating(spec, tmp_path, monkey
         runner.prepare(spec, data, tmp_path)
 
 
+def test_prepare_requires_bsdtar_before_elevating(spec, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(runner, "SYSTEMD", tmp_path / "units")
+    monkeypatch.setattr(runner, "BSDTAR", tmp_path / "missing-bsdtar")
+    monkeypatch.setattr(runner.platform, "freedesktop_os_release", lambda: {"VERSION_ID": "26.04"})
+    monkeypatch.setattr(runner, "command", lambda *args, **kwargs: calls.append(args))
+    with pytest.raises(InstallError, match="Install libarchive-tools"):
+        runner.prepare(spec, tmp_path / "control", tmp_path)
+    assert calls == []
+
+
 def test_transient_uses_the_same_policy_unit_and_pipes_registration_token(
     spec, tmp_path, monkeypatch
 ):
@@ -731,6 +754,7 @@ def test_transient_uses_the_same_policy_unit_and_pipes_registration_token(
     )
     assert "--property=NoNewPrivileges=yes" in args
     assert "--property=ProtectHome=yes" in args
+    assert f"--property=Environment=PATH={data}:/usr/local/bin:/usr/bin:/bin" in args
     assert f"--setenv=HOME={spec.home}/_temp" in args
     assert (
         f"--property=ReadWritePaths={spec.home}/_work {spec.home}/_diag {spec.home}/_temp" in args
@@ -1145,6 +1169,7 @@ def test_probe_checks_work_paths_programs_and_synthetic_boundaries(
     monkeypatch.setattr(runtime.shutil, "disk_usage", usage)
     monkeypatch.setattr(runtime.os, "access", lambda path, flag: block == "fixture")
     monkeypatch.setattr(runtime, "output", output)
+    monkeypatch.setattr(runtime, "probe_archive", lambda path: None)
     monkeypatch.setattr(runtime.socket, "create_connection", link)
     monkeypatch.setattr(runtime.urllib.request, "urlopen", urlopen)
     if block:
@@ -1153,6 +1178,35 @@ def test_probe_checks_work_paths_programs_and_synthetic_boundaries(
     else:
         runtime.probe(service, 45237, baits)
     assert all(not (home / name / ".engsys-probe").exists() for name in ("_work", "_diag", "_temp"))
+
+
+@pytest.mark.parametrize("outcome", ["success", "corrupt", "failed"])
+def test_archive_probe_extracts_nested_content_and_cleans_up(tmp_path, monkeypatch, outcome):
+    scratch = tmp_path / "_temp"
+    scratch.mkdir()
+    output = runtime.output
+
+    def extract(*args):
+        executable, flags, archive, change_directory, target = args
+        assert (executable, flags, change_directory) == ("tar", "-xzf", "-C")
+        assert Path(archive).parent == Path(target)
+        if outcome == "failed":
+            raise subprocess.CalledProcessError(2, args)
+        result = output(*args)
+        if outcome == "corrupt":
+            (Path(target) / "action/file.txt").write_bytes(b"wrong file")
+        return result
+
+    monkeypatch.setattr(runtime, "output", extract)
+    if outcome == "corrupt":
+        with pytest.raises(ValueError, match="action archive extraction"):
+            runtime.probe_archive(tmp_path)
+    elif outcome == "failed":
+        with pytest.raises(subprocess.CalledProcessError):
+            runtime.probe_archive(tmp_path)
+    else:
+        runtime.probe_archive(tmp_path)
+    assert list(scratch.iterdir()) == []
 
 
 def test_job_reserve_prunes_only_closed_rotated_diagnostics(service, monkeypatch, tmp_path):
@@ -1411,6 +1465,7 @@ def test_probe_calls_network_and_artifact_checks_in_real_execution_order(
         return "version"
 
     monkeypatch.setattr(runtime, "disk_check", lambda value: calls.append(("disk", value)))
+    monkeypatch.setattr(runtime, "probe_archive", lambda path: calls.append(("archive", path)))
     monkeypatch.setattr(runtime.os, "access", path_check)
     monkeypatch.setattr(runtime.urllib.request, "urlopen", open_url)
     monkeypatch.setattr(runtime.socket, "create_connection", connect)
@@ -1420,6 +1475,7 @@ def test_probe_calls_network_and_artifact_checks_in_real_execution_order(
         ("disk", service),
         ("access", "other-home", os.R_OK),
         ("access", "host-tmp", os.R_OK),
+        ("archive", home),
         ("urlopen", "https://github.com/", {"timeout": 10}),
         ("output", str(home / "bin/Runner.Listener"), "--version"),
         ("output", str(Path(runtime.__file__).with_name("gitleaks")), "version"),

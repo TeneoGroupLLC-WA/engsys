@@ -1,6 +1,8 @@
 name: Pilot CI
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 env:
@@ -23,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/${{ github.event.repository.default_branch }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Validate runner routing
         id: routing
@@ -108,7 +110,6 @@ jobs:
   coverage:
     name: Coverage
     needs: [guard, unit]
-    if: ${{ !cancelled() && needs.guard.result == 'success' }}
     runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
     timeout-minutes: 15
     steps:
@@ -132,7 +133,7 @@ jobs:
         run: uv run --locked engsys coverage --report "$RUNNER_TEMP/engsys-evidence/engsys-coverage.json"
 
   mutation:
-    needs: guard
+    needs: [guard, coverage]
     name: Mutation tests
     runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
     timeout-minutes: 45

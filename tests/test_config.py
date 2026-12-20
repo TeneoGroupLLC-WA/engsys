@@ -176,8 +176,10 @@ def test_runner_target_preserves_legacy_private_label():
     assert runner_target(values) == '"engsys-build"'
 
 
-def test_public_runner_target_contains_group_and_label():
-    assert runner_target(public_routing()) == '{"group": "example-group", "labels": "engsys-build"}'
+@pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
+def test_public_runner_target_contains_group_and_label(event):
+    values = public_routing() | {"GITHUB_EVENT_NAME": event}
+    assert runner_target(values) == '{"group": "example-group", "labels": "engsys-build"}'
 
 
 @pytest.mark.parametrize(
@@ -190,7 +192,8 @@ def test_public_runner_target_contains_group_and_label():
         ("ENGSYS_RUNNER_OPERATORS", "", "approved operator"),
         ("GITHUB_REF", "refs/heads/topic", "exact default branch"),
         ("GITHUB_REF_PROTECTED", "false", "protected default branch"),
-        ("GITHUB_EVENT_NAME", "pull_request", "manual dispatch"),
+        ("GITHUB_EVENT_NAME", "pull_request", "push or manual dispatch"),
+        ("GITHUB_EVENT_NAME", "pull_request_target", "push or manual dispatch"),
         ("GITHUB_ACTOR", "unlisted", "approved operator"),
         ("GITHUB_TRIGGERING_ACTOR", "unlisted", "approved operator"),
     ],

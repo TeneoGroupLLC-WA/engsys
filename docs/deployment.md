@@ -4,6 +4,8 @@ An authorized promotion advances the configured deployment branch to the verifie
 
 ## Protect the deployment branch
 
+For engsys, require the GitHub Actions checks `Unit tests`, `Coverage`, `Mutation tests`, and `CI gate` on the candidate commit in the `prod` ruleset. The aggregate gate fails if any mandatory job was skipped or failed. Keep the App's source-verification check in the same ruleset to record that the candidate is the verified tip of `main`.
+
 1. Protect the source branch from force pushes and deletion. Require pull requests, reviews for workflow and gate changes, and the repository's required checks. Give the promotion App no bypass on the source branch. Limit its installation to selected repositories and apply branch and tag creation restrictions where supported, since its Git write permission is repository-scoped.
 2. Restrict updates to the deployment branch to the dedicated promotion App. Run the promoter under a separate configured service identity with service-owned settings that pin both refs and the approved workflow and job mapping. Release operators authenticate to that entry point and explicitly confirm a preview bound to the candidate SHA. Keep developer, runner-management, code-review, and deployment credentials separate.
 3. Apply a separate deployment-branch ruleset with an empty bypass list that blocks force pushes and deletion and requires the expected CI checks on the candidate SHA. The App's exception applies only to the update restriction. Limit ruleset edits to repository administrators and audit policy changes. [GitHub ruleset controls](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
