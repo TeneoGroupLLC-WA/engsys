@@ -18,7 +18,7 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | `ENGSYS_PROMOTION_APP_ID`, `ENGSYS_PROMOTION_APP_KEY_FILE` | Separate App identity and protected key path for the service-owned promotion entry point. |
 | `ENGSYS_DEPLOY_USER`, `ENGSYS_DEPLOY_GROUP`, `ENGSYS_DEPLOY_WORKSPACE`, `ENGSYS_DEPLOY_CONTAINER_SERVICE` | Separate deployment identity, workspace, and container service. Keep deployment and promotion credential references in the operator's private inventory. |
 | `ENGSYS_RUNNER_SLOTS`, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Upper bounds for enabled runner services and concurrent mutation shard workers per job. Begin with one active service and configure up to four shards. If `ENGSYS_MUTATION_SHARDS` is set separately, it must be at least the parallelism limit. The operator enables services within the slot budget. |
-| `ENGSYS_METRICS_TEXTFILE_DIR` | Optional operator-provisioned directory read by the existing Prometheus exporter. |
+| `ENGSYS_METRICS_TEXTFILE_DIR` | Root-owned, canonical textfile directory read by the existing node exporter. Required by the optional [metrics installer](operations.md#install-local-runner-telemetry). |
 | `ENGSYS_LOG_RETENTION_DAYS`, `ENGSYS_LOG_MAX_BYTES`, `ENGSYS_LOG_BACKUP_COUNT` | Deployment retention preferences for applicable logs. Apply equivalent limits to runtime-owned logs and hosted artifacts using their native settings. |
 
 ### Host runner settings

@@ -1,0 +1,102 @@
+"""Install the Prometheus textfile collector for a configured host runner."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from engsys.host_config import HostSettings, host_settings
+
+from . import metrics
+from .install_common import InstallError, command, guard_operator, require_ubuntu, settings
+from .install_runner import SYSTEMD, check_root, directory, put
+
+COLLECTORS = Path("/etc/engsys/metrics")
+
+
+def install(spec: HostSettings, exporter: Path, *, apply: bool) -> None:
+    if not re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", str(exporter)):
+        raise InstallError("Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path.")
+    if exporter.resolve() != exporter:
+        raise InstallError("The textfile directory must use its canonical path.")
+    check_root(exporter, must_exist=True)
+    output = exporter / f"{spec.unit}.prom"
+    service = f"{spec.unit}-metrics"
+    print(f"{service}.timer → {output}")
+    if not apply:
+        return
+    data = COLLECTORS / spec.owner
+    for path in (data.parent.parent, data.parent, data):
+        check_root(path)
+    directory(data)
+    runtime = data / "metrics.py"
+    put(Path(metrics.__file__).resolve(), runtime)
+    exec_start = (
+        f"/usr/bin/python3 -I {runtime} {spec.unit} {spec.mount} "
+        f"{spec.uuid} {spec.free_bytes} {output}"
+    )
+    with TemporaryDirectory(prefix="engsys-metrics-") as folder:
+        stage = Path(folder)
+        units = {
+            f"{service}.service": f"""[Unit]
+Description=Publish engsys host metrics
+
+[Service]
+Type=oneshot
+ExecStart={exec_start}
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths={exporter}
+TimeoutStartSec=20s
+LogNamespace={spec.unit}
+""",
+            f"{service}.timer": f"""[Unit]
+Description=Refresh engsys host metrics
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit={service}.service
+
+[Install]
+WantedBy=timers.target
+""",
+        }
+        for name, content in units.items():
+            source = stage / name
+            source.write_text(content, encoding="utf-8")
+            put(source, SYSTEMD / name)
+    command("systemctl", "daemon-reload", sudo=True)
+    command("systemctl", "start", f"{service}.service", sudo=True)
+    command("systemctl", "enable", "--now", f"{service}.timer", sudo=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env-file", required=True, type=Path)
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        guard_operator()
+        require_ubuntu("24.04", "26.04")
+        values = settings(args.env_file)
+        exporter = Path(values.get("ENGSYS_METRICS_TEXTFILE_DIR", ""))
+        install(host_settings(values), exporter, apply=args.apply)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Metrics installer stopped: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
