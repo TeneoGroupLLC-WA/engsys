@@ -30,6 +30,8 @@ For a PR gate, build and test GitHub's PR merge revision. Use the PR head and ba
 
 Install a system unit with an explicit `User=` and `Group=`, a root-owned executable path, and a dependency on the data mount. Keep registration state readable only by the matching runner and operators. Verify the listener, tools, and ordinary child processes operate under the following settings from inside the actual unit. [systemd service execution](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 
+Use one registration key for the service, its control directory, nftables table, and metrics collector. An organization runner or an existing owner-named runner uses the lowercase owner. A named repository runner uses `<owner>--<instance>-runner` to distinguish it from other owners and helper units. Keep the control directory at the same depth so the running admission broker can discover the new manifest. Apply a new runner's egress policy by loading its own table, then start its own listener.
+
 | Boundary | Required unit settings |
 | --- | --- |
 | Operator home and shared scratch | `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateIPC=yes`, and a private `/dev/shm` tmpfs. Keep runner paths on the dedicated mount. |

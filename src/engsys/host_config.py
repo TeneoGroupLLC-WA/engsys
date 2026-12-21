@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -38,24 +39,38 @@ class HostSettings:
     log_bytes: int
     log_backups: int
     github_group: str = ""
+    instance: str = ""
 
     @property
     def owner(self) -> str:
         return self.repository.split("/", 1)[0].lower()
 
     @property
+    def registration_key(self) -> str:
+        return f"{self.owner}--{self.instance}-runner" if self.instance else self.owner
+
+    @property
     def unit(self) -> str:
-        return f"engsys-{self.owner}"
+        return f"engsys-{self.registration_key}"
+
+    @property
+    def journal_namespace(self) -> str:
+        unit = self.unit
+        # The pathname of the varlink socket must fit in sun_path with its NUL.
+        if len(f"/run/systemd/journal.{unit}/io.systemd.journal") >= 108:
+            digest = hashlib.sha256(unit.encode()).hexdigest()[:24]
+            return f"engsys--journal-{digest}"
+        return unit
 
     @property
     def home(self) -> Path:
-        return self.mount / "runners" / self.owner / self.name
+        return self.mount / "runners" / self.owner / (self.instance or self.name)
 
 
 def host_settings(values: dict[str, str]) -> HostSettings:
     account = r"[a-z_][a-z0-9_-]{0,30}"
     name = r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}"
-    repository = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]+"
+    repository = r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}/[A-Za-z0-9_.-]+"
     uuid = r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
     mount = setting(values, "ENGSYS_DATA_MOUNT", r"/srv(?:/[A-Za-z0-9_-]+)+")
     user = setting(values, "ENGSYS_RUNNER_USER", account)
@@ -89,6 +104,12 @@ def host_settings(values: dict[str, str]) -> HostSettings:
     repo = setting(values, "ENGSYS_GITHUB_REPOSITORY", repository)
     if repo.rsplit("/", 1)[-1] in {".", ".."}:
         raise EvidenceError("Choose a valid GitHub repository name.")
+    github_group = github_runner_group(values)
+    instance = setting(
+        values, "ENGSYS_RUNNER_INSTANCE", r"(?:[a-z0-9](?:[a-z0-9-]{0,29}[a-z0-9])?)?"
+    )
+    if instance and github_group:
+        raise EvidenceError("Use ENGSYS_RUNNER_INSTANCE for a repository registration.")
     return HostSettings(
         Path(mount),
         setting(values, "ENGSYS_DATA_UUID", uuid).lower(),
@@ -105,5 +126,6 @@ def host_settings(values: dict[str, str]) -> HostSettings:
         int(setting(values, "ENGSYS_LOG_RETENTION_DAYS", r"[1-9][0-9]{0,2}", "7")),
         int(setting(values, "ENGSYS_LOG_MAX_BYTES", r"[1-9][0-9]{0,9}", "10485760")),
         int(setting(values, "ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?", "5")),
-        github_runner_group(values),
+        github_group,
+        instance,
     )
