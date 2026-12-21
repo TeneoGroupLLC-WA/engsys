@@ -74,7 +74,7 @@ def test_private_loopback_is_opt_in_and_keeps_the_prepared_default_compatible(va
     assert "IPAddressAllow=127.0.0.53" in units.sandbox(default, tmp_path, "/example")
     opted_in = units.sandbox(enabled, tmp_path, "/example", private_loopback=True)
     assert "RestrictNamespaces=user net" in opted_in
-    assert "IPAddressAllow=127.0.0.53 127.0.0.1 ::1" in opted_in
+    assert "IPAddressAllow=127.0.0.53 127.0.0.1 ::1 198.18.0.1" in opted_in
     assert "NoNewPrivileges=yes" in opted_in
     assert "CapabilityBoundingSet=" in opted_in
     assert "RestrictNamespaces=yes" in units.files(enabled, tmp_path)[f"{enabled.unit}.service"]
@@ -1665,11 +1665,50 @@ def test_publish_loopback_uses_a_scoped_drop_in(spec, tmp_path, monkeypatch, ena
             ]
             assert (tmp_path / runner.LOOPBACK_DROP_IN).read_text() == (
                 "[Service]\nRestrictNamespaces=\nRestrictNamespaces=user net\n"
-                "IPAddressAllow=127.0.0.1 ::1\n"
+                "IPAddressAllow=127.0.0.1 ::1 198.18.0.1\n"
             )
         else:
             assert calls[:-1] == [(("rm", "-f", "--", str(destination)), {"sudo": True})]
         assert calls[-1] == (("systemctl", "daemon-reload"), {"sudo": True})
+
+
+@pytest.mark.parametrize(
+    "existing,accepted",
+    [
+        (
+            "[Service]\nRestrictNamespaces=\nRestrictNamespaces=user net\n"
+            "IPAddressAllow=127.0.0.1 ::1\n",
+            True,
+        ),
+        (runner.units.LOOPBACK_DROP_IN, True),
+        ("[Service]\nIPAddressAllow=any\n", False),
+    ],
+)
+def test_publish_loopback_replaces_only_engsys_drop_ins(
+    spec, tmp_path, monkeypatch, existing, accepted
+):
+    spec = replace(spec, private_loopback=False)
+    destination = tmp_path / f"{spec.unit}.service.d" / runner.LOOPBACK_DROP_IN
+    destination.parent.mkdir()
+    destination.write_text(existing)
+    calls = []
+    monkeypatch.setattr(runner, "SYSTEMD", tmp_path)
+    monkeypatch.setattr(runner, "check_root", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "require_stopped", lambda unit: None)
+    monkeypatch.setattr(runner, "root_text", lambda path: path.read_text())
+
+    def command(*args, **kwargs):
+        calls.append(args)
+        return ""
+
+    monkeypatch.setattr(runner, "command", command)
+    if accepted:
+        runner.publish_loopback(spec, tmp_path, tmp_path)
+        assert calls == [("rm", "-f", "--", str(destination)), ("systemctl", "daemon-reload")]
+    else:
+        with pytest.raises(InstallError, match="Expected an engsys private loopback drop-in"):
+            runner.publish_loopback(spec, tmp_path, tmp_path)
+        assert calls == []
 
 
 def test_registration_rejects_loopback_option_changed_since_prepare(spec, tmp_path, monkeypatch):

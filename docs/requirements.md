@@ -22,6 +22,7 @@ Move as many GitHub Actions jobs as possible onto operator-managed runners, star
 | Operate and recover | Show an actionable signal when the runner is offline or its queue grows. Exercise an offline event, recovery, cancellation, and a rollback before switching any required checks. |
 | Monitor capacity and bound logs | Scrape runner, queue, check, mutation, and deployment metrics from the existing Prometheus integration. Verify rotation or expiry for every local and hosted log stream. Start with static concurrency and make adaptive admission a later improvement. |
 | Promote and deploy a verified revision | Allow only the authorized promoter to fast-forward the configured deployment branch to a verified commit from the configured source branch. A local deploy runner syncs that exact revision, reloads the container, and records success after health checks pass. |
+| Give isolated tests private networking | On an opted-in listener, each `engsys-loopback` command can use its own `127.0.0.1`, `::1`, and one non-loopback IPv4 test address, so tests that list or probe interface addresses run unchanged. The same tests give the same results, and the same mutation score, on the self-hosted and GitHub-hosted paths. The command cannot reach host services or other destinations. |
 | Make onboarding repeatable | A second private repository can adopt a pinned shared workflow with repository-owned policy and scoped runner access. |
 
 ## Rollout

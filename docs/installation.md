@@ -27,6 +27,44 @@ Create a dedicated organization runner group. Select just the enrolled repositor
 
 Set `ENGSYS_GITHUB_RUNNER_GROUP` in the host's settings and the repository's Actions variables. Set `ENGSYS_RUNNER_LABEL` and the comma-separated `ENGSYS_RUNNER_OPERATORS` Actions variable. The hosted gate requires both the original dispatcher and the rerun initiator to be named operators. Use the organization's runner registration token for the configured group. Confirm the runner appears in that group before dispatching the workflow.
 
+## Protect the CI definition when pull requests use the runner
+
+For a `pull_request` run, GitHub uses the workflow from the PR's merge commit. A PR from a branch in the same repository can edit the workflow and every guard inside it, such as event, author, or label checks, and the edited copy runs. In-file checks only stop mistakes by people who cannot change the file. A runner group restricted to a workflow on the default branch does not match a PR ref, so it does not allow PR runs. [GitHub pull request events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+
+Route same-repository PRs to the runner only in a private repository that meets the [trust boundary](architecture.md#decision-2--protect-the-host-and-control-what-can-queue). Protect the CI definition with three layers:
+
+1. **Push ruleset.** Restrict the workflow directory and CI tooling paths with a push ruleset. GitHub enforces it before any workflow runs, so a PR cannot weaken it. Give bypass only to the repository role trusted to maintain CI, such as **Maintain** or **Admin**, and the App that publishes CI changes. Push rulesets apply to private and internal repositories and their fork networks. If the repository is public or its plan lacks push rulesets, keep PR workflows on GitHub-hosted runners. [Push rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-file-paths)
+2. **Hosted routing for CI changes.** The consumer workflow's routing job sends a PR that changes a CI path to the hosted fallback. A reviewed CI change runs on the self-hosted runner only after it reaches the default branch. The consumer repository owns this job. [Consumer workflow](technical-design.md)
+3. **Required CI-change gate.** A required hosted check fails when a PR changes a CI path. The change can merge only through a deliberate maintainer bypass. Auto-merge waits only for required checks, so make this check required. Give the maintainer role a pull request bypass on the default-branch ruleset.
+
+Only the push ruleset is outside a PR's reach. The routing job and the gate live in files a PR could edit if the ruleset were missing. The gate acts at merge time, after the PR's own CI has run, so it does not protect the runner by itself.
+
+The writers of the repository are the real trust boundary. Anyone who can push a branch can run code on the runner through tests and build scripts, even when CI paths are locked. Keep **Run workflows from fork pull requests** disabled, as the [trust boundary](architecture.md#decision-2--protect-the-host-and-control-what-can-queue) requires. If fork runs are ever allowed, run them on GitHub-hosted runners and require approval for fork pull request workflows. [Fork pull request settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)
+
+A modified PR workflow can read every secret available to PR runs. Store a routing credential, such as a read-only App key that checks whether a runner is online, in an environment limited to the default branch. PR runs then cannot use it, so PR routing must work without it, for example by routing to the hosted fallback. The remaining risk is a compromised bypass account, App credential, or repository administrator, since administrators can edit or delete the ruleset. [Deployment environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+
+Create the ruleset under the repository's **Settings > Rules > Rulesets**, or send this body to `POST /repos/OWNER/REPO/rulesets`. A push ruleset needs no branch conditions. Replace the paths with the repository's CI paths, and take the role and App IDs from the repository's existing rulesets or the GitHub UI. [Repository rules API](https://docs.github.com/en/rest/repos/rules)
+
+```json
+{
+  "name": "Protect CI definition",
+  "target": "push",
+  "enforcement": "active",
+  "bypass_actors": [
+    {"actor_type": "RepositoryRole", "actor_id": 0, "bypass_mode": "always"},
+    {"actor_type": "Integration", "actor_id": 0, "bypass_mode": "always"}
+  ],
+  "rules": [
+    {
+      "type": "file_path_restriction",
+      "parameters": {"restricted_file_paths": [".github/workflows/**", "tools/ci/**"]}
+    }
+  ]
+}
+```
+
+Replace the zero placeholder IDs before sending the body.
+
 ## Prepare the host firewall
 
 Before the first `--apply`, use `sudoedit /etc/nftables.conf` to add this final top-level line:
@@ -130,7 +168,7 @@ PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --configure-
 sudo systemctl start engsys-example-org.service
 ```
 
-The configure command preserves the GitHub registration and validates both address families under the runner UID before publishing the service drop-in. If the host policy blocks unprivileged user namespaces, leave the option off and use a host with an approved namespace policy. To disable the option, set `ENGSYS_PRIVATE_LOOPBACK=false` and repeat the stopped-listener procedure.
+The configure command preserves the GitHub registration and validates both address families and the test address under the runner UID before publishing the service drop-in. It replaces a drop-in written by an earlier engsys release. If the host policy blocks unprivileged user namespaces, leave the option off and use a host with an approved namespace policy. To disable the option, set `ENGSYS_PRIVATE_LOOPBACK=false` and repeat the stopped-listener procedure.
 
 Wrap each command that needs an isolated test server. For a shard pool, add `engsys-loopback --` to the beginning of each worker's command. Run checkout, dependency installation, and artifact uploads in separate steps with the regular runner network.
 
@@ -139,7 +177,7 @@ uv sync --locked
 engsys-loopback -- uv run --frozen --no-sync pytest tests/integration
 ```
 
-Every invocation lets its own processes use `127.0.0.1` and `::1`. Use this on commands that can run with loopback-only networking. The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
+Every invocation lets its own processes use `127.0.0.1`, `::1`, and the non-loopback test address `198.18.0.1`, which appears on interface label `lo:1` of the loopback device. Only the namespace's own addresses are routed. The address is IPv4 only. Use this on commands that can run with loopback-only networking. The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
 
 ## Limit concurrent jobs across the host
 

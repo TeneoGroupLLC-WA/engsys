@@ -37,7 +37,7 @@ Use the same repository and label for each listener in a repository pool. For an
 
 Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTES` when the defaults need tuning for the host. Defaults are 3 GiB soft memory pressure, 4 GiB hard memory, and an 8 GiB disk-space reserve. The configured byte values remain stable when the host's memory allocation varies. See the [host runbook](installation.md).
 
-Set `ENGSYS_PRIVATE_LOOPBACK=true` on listeners whose jobs need isolated test servers. The default is `false`. This is a host setting for each registration. Apply it to each eligible listener in the pool before a workflow requires `engsys-loopback`. [Enable private loopback](installation.md#enable-private-loopback-for-tests)
+Set `ENGSYS_PRIVATE_LOOPBACK=true` on listeners whose jobs need isolated test servers. The default is `false`. This is a host setting for each registration. Apply it to each eligible listener in the pool before a workflow requires `engsys-loopback`. Each isolated command can use `127.0.0.1`, `::1`, and the non-loopback test address `198.18.0.1`. [Enable private loopback](installation.md#enable-private-loopback-for-tests)
 
 ### Workflow routing
 
