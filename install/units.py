@@ -84,7 +84,7 @@ Environment=RUNNER_LOGSIZE={mib}
 Environment=WORKER_LOGSIZE={mib}
 Environment=RUNNER_LOGRETENTION={spec.days}
 Environment=WORKER_LOGRETENTION={spec.days}
-LogNamespace={unit}
+LogNamespace={spec.journal_namespace}
 Restart=on-failure
 RestartSec=10s
 KillMode=mixed

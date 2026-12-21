@@ -39,7 +39,7 @@ Keep this include after all host rules and any `flush ruleset`. The Ubuntu servi
 
 If the watch stops the runner, inspect its systemd watch journal, then restore the expected mount, identity or firewall configuration before starting the listener. Starting the listener reloads its policy. Drain all runners before any manual full-ruleset operation outside the configured host service.
 
-When retiring an owner, remove its GitHub registration and stop its runner units before removing its `egress.nft` fragment. Remove that owner's table before releasing its reserved UID. The host firewall transactions keep loading fragments that remain on disk, even while a runner is offline.
+When retiring a runner, remove its GitHub registration and stop its units before removing its `egress.nft` fragment. Remove that runner's table before releasing its reserved UID. The host firewall transactions keep loading fragments that remain on disk, even while a runner is offline.
 
 The installer validates the complete host load and stop transactions with the candidate runner fragment before moving it into the include pattern. If validation fails, inspect the pending fragment in the runner's control directory. The active include path retains its prior contents.
 
@@ -47,7 +47,7 @@ The installer validates the complete host load and stop transactions with the ca
 
 Mount the ext4 data disk by filesystem UUID under `/srv`. The operator records the UUID independently for installation and restart validation. The disk root and the owner and runner parent directories are operator-controlled. Keep operator checkouts and private configuration outside the runner tree.
 
-The expected layout uses the lowercase GitHub owner and a configured runner name. This example shows the files inside the first runner and the placement of later owners.
+The expected layout groups workspaces by lowercase GitHub owner. Named repository registrations use their configured instance as the workspace directory.
 
 ```text
 /srv/example-ci/runners/
@@ -58,7 +58,8 @@ The expected layout uses the lowercase GitHub owner and a configured runner name
 │       │       └── example-project/
 │       └── _diag/
 ├── example-person/
-│   └── personal-project/
+│   ├── personal-project/
+│   └── second-project/
 └── other-example-org/
     └── org-ci/
 ```
@@ -78,10 +79,66 @@ Create only the pilot directory initially. The installer stages program files an
 - From the service context, verify GitHub and dependency HTTPS, DNS through the configured resolver, and denial of other loopback services, private destinations, unapproved public ports, and unauthorized operations on host abstract sockets. Verify another OS account retains its prior network access. After a service restart and a planned host reboot, confirm that mount and network-policy validation precede listener startup. In a controlled maintenance check, verify the runner policy survives routine firewall and container-service reloads. Exercise policy-loss detection and listener shutdown in a disposable fixture.
 - Verify child process cleanup after a successful job and after cancellation. Drain and restart the listener and confirm a fresh checkout and report on rerun. Exercise queueing while the listener is busy or offline. Rehearse the missing-mount startup failure during planned maintenance or in an equivalent fixture.
 - Exercise reinstallation and diagnostic expiry with symlink fixtures in runner-writable directories. Confirm the registration token is absent from installer and service logs.
-- Verify log limits, Prometheus observations, and CPU, RAM, disk, and swap headroom before adding another owner. Follow the [operations contract](operations.md) for service and diagnostic retention.
+- Verify log limits, Prometheus observations, and CPU, RAM, disk, and swap headroom before adding another registration. Follow the [operations contract](operations.md) for service and diagnostic retention.
 - Verify credential refresh with the pinned runner's filesystem policy. Check runner releases weekly, drain the listener, and install a checksum-verified update within 30 days of a new release or sooner when GitHub requires it. Exercise the upgrade-required failure and verify the service and runner registration after an update. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
 
-Add each owner one at a time after the pilot passes. Select repository versus organization registration using the [architecture](architecture.md#decision-4--design-for-one-host-going-offline), and confirm all repositories assigned to an organization runner share the approved trust boundary.
+## Enroll another repository under the same personal account
+
+Keep a separate owner-only environment file for each repository. Copy the verified mount and resolver settings, then set a new instance, runner name, label, and Linux identity. For example, the second private repository under `example-person` could set these values.
+
+```dotenv
+ENGSYS_GITHUB_REPOSITORY=example-person/second-project
+ENGSYS_RUNNER_INSTANCE=second-project
+ENGSYS_RUNNER_NAME=second-project-ci
+ENGSYS_RUNNER_LABEL=engsys-second-project-ci
+ENGSYS_RUNNER_USER=second-project-ci
+ENGSYS_RUNNER_GROUP=second-project-ci
+```
+
+Preview with that file. Confirm the output names `engsys-example-person--second-project-runner.service`, its own workspace and control directory, and its own Linux user and group. If the preview lists existing paths, choose an unused instance before applying. Apply and register using the second repository's token. Keep the existing listener online and reuse the running host admission socket. If host admission is new to this host, follow the initial installation steps below before enrolling the second runner. Once both runners are available in their respective repositories, run a smoke job for the new repository and check the existing service is still active.
+
+Use the journal namespace from the preview when inspecting logs. The installer shortens the namespace for long service names to fit the systemd journal socket paths.
+
+If using Prometheus, install its metrics collector after preparing the runner. The installer checks the repository, registration scope, mount, UUID, and disk reserve against the prepared plan. Each registration publishes its own unit and textfile. [Configuration contract](configuration.md#host-runner-settings) · [Repository access requirements](architecture.md#decision-2--protect-the-host-and-control-what-can-queue)
+
+## Give a repository more than one listener
+
+Register several listeners to the same private repository when it needs to run multiple jobs at once. Size the pool for the smaller of the repository's desired parallel jobs and `ENGSYS_RUNNER_SLOTS`. Use a separate owner-only environment file for each registration. Keep the repository, label, mount, and site network settings shared across the pool. Give each registration a unique instance, GitHub runner name, Linux user, and primary group. This example configures a second listener for the `example-person/second-project` pool.
+
+```dotenv
+ENGSYS_GITHUB_REPOSITORY=example-person/second-project
+ENGSYS_RUNNER_LABEL=engsys-second-project-ci
+ENGSYS_RUNNER_INSTANCE=second-project-02
+ENGSYS_RUNNER_NAME=second-project-02
+ENGSYS_RUNNER_USER=second-project-02-ci
+ENGSYS_RUNNER_GROUP=second-project-02-ci
+```
+
+Preview, prepare, and register that instance with a token for the same repository. Target the shared label with `runs-on: engsys-second-project-ci`. The installer registers the custom label alone. For CI bursts where every job should run, keep the jobs eligible for parallel dispatch in GitHub. Scope serial deployment and supersedable workflow concurrency groups separately. [Runner routing](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#routing-precedence-for-self-hosted-runners) · [Workflow concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+
+To expand an organization pool, use the same `ENGSYS_GITHUB_RUNNER_GROUP` and `ENGSYS_RUNNER_LABEL` for each new instance. For example, each listener in the example organization pool sets `ENGSYS_GITHUB_RUNNER_GROUP=example-ci-pool` and `ENGSYS_RUNNER_LABEL=engsys-example-ci`. Register with a token for that organization and keep the group's existing repository and workflow access policy.
+
+With four host slots and at least four idle listeners matching one repository, four of its six independent jobs can run and two wait. If a second repository also submits three jobs, four jobs can execute across the two pools when enough matching listeners are available. The other five wait in GitHub or at the host admission hook. The host limit controls how many jobs start, and each completed job releases a slot for the next eligible job. Check the running count and queued jobs with a burst of smoke jobs before moving required workflows to the pool.
+
+## Limit concurrent jobs across the host
+
+Put `ENGSYS_RUNNER_SLOTS` in the host operator's private `.env`. For a limit of two jobs, use `ENGSYS_RUNNER_SLOTS=2`. Preview the installer from the engsys checkout.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_job_slots --env-file .env
+```
+
+For first installation on an existing host, let active jobs finish and stop the engsys listener services. Apply host admission and start the listeners again. Every enrolled listener can remain online.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_job_slots --env-file .env --apply
+```
+
+GitHub may assign a job while the host is full. The listener holds that assignment and waits in **Set up runner** before workflow steps begin. Assigned jobs join the host queue in arrival order. Jobs with no available matching listener stay in GitHub's queue until assigned. Cancelled jobs leave the queue, and workflow steps start when a slot becomes available and the job reaches the front of the host queue. The socket uses systemd's default limit of 64 simultaneous connections. Each listener needs at most one connection while requesting a slot. [GitHub runner job hooks](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts) · [systemd socket limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html#MaxConnections=)
+
+Edit `ENGSYS_RUNNER_SLOTS` and rerun the apply command to tune the limit. It takes effect for later admissions while active jobs run to completion.
+
+To upgrade installed admission code and units after updating the checkout, drain and stop the listeners, rerun the apply command with `--refresh`, and start the listeners again.
 
 ## Propose a repository's gate installation
 

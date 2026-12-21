@@ -189,23 +189,28 @@ def plan(spec: HostSettings) -> str:
     fields = asdict(spec)
     if not spec.github_group:
         fields.pop("github_group")
+    if not spec.instance:
+        fields.pop("instance")
     return json.dumps(fields, sort_keys=True, default=str) + "\n"
 
 
+def conflicts(spec: HostSettings, data: Path) -> tuple[Path, ...]:
+    unit_paths = (
+        SYSTEMD / name for name in units.files(spec, data) if name.endswith((".service", ".timer"))
+    )
+    return tuple(
+        path for path in (spec.home, data, *unit_paths) if path.exists() or path.is_symlink()
+    )
+
+
 def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
-    if any(
-        path.exists()
-        for path in (
-            spec.home,
-            data,
-            *(
-                SYSTEMD / name
-                for name in units.files(spec, data)
-                if name.endswith((".service", ".timer"))
-            ),
+    existing = conflicts(spec, data)
+    if existing:
+        raise InstallError(
+            f"Runner installation paths already exist: {existing[0]}. "
+            "Inspect an interrupted installation before retrying. "
+            "For another listener, choose a unique ENGSYS_RUNNER_INSTANCE and service identity."
         )
-    ):
-        raise InstallError("Runner installation paths already exist. Inspect the earlier attempt.")
     needs_bsdtar = platform.freedesktop_os_release().get("VERSION_ID") == "26.04"
     if needs_bsdtar and not os.access(BSDTAR, os.X_OK):
         raise InstallError("Install libarchive-tools before preparing the runner on Ubuntu 26.04.")
@@ -219,7 +224,7 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     command("chgrp", spec.group, str(data), sudo=True)
     account = pwd.getpwnam(spec.user)
     uid = account.pw_uid
-    table = "engsys_" + hashlib.sha256(spec.owner.encode()).hexdigest()[:24]
+    table = "engsys_" + hashlib.sha256(spec.registration_key.encode()).hexdigest()[:24]
     manifest = runtime.Runtime(
         str(spec.mount),
         spec.uuid,
@@ -266,7 +271,7 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
         command("ln", "-sT", str(BSDTAR), str(data / "tar"), sudo=True)
 
     files = units.files(spec, data) | {"runtime.json": json.dumps(asdict(manifest)) + "\n"}
-    journal = Path(f"/etc/systemd/journald@{spec.unit}.conf.d")
+    journal = Path(f"/etc/systemd/journald@{spec.journal_namespace}.conf.d")
     directory(journal)
     for name, value in files.items():
         source = stage / name
@@ -343,11 +348,14 @@ def verify_sandbox(spec: HostSettings, data: Path) -> None:
         )
 
 
+def read_plan(data: Path) -> str:
+    return command("cat", str(data / "plan.json"), sudo=True, capture=True)
+
+
 def register(spec: HostSettings, data: Path) -> None:
     check_root(data, must_exist=True)
     check_root(spec.home, must_exist=True)
-    saved = command("cat", str(data / "plan.json"), sudo=True, capture=True)
-    if saved != plan(spec):
+    if read_plan(data) != plan(spec):
         raise InstallError("The runner settings differ from the prepared installation.")
     if "registering" in command("ls", "-1A", str(data), sudo=True, capture=True).splitlines():
         raise InstallError("Registration already started. Reconcile it in GitHub before retrying.")
@@ -431,10 +439,12 @@ def main(argv: list[str] | None = None) -> int:
         if platform.machine() != "x86_64":
             raise InstallError("The pinned runner and scanner require Linux x86-64.")
         spec = host_settings(settings(args.env_file))
-        data = CONTROL / spec.owner
+        data = CONTROL / spec.registration_key
         check_storage(spec, data)
         print(f"{spec.repository} → {spec.unit}.service ({spec.user}:{spec.group})")
         print(f"Workspace: {spec.home}; label: {spec.label}; resolver: {spec.dns}")
+        print(f"Runner configuration: {data}")
+        print(f"Journal namespace: {spec.journal_namespace}")
         if spec.github_group:
             print(f"Organization registration: {spec.owner}, runner group: {spec.github_group}")
         if args.apply:
@@ -447,6 +457,9 @@ def main(argv: list[str] | None = None) -> int:
             command("sudo", "-v")
             check_firewall(installed=True)
             register(spec, data)
+        else:
+            for path in conflicts(spec, data):
+                print(f"Existing installation path: {path}")
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Runner installer stopped: {error}", file=sys.stderr)

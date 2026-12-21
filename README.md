@@ -2,7 +2,7 @@
 
 `engsys` is a Python toolkit and deployment standard for running CI/CD on infrastructure you control. Its first goal is to move the expensive work for trusted private projects to self-hosted GitHub Actions runners while keeping individual results visible in GitHub.
 
-The pilot runs one job at a time on an Ubuntu `systemd` runner with a dedicated Linux account, workspace, and network policy. Lint, formatting, type checks, security scans, unit tests, coverage, and mutation tests each report separately. Mutation testing can use multiple shards inside one job and can focus on changed functions. Each GitHub owner gets a separate runner identity as the rollout expands.
+Each Ubuntu `systemd` runner executes one job at a time under a dedicated Linux account, workspace, and network policy. Lint, formatting, type checks, security scans, unit tests, coverage, and mutation tests each report separately. Mutation testing can use multiple shards inside one job and can focus on changed functions. Multiple repository registrations under a personal GitHub account can share the host and its job limit.
 
 This public repository publishes the tooling and reference design. Use repository-scoped runners for approved private repositories. Public repositories require a dedicated organization runner group restricted to the reviewed workflow on the protected default branch. Keep credentials, host configuration, and enrollment records in your private deployment workspace. [Runner access and deployment configuration](docs/configuration.md)
 

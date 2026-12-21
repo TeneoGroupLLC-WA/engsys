@@ -7,17 +7,18 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | Setting | Purpose |
 | --- | --- |
 | `ENGSYS_SSH_HOST`, `ENGSYS_SSH_USER`, `ENGSYS_SSH_PORT` | Management endpoint and SSH identity, separate from the runtime account. |
-| `ENGSYS_RUNNER_USER`, `ENGSYS_RUNNER_GROUP` | Configured non-login account and private primary group. Use a distinct UID and GID for each owner. |
-| `ENGSYS_RUNNER_NAME`, `ENGSYS_RUNNER_WORKSPACE` | Deployment-assigned registration name and working directory when supplied. |
+| `ENGSYS_RUNNER_USER`, `ENGSYS_RUNNER_GROUP` | Configured non-login account and private primary group. Use a distinct UID and GID for each registration. |
+| `ENGSYS_RUNNER_NAME`, `ENGSYS_RUNNER_WORKSPACE` | Deployment-assigned GitHub runner name and working directory when supplied. |
+| `ENGSYS_RUNNER_INSTANCE` | Stable host name for each listener in a repository or organization pool. Use 1–31 lowercase ASCII letters, digits, and interior hyphens. Keep this empty for an existing owner-named installation. |
 | `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` | GitHub scheduler label and organization runner group. Set the group in the host settings and repository Actions variables for organization registration. |
 | `ENGSYS_RUNNER_OPERATORS` | Comma-separated GitHub logins allowed to trigger or rerun public runner jobs. Include the accounts authorized to merge changes to the default branch. Set this as a repository Actions variable. |
-| `ENGSYS_GITHUB_REPOSITORY` | Repository used for the initial repo-scoped registration. Keep the full enrollment inventory in the private deployment workspace. |
+| `ENGSYS_GITHUB_REPOSITORY` | Target repository for a repo-scoped registration. Keep the full enrollment inventory in the private deployment workspace. |
 | `ENGSYS_GITHUB_APP_ID`, `ENGSYS_GITHUB_APP_KEY_FILE` | Optional registrar App identity and a path to its protected credential, used only by the registrar. For manual registration, submit a short-lived token through a protected operator prompt or credential channel. |
 | `ENGSYS_REVIEW_ENABLED`, `ENGSYS_MODEL_GATEWAY_URL`, `ENGSYS_MODEL_GATEWAY_KEY_FILE` | Later review-service settings. When enabled, keep model selections and review authorization in private configuration. |
 | `ENGSYS_DEPLOY_ENABLED`, `ENGSYS_DEPLOY_SOURCE_BRANCH`, `ENGSYS_DEPLOY_TARGET_BRANCH` | Enable pull deployment and select the protected promotion source and destination. |
 | `ENGSYS_PROMOTION_APP_ID`, `ENGSYS_PROMOTION_APP_KEY_FILE` | Separate App identity and protected key path for the service-owned promotion entry point. |
 | `ENGSYS_DEPLOY_USER`, `ENGSYS_DEPLOY_GROUP`, `ENGSYS_DEPLOY_WORKSPACE`, `ENGSYS_DEPLOY_CONTAINER_SERVICE` | Separate deployment identity, workspace, and container service. Keep deployment and promotion credential references in the operator's private inventory. |
-| `ENGSYS_RUNNER_SLOTS` | Budget for enabled runner services. Begin with one active service per participating owner. |
+| `ENGSYS_RUNNER_SLOTS` | Host-wide limit on jobs executing across all engsys listeners. Default `1` when host admission is installed. Set it in the operator's private `.env`. |
 | `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Concurrent shard workers requested by one mutation job. Default `1`. |
 | `ENGSYS_MUTATION_SHARDS` | Total shard count for one mutation job. Defaults to the requested concurrency and must be at least that large. |
 | `ENGSYS_MUTATION_MAX_PARALLEL_SHARDS` | Ceiling on concurrent shard workers for one mutation job. Default `8`. Set the ceiling and requested concurrency to the runner's measured capacity. |
@@ -26,9 +27,13 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 
 ### Host runner settings
 
-Use `engsys-<owner>` for both the Linux service user and its private primary group. Choose a stable, lowercase Linux-safe owner slug, such as `engsys-example-org`. Reserve `engsys:engsys` for a future host-level service. Keep each runner out of shared groups so group permissions remain scoped to its owner.
+Choose a stable Linux-safe service user and primary group for each registration, such as `example-project-ci` for a repository runner or `engsys-example-org` for an organization runner. Reserve `engsys:engsys` for a future host-level service. Keep each runner out of shared groups so its files remain private to that registration.
 
-Keep one private configuration per owner and registration. Set `ENGSYS_DATA_MOUNT`, the independently recorded `ENGSYS_DATA_UUID`, and `ENGSYS_DNS_RESOLVER`. Specify any site-private routes with `ENGSYS_PRIVATE_NETWORKS`, a comma-separated list of IPv4 and IPv6 CIDRs. Configure the runner name and repo scope with `ENGSYS_RUNNER_NAME` and `ENGSYS_GITHUB_REPOSITORY`. The installer derives the runner directory from the mount, lowercase GitHub owner, and runner name. Verify the intended GitHub registration scope before supplying a token.
+Keep one private configuration per registration. Set `ENGSYS_DATA_MOUNT`, the independently recorded `ENGSYS_DATA_UUID`, and `ENGSYS_DNS_RESOLVER`. Specify any site-private routes with `ENGSYS_PRIVATE_NETWORKS`, a comma-separated list of IPv4 and IPv6 CIDRs. Configure the name displayed in GitHub with `ENGSYS_RUNNER_NAME` and the repo scope with `ENGSYS_GITHUB_REPOSITORY`. Verify the intended GitHub registration scope before supplying a token.
+
+Set a unique `ENGSYS_RUNNER_INSTANCE` for each new listener in a pool. For owner `example-person` and instance `example-project`, the service is `engsys-example-person--example-project-runner.service`, and the runner lives under `<mount>/runners/example-person/example-project`. The installer uses the same registration key for the control directory, firewall table, and metrics collector. The owner part of `ENGSYS_GITHUB_REPOSITORY` accepts letters, digits, and single interior hyphens. A blank instance keeps the owner-named service, control directory, firewall table, and metrics collector, with the workspace named by `ENGSYS_RUNNER_NAME`. Keep that setting blank for an existing owner-named registration.
+
+Use the same repository and label for each listener in a repository pool. For an organization pool, use the same organization runner group and label. The number of matching listeners controls how many jobs GitHub can assign to that pool at once. The separate host limit controls how many assigned jobs can execute across all pools. [Add a listener](installation.md#give-a-repository-more-than-one-listener)
 
 Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTES` when the defaults need tuning for the host. Defaults are 3 GiB soft memory pressure, 4 GiB hard memory, and an 8 GiB disk-space reserve. The configured byte values remain stable when the host's memory allocation varies. See the [host runbook](installation.md).
 

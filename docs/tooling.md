@@ -4,7 +4,7 @@
 
 | Stage | Tools | Use |
 | --- | --- | --- |
-| Runner pilot | GitHub Actions runner, Ubuntu, systemd, operator registration token | Register and supervise a host service with a dedicated UID and primary GID per owner. Verify mount dependency, access boundaries, and capacity before enrollment. A dedicated runner-management App can automate registration later. |
+| Runner pilot | GitHub Actions runner, Ubuntu, systemd, operator registration token | Register and supervise a host service with a dedicated UID and primary GID per registration. Verify mount dependency, access boundaries, and capacity before enrollment. A dedicated runner-management App can automate registration later. |
 | Workflow maintenance | GitHub CLI, `actionlint`, ShellCheck | Authenticate authorized developer actions using the App. Validate workflow and shell changes locally and in CI. |
 | Python pilot | pip or `uv`, Ruff, mypy, pytest, coverage.py/pytest-cov, mutmut | Run separate lint, format, type, test, coverage, and mutation checks. Reuse project-owned commands and establish coverage and mutation baselines. |
 | Configuration and shell | yamllint, Home Assistant CLI validator, `python -m json.tool`, ShellCheck, PowerShell/pwsh, project-owned shell coverage and mutation tools | Validate configuration with fixture secrets, check Bash and extensionless shell scripts, and adopt the coverage harness once an unchanged specimen passes in its mutation workspace. |
