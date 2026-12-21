@@ -128,9 +128,18 @@ def validate_routing(values: dict[str, str], *, deployed: bool = False) -> None:
     validate_label(values.get("ENGSYS_RUNNER_LABEL", ""))
     parallel = values.get("ENGSYS_MUTATION_SHARDS_PER_RUNNER", "1")
     shards = values.get("ENGSYS_MUTATION_SHARDS", parallel)
-    if parallel not in {"1", "2", "3", "4"}:
-        raise EvidenceError("ENGSYS_MUTATION_SHARDS_PER_RUNNER must be an integer from 1 to 4.")
-    if not re.fullmatch(r"[1-9][0-9]*", shards):
-        raise EvidenceError("Expected a positive integer for ENGSYS_MUTATION_SHARDS.")
-    if len(shards) == 1 and shards < parallel:
+    maximum = values.get("ENGSYS_MUTATION_MAX_PARALLEL_SHARDS", "8")
+    for name, value in (
+        ("ENGSYS_MUTATION_SHARDS_PER_RUNNER", parallel),
+        ("ENGSYS_MUTATION_SHARDS", shards),
+        ("ENGSYS_MUTATION_MAX_PARALLEL_SHARDS", maximum),
+    ):
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            raise EvidenceError(f"Expected a positive integer for {name}.")
+    # Positive decimal strings sort numerically by length, then by digits.
+    if (len(parallel), parallel) > (len(maximum), maximum):
+        raise EvidenceError(
+            "ENGSYS_MUTATION_SHARDS_PER_RUNNER exceeds ENGSYS_MUTATION_MAX_PARALLEL_SHARDS."
+        )
+    if (len(shards), shards) < (len(parallel), parallel):
         raise EvidenceError("Mutation shard count must be at least the parallelism limit.")

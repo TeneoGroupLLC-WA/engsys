@@ -32,7 +32,7 @@ Public pull requests run `PR unit tests`, `PR coverage`, and `PR mutation score`
 
 The `Pilot CI` workflow runs after each push to protected `main` and supports manual dispatch from the same branch. GitHub hosts routing validation and the aggregate `CI gate`. The self-hosted runner reports each work job separately. `Unit tests` must pass before `Coverage` checks the 90% threshold. When coverage passes, `Mutation tests` checks the 85% score. Promotion requires all three checks on the candidate commit. [Deployment branch protection](docs/deployment.md#protect-the-deployment-branch)
 
-Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before enabling the workflow. Set the `ENGSYS_MUTATION_SHARDS_PER_RUNNER` Actions variable to control concurrent shards. If you set `ENGSYS_MUTATION_SHARDS` separately, keep it at least as high as that concurrency limit. Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. Hosted jobs draw from the included GitHub Actions allowance in private repositories. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before enabling the workflow. Use the Actions variables to [set mutation concurrency, total shards, and the ceiling](docs/configuration.md#override-mutation-shard-defaults). Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. Hosted jobs draw from the included GitHub Actions allowance in private repositories. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
 
 ## Install a runner for an enrolled repository
 

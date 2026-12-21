@@ -84,7 +84,21 @@ def test_bad_path_and_special_file(tmp_path):
         ("ENGSYS_MUTATION_SHARDS", "0", "positive integer"),
         ("ENGSYS_RUNNER_LABEL", "self-hosted", "dedicated runner label"),
         ("ENGSYS_RUNNER_SLOTS", "0", "positive integer for ENGSYS_RUNNER_SLOTS"),
-        ("ENGSYS_MUTATION_SHARDS_PER_RUNNER", "bad", "integer from 1 to 4"),
+        (
+            "ENGSYS_MUTATION_SHARDS_PER_RUNNER",
+            "bad",
+            "positive integer for ENGSYS_MUTATION_SHARDS_PER_RUNNER",
+        ),
+        (
+            "ENGSYS_MUTATION_MAX_PARALLEL_SHARDS",
+            "0",
+            "positive integer for ENGSYS_MUTATION_MAX_PARALLEL_SHARDS",
+        ),
+        (
+            "ENGSYS_MUTATION_MAX_PARALLEL_SHARDS",
+            "08",
+            "positive integer for ENGSYS_MUTATION_MAX_PARALLEL_SHARDS",
+        ),
         ("ENGSYS_GITHUB_REPOSITORY", "no-owner", "invalid ENGSYS_GITHUB_REPOSITORY"),
         ("ENGSYS_SSH_USER", "--bad", "invalid ENGSYS_SSH_USER"),
         ("ENGSYS_SSH_HOST", "https://site", "invalid ENGSYS_SSH_HOST"),
@@ -106,6 +120,24 @@ def test_shard_count_must_cover_parallelism():
     for invalid in ("3", "1"):
         with pytest.raises(EvidenceError, match="at least the parallelism"):
             validate_runner(values | {"ENGSYS_MUTATION_SHARDS": invalid})
+
+
+@pytest.mark.parametrize(("parallel", "maximum"), [("5", "6"), ("8", "8"), ("10", "10")])
+def test_shard_ceiling_is_configurable(parallel, maximum):
+    values = public_routing() | {
+        "ENGSYS_MUTATION_SHARDS_PER_RUNNER": parallel,
+        "ENGSYS_MUTATION_MAX_PARALLEL_SHARDS": maximum,
+    }
+    assert runner_target(values) == '{"group": "example-group", "labels": "engsys-build"}'
+    with pytest.raises(EvidenceError, match="at least the parallelism"):
+        runner_target(values | {"ENGSYS_MUTATION_SHARDS": str(int(parallel) - 1)})
+    with pytest.raises(EvidenceError, match="exceeds ENGSYS_MUTATION_MAX_PARALLEL_SHARDS"):
+        runner_target(values | {"ENGSYS_MUTATION_MAX_PARALLEL_SHARDS": str(int(parallel) - 1)})
+
+
+def test_shard_ceiling_defaults_to_eight():
+    values = public_routing() | {"ENGSYS_MUTATION_SHARDS_PER_RUNNER": "8"}
+    assert runner_target(values) == '{"group": "example-group", "labels": "engsys-build"}'
 
 
 def test_refuses_symlink_substitution_after_resolving_the_path(tmp_path, monkeypatch):
@@ -133,7 +165,7 @@ def test_refuses_symlink_substitution_after_resolving_the_path(tmp_path, monkeyp
         ({"GITHUB_REF": "refs/tags/main"}, "exact default branch"),
         ({"ENGSYS_DEFAULT_BRANCH": ""}, "exact default branch"),
         ({"ENGSYS_RUNNER_LABEL": "engsys-"}, "dedicated runner label"),
-        ({"ENGSYS_MUTATION_SHARDS_PER_RUNNER": "5"}, "integer from 1 to 4"),
+        ({"ENGSYS_MUTATION_SHARDS_PER_RUNNER": "9"}, "exceeds ENGSYS_MUTATION_MAX_PARALLEL_SHARDS"),
         ({"ENGSYS_MUTATION_SHARDS": "3"}, "at least the parallelism"),
     ],
 )

@@ -17,7 +17,10 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | `ENGSYS_DEPLOY_ENABLED`, `ENGSYS_DEPLOY_SOURCE_BRANCH`, `ENGSYS_DEPLOY_TARGET_BRANCH` | Enable pull deployment and select the protected promotion source and destination. |
 | `ENGSYS_PROMOTION_APP_ID`, `ENGSYS_PROMOTION_APP_KEY_FILE` | Separate App identity and protected key path for the service-owned promotion entry point. |
 | `ENGSYS_DEPLOY_USER`, `ENGSYS_DEPLOY_GROUP`, `ENGSYS_DEPLOY_WORKSPACE`, `ENGSYS_DEPLOY_CONTAINER_SERVICE` | Separate deployment identity, workspace, and container service. Keep deployment and promotion credential references in the operator's private inventory. |
-| `ENGSYS_RUNNER_SLOTS`, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Upper bounds for enabled runner services and concurrent mutation shard workers per job. Begin with one active service and configure up to four shards. If `ENGSYS_MUTATION_SHARDS` is set separately, it must be at least the parallelism limit. The operator enables services within the slot budget. |
+| `ENGSYS_RUNNER_SLOTS` | Budget for enabled runner services. Begin with one active service per participating owner. |
+| `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Concurrent shard workers requested by one mutation job. Default `1`. |
+| `ENGSYS_MUTATION_SHARDS` | Total shard count for one mutation job. Defaults to the requested concurrency and must be at least that large. |
+| `ENGSYS_MUTATION_MAX_PARALLEL_SHARDS` | Ceiling on concurrent shard workers for one mutation job. Default `8`. Set the ceiling and requested concurrency to the runner's measured capacity. |
 | `ENGSYS_METRICS_TEXTFILE_DIR` | Root-owned, canonical textfile directory read by the existing node exporter. Required by the optional [metrics installer](operations.md#install-local-runner-telemetry). |
 | `ENGSYS_LOG_RETENTION_DAYS`, `ENGSYS_LOG_MAX_BYTES`, `ENGSYS_LOG_BACKUP_COUNT` | Deployment retention preferences for applicable logs. Apply equivalent limits to runtime-owned logs and hosted artifacts using their native settings. |
 
@@ -33,7 +36,27 @@ Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTE
 
 Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access on that group alone. Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies the event is a push or manual dispatch, the branch is protected, and both the original and current actor are approved before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
-Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, dedicated label, and shard limits before routing any work. `Config template` separately checks the example. The pilot allows one to four parallel shards, bounded by the declared total. Confirm the label and observed job execution during enrollment. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, dedicated label, and shard limits before routing any work. Set the mutation values as Actions variables for the pilot workflow. Every runner handles one job at a time, and concurrent jobs on different runners each get their own shard allocation. `Config template` separately checks the example. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+
+### Override mutation shard defaults
+
+For the pilot workflow, set these under the repository's Actions variables. For local configuration validation, put the same keys and values in the private `.env` file. The workflow defaults to one requested worker and a ceiling of eight. The total defaults to the requested worker count.
+
+For eight shards in parallel with the default ceiling, use this setting.
+
+```dotenv
+ENGSYS_MUTATION_SHARDS_PER_RUNNER=8
+```
+
+These values divide a run into 12 shards and limit concurrency to four.
+
+```dotenv
+ENGSYS_MUTATION_MAX_PARALLEL_SHARDS=4
+ENGSYS_MUTATION_SHARDS_PER_RUNNER=4
+ENGSYS_MUTATION_SHARDS=12
+```
+
+Set `ENGSYS_MUTATION_MAX_PARALLEL_SHARDS` to override the ceiling in either direction. The requested workers must fit both the configured ceiling and the total shard count. Changes to Actions variables apply to new runs.
 
 ```yaml
 runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
