@@ -39,7 +39,7 @@ Keep this include after all host rules and any `flush ruleset`. The Ubuntu servi
 
 If the watch stops the runner, inspect its systemd watch journal, then restore the expected mount, identity or firewall configuration before starting the listener. Starting the listener reloads its policy. Drain all runners before any manual full-ruleset operation outside the configured host service.
 
-When retiring an owner, remove its GitHub registration and stop its runner units before removing its `egress.nft` fragment. Remove that owner's table before releasing its reserved UID. The host firewall transactions keep loading fragments that remain on disk, even while a runner is offline.
+When retiring a runner, remove its GitHub registration and stop its units before removing its `egress.nft` fragment. Remove that runner's table before releasing its reserved UID. The host firewall transactions keep loading fragments that remain on disk, even while a runner is offline.
 
 The installer validates the complete host load and stop transactions with the candidate runner fragment before moving it into the include pattern. If validation fails, inspect the pending fragment in the runner's control directory. The active include path retains its prior contents.
 
@@ -47,7 +47,7 @@ The installer validates the complete host load and stop transactions with the ca
 
 Mount the ext4 data disk by filesystem UUID under `/srv`. The operator records the UUID independently for installation and restart validation. The disk root and the owner and runner parent directories are operator-controlled. Keep operator checkouts and private configuration outside the runner tree.
 
-The expected layout uses the lowercase GitHub owner and a configured runner name. This example shows the files inside the first runner and the placement of later owners.
+The expected layout groups workspaces by lowercase GitHub owner. Named repository registrations use their configured instance as the workspace directory.
 
 ```text
 /srv/example-ci/runners/
@@ -58,7 +58,8 @@ The expected layout uses the lowercase GitHub owner and a configured runner name
 │       │       └── example-project/
 │       └── _diag/
 ├── example-person/
-│   └── personal-project/
+│   ├── personal-project/
+│   └── second-project/
 └── other-example-org/
     └── org-ci/
 ```
@@ -81,7 +82,22 @@ Create only the pilot directory initially. The installer stages program files an
 - Verify log limits, Prometheus observations, and CPU, RAM, disk, and swap headroom before adding another owner. Follow the [operations contract](operations.md) for service and diagnostic retention.
 - Verify credential refresh with the pinned runner's filesystem policy. Check runner releases weekly, drain the listener, and install a checksum-verified update within 30 days of a new release or sooner when GitHub requires it. Exercise the upgrade-required failure and verify the service and runner registration after an update. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
 
-Add each owner one at a time after the pilot passes. Select repository versus organization registration using the [architecture](architecture.md#decision-4--design-for-one-host-going-offline), and confirm all repositories assigned to an organization runner share the approved trust boundary.
+## Enroll another repository under the same personal account
+
+Keep a separate owner-only environment file for each repository. Copy the verified mount and resolver settings, then set a new instance, runner name, label, and Linux identity. For example, the second private repository under `example-person` could set these values.
+
+```dotenv
+ENGSYS_GITHUB_REPOSITORY=example-person/second-project
+ENGSYS_RUNNER_INSTANCE=second-project
+ENGSYS_RUNNER_NAME=second-project-ci
+ENGSYS_RUNNER_LABEL=engsys-second-project-ci
+ENGSYS_RUNNER_USER=second-project-ci
+ENGSYS_RUNNER_GROUP=second-project-ci
+```
+
+Preview with that file. Confirm the output names `engsys-example-person--second-project-runner.service`, its own workspace and control directory, and its own Linux user and group. If the preview lists existing paths, choose an unused instance before applying. Apply and register using the second repository's token. Keep the existing listener online and reuse the running host admission socket. Once both runners are available in their respective repositories, run a smoke job for the new repository and check the existing service is still active.
+
+If using Prometheus, install its metrics collector after preparing the runner. Use the same environment file so the metrics installer can match the prepared runner plan. Each registration publishes its own unit and textfile. [Configuration contract](configuration.md#host-runner-settings) · [Repository access requirements](architecture.md#decision-2--protect-the-host-and-control-what-can-queue)
 
 ## Limit concurrent jobs across the host
 

@@ -130,6 +130,31 @@ def test_hook_identity_is_bound_to_its_registered_worker(registered_hook):
     assert not job_slots.live(7, 701)
 
 
+def test_broker_discovers_a_second_registration_without_refresh(registered_hook, tmp_path):
+    proc, legacy = registered_hook
+    assert job_slots.authorized_worker(9, 123)[1].pid == 8
+
+    data = legacy.parent / "example--second-runner"
+    data.mkdir()
+    home = tmp_path / "second-runner"
+    (data / "runtime.json").write_text(
+        json.dumps({"unit": "engsys-example--second-runner.service", "home": str(home), "uid": 124})
+    )
+    (data / "registered").touch()
+    worker = write_process(proc, 10, parent=1, started=1001)
+    hook = write_process(proc, 11, parent=10, started=1101)
+    (worker / "exe").symlink_to(home / "bin" / "Runner.Worker")
+    for directory in (worker, hook):
+        (directory / "cgroup").write_text(
+            "0::/system.slice/engsys-example--second-runner.service\n"
+        )
+
+    assert job_slots.authorized_worker(11, 124)[1].pid == 10
+    assert job_slots.authorized_worker(9, 123)[1].pid == 8
+    with pytest.raises(ValueError, match="no matching runner registration"):
+        job_slots.authorized_worker(11, 123)
+
+
 @pytest.mark.parametrize("state", ["Z", "X"])
 def test_exited_process_is_not_live(registered_hook, state):
     proc, _ = registered_hook

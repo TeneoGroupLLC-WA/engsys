@@ -7,11 +7,12 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | Setting | Purpose |
 | --- | --- |
 | `ENGSYS_SSH_HOST`, `ENGSYS_SSH_USER`, `ENGSYS_SSH_PORT` | Management endpoint and SSH identity, separate from the runtime account. |
-| `ENGSYS_RUNNER_USER`, `ENGSYS_RUNNER_GROUP` | Configured non-login account and private primary group. Use a distinct UID and GID for each owner. |
-| `ENGSYS_RUNNER_NAME`, `ENGSYS_RUNNER_WORKSPACE` | Deployment-assigned registration name and working directory when supplied. |
+| `ENGSYS_RUNNER_USER`, `ENGSYS_RUNNER_GROUP` | Configured non-login account and private primary group. Use a distinct UID and GID for each registration. |
+| `ENGSYS_RUNNER_NAME`, `ENGSYS_RUNNER_WORKSPACE` | Deployment-assigned GitHub runner name and working directory when supplied. |
+| `ENGSYS_RUNNER_INSTANCE` | Stable host name for a repository registration, typically the repository slug. Use 1–31 lowercase ASCII letters, digits, and interior hyphens. Organization registrations and existing owner-named installations leave this empty. |
 | `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` | GitHub scheduler label and organization runner group. Set the group in the host settings and repository Actions variables for organization registration. |
 | `ENGSYS_RUNNER_OPERATORS` | Comma-separated GitHub logins allowed to trigger or rerun public runner jobs. Include the accounts authorized to merge changes to the default branch. Set this as a repository Actions variable. |
-| `ENGSYS_GITHUB_REPOSITORY` | Repository used for the initial repo-scoped registration. Keep the full enrollment inventory in the private deployment workspace. |
+| `ENGSYS_GITHUB_REPOSITORY` | Target repository for a repo-scoped registration. Keep the full enrollment inventory in the private deployment workspace. |
 | `ENGSYS_GITHUB_APP_ID`, `ENGSYS_GITHUB_APP_KEY_FILE` | Optional registrar App identity and a path to its protected credential, used only by the registrar. For manual registration, submit a short-lived token through a protected operator prompt or credential channel. |
 | `ENGSYS_REVIEW_ENABLED`, `ENGSYS_MODEL_GATEWAY_URL`, `ENGSYS_MODEL_GATEWAY_KEY_FILE` | Later review-service settings. When enabled, keep model selections and review authorization in private configuration. |
 | `ENGSYS_DEPLOY_ENABLED`, `ENGSYS_DEPLOY_SOURCE_BRANCH`, `ENGSYS_DEPLOY_TARGET_BRANCH` | Enable pull deployment and select the protected promotion source and destination. |
@@ -26,9 +27,11 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 
 ### Host runner settings
 
-Use `engsys-<owner>` for both the Linux service user and its private primary group. Choose a stable, lowercase Linux-safe owner slug, such as `engsys-example-org`. Reserve `engsys:engsys` for a future host-level service. Keep each runner out of shared groups so group permissions remain scoped to its owner.
+Choose a stable Linux-safe service user and primary group for each registration, such as `example-project-ci` for a repository runner or `engsys-example-org` for an organization runner. Reserve `engsys:engsys` for a future host-level service. Keep each runner out of shared groups so its files remain private to that registration.
 
-Keep one private configuration per owner and registration. Set `ENGSYS_DATA_MOUNT`, the independently recorded `ENGSYS_DATA_UUID`, and `ENGSYS_DNS_RESOLVER`. Specify any site-private routes with `ENGSYS_PRIVATE_NETWORKS`, a comma-separated list of IPv4 and IPv6 CIDRs. Configure the runner name and repo scope with `ENGSYS_RUNNER_NAME` and `ENGSYS_GITHUB_REPOSITORY`. The installer derives the runner directory from the mount, lowercase GitHub owner, and runner name. Verify the intended GitHub registration scope before supplying a token.
+Keep one private configuration per registration. Set `ENGSYS_DATA_MOUNT`, the independently recorded `ENGSYS_DATA_UUID`, and `ENGSYS_DNS_RESOLVER`. Specify any site-private routes with `ENGSYS_PRIVATE_NETWORKS`, a comma-separated list of IPv4 and IPv6 CIDRs. Configure the name displayed in GitHub with `ENGSYS_RUNNER_NAME` and the repo scope with `ENGSYS_GITHUB_REPOSITORY`. Verify the intended GitHub registration scope before supplying a token.
+
+Set a unique `ENGSYS_RUNNER_INSTANCE` for each new repository registration. For owner `example-person` and instance `example-project`, the service is `engsys-example-person--example-project-runner.service`, and the runner lives under `<mount>/runners/example-person/example-project`. The installer uses the same registration key for the control directory, firewall table, and metrics collector. A blank instance keeps the owner-named service, control directory, firewall table, and metrics collector, with the workspace named by `ENGSYS_RUNNER_NAME`. Keep that setting blank for an existing owner-named registration.
 
 Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTES` when the defaults need tuning for the host. Defaults are 3 GiB soft memory pressure, 4 GiB hard memory, and an 8 GiB disk-space reserve. The configured byte values remain stable when the host's memory allocation varies. See the [host runbook](installation.md).
 

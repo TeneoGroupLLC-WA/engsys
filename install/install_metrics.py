@@ -13,7 +13,7 @@ from engsys.host_config import HostSettings, host_settings
 
 from . import metrics
 from .install_common import InstallError, command, guard_operator, require_ubuntu, settings
-from .install_runner import SYSTEMD, check_root, directory, put
+from .install_runner import CONTROL, SYSTEMD, check_root, directory, put, verify_plan
 
 COLLECTORS = Path("/etc/engsys/metrics")
 
@@ -29,7 +29,15 @@ def install(spec: HostSettings, exporter: Path, *, apply: bool) -> None:
     print(f"{service}.timer → {output}")
     if not apply:
         return
-    data = COLLECTORS / spec.owner
+    registration = CONTROL / spec.registration_key
+    check_root(CONTROL.parent, must_exist=True)
+    check_root(CONTROL, must_exist=True)
+    check_root(registration, must_exist=True)
+    verify_plan(spec, registration)
+    other = CONTROL / f"{spec.registration_key}-metrics"
+    if other.exists() or other.is_symlink():
+        raise InstallError(f"The metrics service name is reserved by a runner: {other}.")
+    data = COLLECTORS / spec.registration_key
     for path in (data.parent.parent, data.parent, data):
         check_root(path)
     directory(data)

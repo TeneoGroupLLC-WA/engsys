@@ -60,6 +60,55 @@ def test_host_settings_accepts_an_explicit_github_runner_group(values):
     assert settings.group == "ci-group"
 
 
+def test_named_repo_registration_uses_its_own_workspace_and_keeps_github_scope(values):
+    legacy = host_settings(values)
+    second = host_settings(
+        values
+        | {
+            "ENGSYS_GITHUB_REPOSITORY": "Example-Org/second-project",
+            "ENGSYS_RUNNER_INSTANCE": "second-project",
+            "ENGSYS_RUNNER_USER": "second-ci",
+            "ENGSYS_RUNNER_GROUP": "second-ci",
+        }
+    )
+    assert legacy.registration_key == "example-org"
+    assert second.owner == legacy.owner
+    assert second.name == legacy.name
+    assert second.registration_key == "example-org--second-project-runner"
+    assert second.unit == "engsys-example-org--second-project-runner"
+    assert second.home == Path("/srv/example-ci/runners/example-org/second-project")
+    assert second.repository == "Example-Org/second-project"
+    assert "instance" not in json.loads(runner.plan(legacy))
+    assert json.loads(runner.plan(second))["instance"] == "second-project"
+
+
+def test_named_listener_keys_distinguish_owners_and_helper_units(values):
+    owner = host_settings(values)
+    neighbor = host_settings(values | {"ENGSYS_GITHUB_REPOSITORY": "Example-Org-Metrics/project"})
+    second = host_settings(
+        values
+        | {"ENGSYS_GITHUB_REPOSITORY": "Example-Org/metrics", "ENGSYS_RUNNER_INSTANCE": "metrics"}
+    )
+    third = host_settings(
+        values
+        | {
+            "ENGSYS_GITHUB_REPOSITORY": "Example-Org/metrics-egress",
+            "ENGSYS_RUNNER_INSTANCE": "metrics-egress",
+        }
+    )
+    assert second.unit == "engsys-example-org--metrics-runner"
+    assert third.unit == "engsys-example-org--metrics-egress-runner"
+    assert second.unit not in {neighbor.unit, f"{owner.unit}-metrics"}
+    assert third.unit != f"{second.unit}-egress"
+
+
+def test_organization_group_requires_the_owner_named_service(values):
+    values["ENGSYS_GITHUB_RUNNER_GROUP"] = "engsys-example"
+    values["ENGSYS_RUNNER_INSTANCE"] = "second-project"
+    with pytest.raises(InstallError, match="Use ENGSYS_RUNNER_INSTANCE for a repository"):
+        host_settings(values)
+
+
 def test_host_settings_define_distinct_owner_storage_and_limits(values):
     values["ENGSYS_PRIVATE_NETWORKS"] = "10.2.0.0/16,2001:db8:1234::/48"
     conf = host_settings(values)
@@ -81,8 +130,13 @@ def test_host_settings_define_distinct_owner_storage_and_limits(values):
     [
         ("ENGSYS_RUNNER_NAME", "A" * 64, "RUNNER_NAME"),
         ("ENGSYS_RUNNER_NAME", "foo bar", "RUNNER_NAME"),
+        ("ENGSYS_RUNNER_INSTANCE", "Second", "RUNNER_INSTANCE"),
+        ("ENGSYS_RUNNER_INSTANCE", "second-", "RUNNER_INSTANCE"),
+        ("ENGSYS_RUNNER_INSTANCE", "second/project", "RUNNER_INSTANCE"),
+        ("ENGSYS_RUNNER_INSTANCE", "a" * 32, "RUNNER_INSTANCE"),
         ("ENGSYS_GITHUB_REPOSITORY", "example/..", "repository name"),
         ("ENGSYS_GITHUB_REPOSITORY", "ab../repo", "GITHUB_REPOSITORY"),
+        ("ENGSYS_GITHUB_REPOSITORY", "example--org/repo", "GITHUB_REPOSITORY"),
         ("ENGSYS_RUNNER_USER", "root", "non-root"),
         ("ENGSYS_RUNNER_GROUP", "root", "non-root"),
         ("ENGSYS_RUNNER_LABEL", "ordinary", "dedicated runner label"),
@@ -542,15 +596,39 @@ def test_verified_packages_are_extracted_from_the_pinned_release(
     ]
 
 
-@pytest.mark.parametrize("ubuntu_version", ["24.04", "26.04"])
+@pytest.mark.parametrize(
+    ("ubuntu_version", "instance", "key"),
+    [
+        ("24.04", "", "example-org"),
+        ("26.04", "second-project", "example-org--second-project-runner"),
+    ],
+)
 def test_prepare_installs_private_paths_and_starts_filter_before_registration(
     spec,
     tmp_path,
     monkeypatch,
     ubuntu_version,
+    instance,
+    key,
 ):
     calls = []
-    data = tmp_path / "control"
+    control = tmp_path / "control"
+    systemd = tmp_path / "units"
+    monkeypatch.setattr(runner, "SYSTEMD", systemd)
+    if instance:
+        legacy_data = control / "example-org"
+        legacy_data.mkdir(parents=True)
+        (legacy_data / "registered").touch()
+        systemd.mkdir()
+        (systemd / "engsys-example-org.service").write_text("existing owner unit\n")
+        spec = replace(
+            spec,
+            repository="Example-Org/second-project",
+            instance=instance,
+            user="second-ci",
+            group="second-ci",
+        )
+    data = control / key
     stage = tmp_path / "stage"
     stage.mkdir()
     bundle = stage / "runner"
@@ -596,7 +674,7 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
             {"sudo": True},
         ),
     ]
-    journal = "/etc/systemd/journald@engsys-example-org.conf.d"
+    journal = f"/etc/systemd/journald@engsys-{key}.conf.d"
     registration = spec.home / "_temp/registration"
     program = tuple(str(spec.home / name) for name in ("bin", "config.sh"))
     expected = [
@@ -666,13 +744,13 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
                 "-g",
                 "root",
                 str(stage / filename),
-                "/etc/systemd/system/" + filename,
+                str(systemd / filename),
             )
             for filename in (
-                "engsys-example-org.service",
-                "engsys-example-org-egress.service",
-                "engsys-example-org-watch.service",
-                "engsys-example-org-watch.timer",
+                f"engsys-{key}.service",
+                f"engsys-{key}-egress.service",
+                f"engsys-{key}-watch.service",
+                f"engsys-{key}-watch.timer",
             )
         ),
         (
@@ -709,7 +787,7 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
             str(data / "runtime.json"),
         ),
         ("systemctl", "daemon-reload"),
-        ("systemctl", "start", "engsys-example-org-egress.service"),
+        ("systemctl", "start", f"engsys-{key}-egress.service"),
         (
             "install",
             "-m",
@@ -732,7 +810,7 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
         str(spec.mount),
         spec.uuid,
         str(spec.home),
-        "engsys_" + hashlib.sha256(b"example-org").hexdigest()[:24],
+        "engsys_" + hashlib.sha256(key.encode()).hexdigest()[:24],
         f"{spec.unit}.service",
         spec.free_bytes,
         spec.days,
@@ -743,11 +821,22 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
         402,
     )
     assert "meta skuid 388 jump runner" in (stage / "egress.nft").read_text()
+    assert (stage / "egress.nft").read_text().startswith(f"destroy table inet {manifest.table}\n")
     assert json.loads((stage / "plan.json").read_text())["repository"] == spec.repository
+    if instance:
+        assert (systemd / "engsys-example-org.service").read_text() == "existing owner unit\n"
+        assert list(legacy_data.iterdir()) == [legacy_data / "registered"]
 
 
 @pytest.mark.parametrize(
-    "existing", ["data", "home", "engsys-example-org.service", "engsys-example-org-watch.timer"]
+    "existing",
+    [
+        "data",
+        "home",
+        "engsys-example-org.service",
+        "engsys-example-org-watch.timer",
+        "dangling-unit",
+    ],
 )
 def test_prepare_refuses_existing_paths_without_elevating(spec, tmp_path, monkeypatch, existing):
     data = tmp_path / "control"
@@ -758,6 +847,8 @@ def test_prepare_refuses_existing_paths_without_elevating(spec, tmp_path, monkey
         data.mkdir()
     elif existing == "home":
         spec.home.mkdir(parents=True)
+    elif existing == "dangling-unit":
+        (systemd / "engsys-example-org.service").symlink_to(systemd / "missing.service")
     else:
         (systemd / existing).touch()
     monkeypatch.setattr(runner, "command", lambda *args, **kwargs: pytest.fail("mutated host"))
@@ -953,11 +1044,19 @@ def test_registration_validates_previous_state_before_asking_for_the_token(
     ("args", "tty", "expected"),
     [([], True, 0), (["--apply"], True, 0), (["--register"], True, 0), (["--register"], False, 1)],
 )
+@pytest.mark.parametrize(
+    ("instance", "key"), [("", "example-org"), ("second", "example-org--second-runner")]
+)
 def test_cli_preview_apply_and_registration_are_distinct(
-    spec, tmp_path, monkeypatch, args, tty, expected
+    spec, tmp_path, monkeypatch, capsys, args, tty, expected, instance, key
 ):
     calls = []
+    spec = replace(spec, instance=instance)
     config = tmp_path / "pilot.env"
+    monkeypatch.setattr(runner, "CONTROL", tmp_path / "control")
+    monkeypatch.setattr(runner, "SYSTEMD", tmp_path / "units")
+    if not args:
+        (runner.CONTROL / key).mkdir(parents=True)
     monkeypatch.setattr(runner, "guard_operator", lambda: calls.append("operator"))
     monkeypatch.setattr(runner, "require_ubuntu", lambda *args: calls.append(args))
     monkeypatch.setattr(runner.platform, "machine", lambda: "x86_64")
@@ -973,7 +1072,12 @@ def test_cli_preview_apply_and_registration_are_distinct(
     monkeypatch.setattr(runner, "command", lambda *args: calls.append(args))
     monkeypatch.setattr(runner.sys, "stdin", SimpleNamespace(isatty=lambda: tty))
     assert runner.main(["--env-file", str(config), *args]) == expected
-    data = runner.CONTROL / spec.owner
+    data = runner.CONTROL / key
+    output = capsys.readouterr().out
+    assert f"→ engsys-{key}.service" in output
+    assert f"Runner configuration: {data}\n" in output
+    if not args:
+        assert f"Existing installation path: {data}\n" in output
     assert calls[:3] == ["operator", ("24.04", "26.04"), ("storage", spec, data)]
     if args == ["--apply"]:
         assert calls[3][:3] == ("prepare", spec, data)
