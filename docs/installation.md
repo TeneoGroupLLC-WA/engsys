@@ -82,3 +82,15 @@ Create only the pilot directory initially. The installer stages program files an
 - Verify credential refresh with the pinned runner's filesystem policy. Check runner releases weekly, drain the listener, and install a checksum-verified update within 30 days of a new release or sooner when GitHub requires it. Exercise the upgrade-required failure and verify the service and runner registration after an update. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
 
 Add each owner one at a time after the pilot passes. Select repository versus organization registration using the [architecture](architecture.md#decision-4--design-for-one-host-going-offline), and confirm all repositories assigned to an organization runner share the approved trust boundary.
+
+## Propose a repository's gate installation
+
+From the engsys checkout, pass an operator-reviewed Actions workflow for the target repository. Review the proposed runner admission and the job order `Unit tests`, `Coverage`, and `Mutation tests` before publishing. Use the repository's commands and approved runner group in that workflow. The installer uses an isolated worktree to propose the workflow on the target repository's default branch.
+
+```bash
+PYTHONPATH=src python3 -B -m install.propose_gates \
+  --repo /path/to/project \
+  --workflow /path/to/quality.yml
+```
+
+The publisher uses the configured Git and GitHub CLI authentication. For App-backed publication, pass `--github-app-run /path/to/gh_app_run.py` and configure the App helper, including `GH_APP_BOT_LOGIN`, in the operator environment. Verify the checks after the PR merges, then configure the promotion ruleset with the verified check names and sources.

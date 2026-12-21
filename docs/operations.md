@@ -2,6 +2,30 @@
 
 Publish Prometheus metrics through the site's existing exporter. When it offers a Linux textfile collector, have the Python metrics collector write a complete `.prom` snapshot atomically to a configured directory. Keep the collector path and scrape target in deployment configuration. Use the host's existing CPU, memory, disk, memory pressure, and swap metrics. Restrict write access to the collector's identity. [Prometheus instrumentation](https://prometheus.io/docs/practices/instrumentation/) · [Node exporter textfile collector](https://github.com/prometheus/node_exporter#textfile-collector)
 
+## Install local runner telemetry
+
+Set `ENGSYS_METRICS_TEXTFILE_DIR` in the runner's owner-only `.env` to the existing node exporter's root-owned textfile directory. Use the operator account to preview and apply the collector.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_metrics --env-file .env
+PYTHONPATH=src python3 -B -m install.install_metrics --env-file .env --apply
+```
+
+The installer writes a bounded systemd oneshot and a 30-second timer. It publishes a separate file for each runner and uses the runner's journal namespace. Check the existing exporter endpoint and the central Prometheus query for `engsys_metrics_generated_timestamp_seconds`. Confirm that `node_textfile_scrape_error` stays at zero. No additional scrape target is required.
+
+The [metric schema](../install/metrics.py) defines the names, help text, and gauge samples below. Each series has a `runner` label containing the configured unit name.
+
+| Gauge | Meaning |
+| --- | --- |
+| `engsys_metrics_generated_timestamp_seconds` | Unix time of the snapshot. Use `time() - engsys_metrics_generated_timestamp_seconds` to detect stale collection. |
+| `engsys_runner_service_active` | Local runner service state, with `1` for active. |
+| `engsys_runner_policy_active` | Local runner network policy state, with `1` for active. |
+| `engsys_data_mount_ready` | Whether the configured writable ext4 filesystem is mounted with the expected UUID. |
+| `engsys_data_free_bytes` | Available bytes on the expected filesystem. The series is absent if the mount fails validation. |
+| `engsys_data_reserve_bytes` | Minimum available bytes required to start a runner job. |
+
+## Additional planned observations
+
 | Area | Metrics |
 | --- | --- |
 | Runner availability and queue | `engsys_runner_slots`, `engsys_runner_online`, `engsys_runner_busy`, `engsys_jobs_queued`, `engsys_oldest_queued_timestamp_seconds`, `engsys_job_queue_duration_seconds` histogram |
