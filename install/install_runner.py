@@ -209,7 +209,7 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
         raise InstallError(
             f"Runner installation paths already exist: {existing[0]}. "
             "Inspect an interrupted installation before retrying. "
-            "For another repository, choose a unique ENGSYS_RUNNER_INSTANCE and service identity."
+            "For another listener, choose a unique ENGSYS_RUNNER_INSTANCE and service identity."
         )
     needs_bsdtar = platform.freedesktop_os_release().get("VERSION_ID") == "26.04"
     if needs_bsdtar and not os.access(BSDTAR, os.X_OK):
