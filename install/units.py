@@ -6,12 +6,24 @@ from engsys.host_config import HostSettings
 
 from .firewall import NON_PUBLIC_V4, NON_PUBLIC_V6
 
+LOOPBACK_ADDRESSES = "127.0.0.1 ::1"
+LOOPBACK_NAMESPACES = "user net"
+LOOPBACK_DROP_IN = (
+    "[Service]\nRestrictNamespaces=\n"
+    f"RestrictNamespaces={LOOPBACK_NAMESPACES}\n"
+    f"IPAddressAllow={LOOPBACK_ADDRESSES}\n"
+)
+
 
 def mount_unit(mount: Path) -> str:
     return str(mount).strip("/").replace("-", r"\x2d").replace("/", "-") + ".mount"
 
 
-def sandbox(spec: HostSettings, data: Path, writable: str) -> tuple[str, ...]:
+def sandbox(
+    spec: HostSettings, data: Path, writable: str, *, private_loopback: bool = False
+) -> tuple[str, ...]:
+    namespaces = LOOPBACK_NAMESPACES if private_loopback else "yes"
+    allowed = f"{spec.dns} {LOOPBACK_ADDRESSES}" if private_loopback else spec.dns
     return (
         f"User={spec.user}",
         f"Group={spec.group}",
@@ -38,10 +50,10 @@ def sandbox(spec: HostSettings, data: Path, writable: str) -> tuple[str, ...]:
         "ProtectHostname=yes",
         "LockPersonality=yes",
         "RestrictRealtime=yes",
-        "RestrictNamespaces=yes",
+        f"RestrictNamespaces={namespaces}",
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
         "SystemCallArchitectures=native",
-        f"IPAddressAllow={spec.dns}",
+        f"IPAddressAllow={allowed}",
         "IPAddressDeny=" + " ".join((*NON_PUBLIC_V4, *NON_PUBLIC_V6, *spec.denied_networks)),
         "UMask=0077",
         f"MemoryHigh={spec.memory_high}",

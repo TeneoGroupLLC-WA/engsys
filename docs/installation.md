@@ -120,6 +120,27 @@ To expand an organization pool, use the same `ENGSYS_GITHUB_RUNNER_GROUP` and `E
 
 With four host slots and at least four idle listeners matching one repository, four of its six independent jobs can run and two wait. If a second repository also submits three jobs, four jobs can execute across the two pools when enough matching listeners are available. The other five wait in GitHub or at the host admission hook. The host limit controls how many jobs start, and each completed job releases a slot for the next eligible job. Check the running count and queued jobs with a burst of smoke jobs before moving required workflows to the pool.
 
+## Enable private loopback for tests
+
+Set `ENGSYS_PRIVATE_LOOPBACK=true` in the listener's private `.env`. For a new listener, follow the standard prepare and registration steps. For a registered listener, wait for its job to finish, stop the exact service printed by the installer preview, and apply the option from the updated engsys checkout.
+
+```bash
+sudo systemctl stop engsys-example-org.service
+PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --configure-loopback
+sudo systemctl start engsys-example-org.service
+```
+
+The configure command preserves the GitHub registration and validates both address families under the runner UID before publishing the service drop-in. If the host policy blocks unprivileged user namespaces, leave the option off and use a host with an approved namespace policy. To disable the option, set `ENGSYS_PRIVATE_LOOPBACK=false` and repeat the stopped-listener procedure.
+
+Wrap each command that needs an isolated test server. For a shard pool, add `engsys-loopback --` to the beginning of each worker's command. Run checkout, dependency installation, and artifact uploads in separate steps with the regular runner network.
+
+```bash
+uv sync --locked
+engsys-loopback -- uv run --frozen --no-sync pytest tests/integration
+```
+
+Every invocation lets its own processes use `127.0.0.1` and `::1`. Use this on commands that can run with loopback-only networking. The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
+
 ## Limit concurrent jobs across the host
 
 Put `ENGSYS_RUNNER_SLOTS` in the host operator's private `.env`. For a limit of two jobs, use `ENGSYS_RUNNER_SLOTS=2`. Preview the installer from the engsys checkout.

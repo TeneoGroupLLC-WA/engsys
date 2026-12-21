@@ -60,6 +60,25 @@ def test_host_settings_accepts_an_explicit_github_runner_group(values):
     assert settings.group == "ci-group"
 
 
+def test_private_loopback_is_opt_in_and_keeps_the_prepared_default_compatible(values, tmp_path):
+    default = host_settings(values)
+    enabled = host_settings(values | {"ENGSYS_PRIVATE_LOOPBACK": "true"})
+    assert not default.private_loopback
+    assert enabled.private_loopback
+    assert "private_loopback" not in json.loads(runner.plan(default))
+    assert runner.plan(enabled) == runner.plan(default)
+    assert "RestrictNamespaces=yes" in units.sandbox(default, tmp_path, "/example")
+    assert "IPAddressAllow=127.0.0.53" in units.sandbox(default, tmp_path, "/example")
+    opted_in = units.sandbox(enabled, tmp_path, "/example", private_loopback=True)
+    assert "RestrictNamespaces=user net" in opted_in
+    assert "IPAddressAllow=127.0.0.53 127.0.0.1 ::1" in opted_in
+    assert "NoNewPrivileges=yes" in opted_in
+    assert "CapabilityBoundingSet=" in opted_in
+    assert "RestrictNamespaces=yes" in units.files(enabled, tmp_path)[f"{enabled.unit}.service"]
+    with pytest.raises(InstallError, match="ENGSYS_PRIVATE_LOOPBACK"):
+        host_settings(values | {"ENGSYS_PRIVATE_LOOPBACK": "1"})
+
+
 def test_named_repo_registration_uses_its_own_workspace_and_keeps_github_scope(values):
     legacy = host_settings(values)
     second = host_settings(
@@ -1507,6 +1526,121 @@ def test_sandbox_verification_supplies_live_world_readable_fixtures(spec, tmp_pa
     monkeypatch.setattr(runner, "transient", transient)
     runner.verify_sandbox(spec, tmp_path)
     assert len(seen) == 3 and all(not path.exists() for path in seen)
+
+
+def test_loopback_probe_provides_two_live_host_listeners(spec, tmp_path, monkeypatch):
+    import socket
+
+    def transient(actual_spec, data, mode, option, ipv4, ipv6, *, program):
+        assert (actual_spec, data, mode, option) == (spec, tmp_path, "probe", "--verify")
+        assert program == (str(tmp_path / "engsys-loopback"),)
+        for address, port in (("127.0.0.1", ipv4), ("::1", ipv6)):
+            with socket.create_connection((address, int(port)), timeout=1):
+                pass
+
+    monkeypatch.setattr(runner, "transient", transient)
+    runner.verify_loopback(spec, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "mismatch,registered",
+    [(False, True), (True, True), (False, False)],
+)
+def test_configure_loopback_checks_existing_registration(
+    spec, tmp_path, monkeypatch, mismatch, registered
+):
+    enabled = replace(spec, private_loopback=True, memory_max=spec.memory_max * 2)
+    installed = replace(spec, label="engsys-another") if mismatch else spec
+    calls = []
+    monkeypatch.setattr(runner, "check_root", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "root_text", lambda path: calls.append(path))
+    monkeypatch.setattr(runner, "read_plan", lambda path: runner.plan(installed))
+
+    def command(*args, **kwargs):
+        assert args == ("ls", "-1A", str(tmp_path))
+        assert kwargs == {"sudo": True, "capture": True}
+        return "registered\n" if registered else "registering\n"
+
+    monkeypatch.setattr(runner, "command", command)
+    monkeypatch.setattr(runner, "check_firewall", lambda *, installed: calls.append(installed))
+    monkeypatch.setattr(runner, "publish_loopback", lambda *a: calls.append(a))
+    if not registered:
+        with pytest.raises(InstallError, match="registered runner"):
+            runner.configure_loopback(enabled, tmp_path, tmp_path)
+        assert calls == []
+    elif mismatch:
+        with pytest.raises(InstallError, match="differ"):
+            runner.configure_loopback(enabled, tmp_path, tmp_path)
+        assert calls == [runner.SYSTEMD / f"{spec.unit}.service"]
+    else:
+        runner.configure_loopback(enabled, tmp_path, tmp_path)
+        assert calls == [
+            runner.SYSTEMD / f"{spec.unit}.service",
+            True,
+            (enabled, tmp_path, tmp_path),
+        ]
+
+
+@pytest.mark.parametrize(
+    "enable,failure", [(True, None), (True, "probe"), (True, "restart"), (False, None)]
+)
+def test_publish_loopback_uses_a_scoped_drop_in(spec, tmp_path, monkeypatch, enable, failure):
+    spec = replace(spec, private_loopback=enable)
+    data = tmp_path / "data"
+    drop_ins = tmp_path / f"{spec.unit}.service.d"
+    destination = drop_ins / runner.LOOPBACK_DROP_IN
+    calls = []
+    monkeypatch.setattr(runner, "SYSTEMD", tmp_path)
+    monkeypatch.setattr(runner, "directory", lambda path: calls.append(path))
+    monkeypatch.setattr(runner, "put", lambda source, path, *args: calls.append((path, args)))
+    states = iter(("inactive\n", "active\n" if failure == "restart" else "inactive\n"))
+
+    def command(*args, **kwargs):
+        if args[:2] == ("systemctl", "show"):
+            assert args[2:] == ("-p", "ActiveState", "--value", f"{spec.unit}.service")
+            assert kwargs == {"capture": True}
+            return next(states)
+        calls.append((args, kwargs))
+        return ""
+
+    monkeypatch.setattr(runner, "command", command)
+
+    def verify(actual_spec, actual_data):
+        assert (actual_spec, actual_data) == (spec, data)
+        calls.append("verified")
+        if failure == "probe":
+            raise InstallError("probe failed")
+
+    monkeypatch.setattr(runner, "verify_loopback", verify)
+    if failure:
+        with pytest.raises(InstallError, match="probe failed" if failure == "probe" else "stop"):
+            runner.publish_loopback(spec, data, tmp_path)
+        assert calls == [(data / "engsys-loopback", ("0750", spec.group)), "verified"]
+    else:
+        runner.publish_loopback(spec, data, tmp_path)
+        if enable:
+            assert calls[:-1] == [
+                (data / "engsys-loopback", ("0750", spec.group)),
+                "verified",
+                drop_ins,
+                (destination, ()),
+            ]
+            assert (tmp_path / runner.LOOPBACK_DROP_IN).read_text() == (
+                "[Service]\nRestrictNamespaces=\nRestrictNamespaces=user net\n"
+                "IPAddressAllow=127.0.0.1 ::1\n"
+            )
+        else:
+            assert calls[:-1] == [(("rm", "-f", "--", str(destination)), {"sudo": True})]
+        assert calls[-1] == (("systemctl", "daemon-reload"), {"sudo": True})
+
+
+def test_registration_rejects_loopback_option_changed_since_prepare(spec, tmp_path, monkeypatch):
+    spec = replace(spec, private_loopback=True)
+    monkeypatch.setattr(runner, "SYSTEMD", tmp_path)
+    monkeypatch.setattr(runner, "check_root", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "read_plan", lambda path: runner.plan(spec))
+    with pytest.raises(InstallError, match="private loopback setting differs"):
+        runner.register(spec, tmp_path)
 
 
 @pytest.mark.parametrize(

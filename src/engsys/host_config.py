@@ -40,6 +40,7 @@ class HostSettings:
     log_backups: int
     github_group: str = ""
     instance: str = ""
+    private_loopback: bool = False
 
     @property
     def owner(self) -> str:
@@ -125,4 +126,5 @@ def host_settings(values: dict[str, str]) -> HostSettings:
         int(setting(values, "ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?", "5")),
         github_runner_group(values),
         instance,
+        setting(values, "ENGSYS_PRIVATE_LOOPBACK", r"false|true", "false") == "true",
     )
