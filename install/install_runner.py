@@ -208,6 +208,7 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     if existing:
         raise InstallError(
             f"Runner installation paths already exist: {existing[0]}. "
+            "Inspect an interrupted installation before retrying. "
             "For another repository, choose a unique ENGSYS_RUNNER_INSTANCE and service identity."
         )
     needs_bsdtar = platform.freedesktop_os_release().get("VERSION_ID") == "26.04"
@@ -270,7 +271,7 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
         command("ln", "-sT", str(BSDTAR), str(data / "tar"), sudo=True)
 
     files = units.files(spec, data) | {"runtime.json": json.dumps(asdict(manifest)) + "\n"}
-    journal = Path(f"/etc/systemd/journald@{spec.unit}.conf.d")
+    journal = Path(f"/etc/systemd/journald@{spec.journal_namespace}.conf.d")
     directory(journal)
     for name, value in files.items():
         source = stage / name
@@ -347,16 +348,15 @@ def verify_sandbox(spec: HostSettings, data: Path) -> None:
         )
 
 
-def verify_plan(spec: HostSettings, data: Path) -> None:
-    saved = command("cat", str(data / "plan.json"), sudo=True, capture=True)
-    if saved != plan(spec):
-        raise InstallError("The runner settings differ from the prepared installation.")
+def read_plan(data: Path) -> str:
+    return command("cat", str(data / "plan.json"), sudo=True, capture=True)
 
 
 def register(spec: HostSettings, data: Path) -> None:
     check_root(data, must_exist=True)
     check_root(spec.home, must_exist=True)
-    verify_plan(spec, data)
+    if read_plan(data) != plan(spec):
+        raise InstallError("The runner settings differ from the prepared installation.")
     if "registering" in command("ls", "-1A", str(data), sudo=True, capture=True).splitlines():
         raise InstallError("Registration already started. Reconcile it in GitHub before retrying.")
     registration = spec.home / "_temp" / "registration"
@@ -444,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{spec.repository} → {spec.unit}.service ({spec.user}:{spec.group})")
         print(f"Workspace: {spec.home}; label: {spec.label}; resolver: {spec.dns}")
         print(f"Runner configuration: {data}")
+        print(f"Journal namespace: {spec.journal_namespace}")
         if spec.github_group:
             print(f"Organization registration: {spec.owner}, runner group: {spec.github_group}")
         if args.apply:

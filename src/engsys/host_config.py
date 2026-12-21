@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -51,6 +52,15 @@ class HostSettings:
     @property
     def unit(self) -> str:
         return f"engsys-{self.registration_key}"
+
+    @property
+    def journal_namespace(self) -> str:
+        unit = self.unit
+        # The pathname of the varlink socket must fit in sun_path with its NUL.
+        if len(f"/run/systemd/journal.{unit}/io.systemd.journal") >= 108:
+            digest = hashlib.sha256(unit.encode()).hexdigest()[:24]
+            return f"engsys--journal-{digest}"
+        return unit
 
     @property
     def home(self) -> Path:

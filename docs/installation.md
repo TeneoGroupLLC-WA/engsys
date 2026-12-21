@@ -79,7 +79,7 @@ Create only the pilot directory initially. The installer stages program files an
 - From the service context, verify GitHub and dependency HTTPS, DNS through the configured resolver, and denial of other loopback services, private destinations, unapproved public ports, and unauthorized operations on host abstract sockets. Verify another OS account retains its prior network access. After a service restart and a planned host reboot, confirm that mount and network-policy validation precede listener startup. In a controlled maintenance check, verify the runner policy survives routine firewall and container-service reloads. Exercise policy-loss detection and listener shutdown in a disposable fixture.
 - Verify child process cleanup after a successful job and after cancellation. Drain and restart the listener and confirm a fresh checkout and report on rerun. Exercise queueing while the listener is busy or offline. Rehearse the missing-mount startup failure during planned maintenance or in an equivalent fixture.
 - Exercise reinstallation and diagnostic expiry with symlink fixtures in runner-writable directories. Confirm the registration token is absent from installer and service logs.
-- Verify log limits, Prometheus observations, and CPU, RAM, disk, and swap headroom before adding another owner. Follow the [operations contract](operations.md) for service and diagnostic retention.
+- Verify log limits, Prometheus observations, and CPU, RAM, disk, and swap headroom before adding another registration. Follow the [operations contract](operations.md) for service and diagnostic retention.
 - Verify credential refresh with the pinned runner's filesystem policy. Check runner releases weekly, drain the listener, and install a checksum-verified update within 30 days of a new release or sooner when GitHub requires it. Exercise the upgrade-required failure and verify the service and runner registration after an update. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
 
 ## Enroll another repository under the same personal account
@@ -95,9 +95,11 @@ ENGSYS_RUNNER_USER=second-project-ci
 ENGSYS_RUNNER_GROUP=second-project-ci
 ```
 
-Preview with that file. Confirm the output names `engsys-example-person--second-project-runner.service`, its own workspace and control directory, and its own Linux user and group. If the preview lists existing paths, choose an unused instance before applying. Apply and register using the second repository's token. Keep the existing listener online and reuse the running host admission socket. Once both runners are available in their respective repositories, run a smoke job for the new repository and check the existing service is still active.
+Preview with that file. Confirm the output names `engsys-example-person--second-project-runner.service`, its own workspace and control directory, and its own Linux user and group. If the preview lists existing paths, choose an unused instance before applying. Apply and register using the second repository's token. Keep the existing listener online and reuse the running host admission socket. If host admission is new to this host, follow the initial installation steps below before enrolling the second runner. Once both runners are available in their respective repositories, run a smoke job for the new repository and check the existing service is still active.
 
-If using Prometheus, install its metrics collector after preparing the runner. Use the same environment file so the metrics installer can match the prepared runner plan. Each registration publishes its own unit and textfile. [Configuration contract](configuration.md#host-runner-settings) · [Repository access requirements](architecture.md#decision-2--protect-the-host-and-control-what-can-queue)
+Use the journal namespace from the preview when inspecting logs. The installer shortens the namespace for long service names to fit the systemd journal socket paths.
+
+If using Prometheus, install its metrics collector after preparing the runner. The installer checks the repository, registration scope, mount, UUID, and disk reserve against the prepared plan. Each registration publishes its own unit and textfile. [Configuration contract](configuration.md#host-runner-settings) · [Repository access requirements](architecture.md#decision-2--protect-the-host-and-control-what-can-queue)
 
 ## Limit concurrent jobs across the host
 

@@ -109,10 +109,23 @@ def test_organization_group_requires_the_owner_named_service(values):
         host_settings(values)
 
 
+def test_long_runner_names_use_a_shared_short_journal_namespace(values):
+    values["ENGSYS_GITHUB_REPOSITORY"] = f"{'a' * 39}/project"
+    values["ENGSYS_RUNNER_INSTANCE"] = "b" * 31
+    spec = host_settings(values)
+    assert spec.unit == f"engsys-{'a' * 39}--{'b' * 31}-runner"
+    expected = "engsys--journal-" + hashlib.sha256(spec.unit.encode()).hexdigest()[:24]
+    assert spec.journal_namespace == expected
+    assert len(f"/run/systemd/journal.{expected}/io.systemd.journal") < 108
+    files = units.files(spec, Path("/etc/engsys/runners") / spec.registration_key)
+    assert f"LogNamespace={expected}\n" in files[f"{spec.unit}.service"]
+
+
 def test_host_settings_define_distinct_owner_storage_and_limits(values):
     values["ENGSYS_PRIVATE_NETWORKS"] = "10.2.0.0/16,2001:db8:1234::/48"
     conf = host_settings(values)
     assert conf.owner == "example-org"
+    assert conf.journal_namespace == "engsys-example-org"
     assert conf.home == Path("/srv/example-ci/runners/example-org/pilot")
     assert conf.unit == "engsys-example-org"
     assert conf.uuid == "01234567-abcd-4321-8134-987654321abc"
@@ -674,7 +687,7 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
             {"sudo": True},
         ),
     ]
-    journal = f"/etc/systemd/journald@engsys-{key}.conf.d"
+    journal = f"/etc/systemd/journald@{spec.journal_namespace}.conf.d"
     registration = spec.home / "_temp/registration"
     program = tuple(str(spec.home / name) for name in ("bin", "config.sh"))
     expected = [
@@ -852,7 +865,7 @@ def test_prepare_refuses_existing_paths_without_elevating(spec, tmp_path, monkey
     else:
         (systemd / existing).touch()
     monkeypatch.setattr(runner, "command", lambda *args, **kwargs: pytest.fail("mutated host"))
-    with pytest.raises(InstallError, match="already exist"):
+    with pytest.raises(InstallError, match="Inspect an interrupted installation before retrying"):
         runner.prepare(spec, data, tmp_path)
 
 

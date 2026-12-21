@@ -1,4 +1,5 @@
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,10 +75,20 @@ def test_publish_replaces_snapshot_and_cleans_staging(tmp_path):
 
 @pytest.mark.parametrize("apply", [False, True])
 @pytest.mark.parametrize(
-    ("instance", "key"), [("", "example-org"), ("second", "example-org--second-runner")]
+    ("owner", "instance", "key"),
+    [
+        ("example-org", "", "example-org"),
+        ("example-org", "second", "example-org--second-runner"),
+        ("a" * 39, "b" * 31, f"{'a' * 39}--{'b' * 31}-runner"),
+    ],
 )
-def test_install_metrics_targets_existing_exporter(tmp_path, monkeypatch, apply, instance, key):
-    values = read_env(Path(".env.example"), example=True) | {"ENGSYS_RUNNER_INSTANCE": instance}
+def test_install_metrics_targets_existing_exporter(
+    tmp_path, monkeypatch, apply, owner, instance, key
+):
+    values = read_env(Path(".env.example"), example=True) | {
+        "ENGSYS_GITHUB_REPOSITORY": f"{owner}/example-project",
+        "ENGSYS_RUNNER_INSTANCE": instance,
+    }
     spec = host_settings(values)
     exporter = tmp_path.resolve() / "textfiles"
     exporter.mkdir()
@@ -91,7 +102,12 @@ def test_install_metrics_targets_existing_exporter(tmp_path, monkeypatch, apply,
     monkeypatch.setattr(
         install_metrics, "check_root", lambda *args, **kwargs: checked.append((args, kwargs))
     )
-    monkeypatch.setattr(install_metrics, "verify_plan", lambda *args: plans.append(args))
+
+    def read_plan(path):
+        plans.append(path)
+        return runner.plan(replace(spec, label="engsys-previous", memory_high=123))
+
+    monkeypatch.setattr(install_metrics, "read_plan", read_plan)
     monkeypatch.setattr(install_metrics, "directory", lambda path: None)
     monkeypatch.setattr(
         install_metrics, "put", lambda source, target: files.update({target: source.read_text()})
@@ -109,7 +125,7 @@ def test_install_metrics_targets_existing_exporter(tmp_path, monkeypatch, apply,
         return
     unit = f"{spec.unit}-metrics"
     registration = install_metrics.CONTROL / key
-    assert plans == [(spec, registration)]
+    assert plans == [registration]
     assert checked[:4] == [
         ((path,), {"must_exist": True})
         for path in (
@@ -141,7 +157,7 @@ def test_install_metrics_targets_existing_exporter(tmp_path, monkeypatch, apply,
         "RestrictAddressFamilies=AF_UNIX",
         f"ReadWritePaths={exporter}",
         "TimeoutStartSec=20s",
-        f"LogNamespace={spec.unit}",
+        f"LogNamespace={spec.journal_namespace}",
     ]
     assert files[install_metrics.SYSTEMD / f"{unit}.timer"].splitlines() == [
         "[Unit]",
@@ -163,10 +179,19 @@ def test_install_metrics_targets_existing_exporter(tmp_path, monkeypatch, apply,
     ]
 
 
-def test_install_metrics_rejects_another_repository_plan(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"ENGSYS_GITHUB_REPOSITORY": "example-org/other"},
+        {"ENGSYS_FREE_BYTES": "1024"},
+        {"ENGSYS_DATA_UUID": "00000000-0000-0000-0000-000000000000"},
+        None,
+    ],
+)
+def test_install_metrics_rejects_mismatched_or_invalid_runner_plan(tmp_path, monkeypatch, changed):
     values = read_env(Path(".env.example"), example=True)
     original = host_settings(values)
-    conflicting = host_settings(values | {"ENGSYS_GITHUB_REPOSITORY": "example-org/other"})
+    conflicting = host_settings(values | (changed or {}))
     monkeypatch.setattr(install_metrics, "CONTROL", tmp_path / "runners")
     monkeypatch.setattr(install_metrics, "check_root", lambda *args, **kwargs: None)
     monkeypatch.setattr(install_metrics, "put", lambda *args: pytest.fail("overwrote collector"))
@@ -177,10 +202,10 @@ def test_install_metrics_rejects_another_repository_plan(tmp_path, monkeypatch):
     def read_plan(*args, **kwargs):
         assert args == ("cat", str(install_metrics.CONTROL / "example-org" / "plan.json"))
         assert kwargs == {"sudo": True, "capture": True}
-        return runner.plan(original)
+        return runner.plan(original) if changed else "[]"
 
     monkeypatch.setattr(runner, "command", read_plan)
-    with pytest.raises(InstallError, match="differ from the prepared installation"):
+    with pytest.raises(InstallError, match="differ from the prepared runner's scope or storage"):
         install_metrics.install(conflicting, tmp_path.resolve(), apply=True)
 
 
@@ -190,7 +215,7 @@ def test_install_metrics_preserves_an_existing_runner_with_the_helper_name(tmp_p
     (control / "example-org-metrics").mkdir(parents=True)
     monkeypatch.setattr(install_metrics, "CONTROL", control)
     monkeypatch.setattr(install_metrics, "check_root", lambda *args, **kwargs: None)
-    monkeypatch.setattr(install_metrics, "verify_plan", lambda *args: None)
+    monkeypatch.setattr(install_metrics, "read_plan", lambda path: runner.plan(spec))
     monkeypatch.setattr(install_metrics, "directory", lambda *args: pytest.fail("changed runner"))
     with pytest.raises(InstallError, match="reserved by a runner"):
         install_metrics.install(spec, tmp_path.resolve(), apply=True)
