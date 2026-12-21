@@ -102,11 +102,15 @@ def test_named_listener_keys_distinguish_owners_and_helper_units(values):
     assert third.unit != f"{second.unit}-egress"
 
 
-def test_organization_group_requires_the_owner_named_service(values):
+def test_named_listener_can_use_the_same_organization_runner_group(values):
     values["ENGSYS_GITHUB_RUNNER_GROUP"] = "engsys-example"
-    values["ENGSYS_RUNNER_INSTANCE"] = "second-project"
-    with pytest.raises(InstallError, match="Use ENGSYS_RUNNER_INSTANCE for a repository"):
-        host_settings(values)
+    legacy = host_settings(values)
+    second = host_settings(values | {"ENGSYS_RUNNER_INSTANCE": "second-project"})
+    assert second.github_group == legacy.github_group == "engsys-example"
+    assert second.label == legacy.label
+    assert second.unit == "engsys-example-org--second-project-runner"
+    assert second.home.parent == legacy.home.parent
+    assert second.home != legacy.home
 
 
 def test_long_runner_names_use_a_shared_short_journal_namespace(values):
@@ -932,14 +936,15 @@ def test_transient_uses_the_same_policy_unit_and_pipes_registration_token(
 
 
 @pytest.mark.parametrize(
-    ("blocker", "group"),
+    ("blocker", "group", "instance"),
     [
-        (None, ""),
-        (None, "engsys-example"),
-        ("mismatch", ""),
-        ("existing", ""),
-        ("token", ""),
-        ("marker", ""),
+        (None, "", ""),
+        (None, "engsys-example", ""),
+        (None, "engsys-example", "another-listener"),
+        ("mismatch", "", ""),
+        ("existing", "", ""),
+        ("token", "", ""),
+        ("marker", "", ""),
     ],
 )
 def test_registration_validates_previous_state_before_asking_for_the_token(
@@ -948,13 +953,15 @@ def test_registration_validates_previous_state_before_asking_for_the_token(
     monkeypatch,
     blocker,
     group,
+    instance,
 ):
-    spec = replace(spec, github_group=group)
+    spec = replace(spec, github_group=group, instance=instance)
     saved_plan = json.loads(runner.plan(spec))
     if group:
         assert saved_plan["github_group"] == group
     else:
         assert "github_group" not in saved_plan
+    assert saved_plan.get("instance", "") == instance
     calls = []
     token = "example-short-lived-token"
     data = tmp_path / "control"

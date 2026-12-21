@@ -101,6 +101,25 @@ Use the journal namespace from the preview when inspecting logs. The installer s
 
 If using Prometheus, install its metrics collector after preparing the runner. The installer checks the repository, registration scope, mount, UUID, and disk reserve against the prepared plan. Each registration publishes its own unit and textfile. [Configuration contract](configuration.md#host-runner-settings) · [Repository access requirements](architecture.md#decision-2--protect-the-host-and-control-what-can-queue)
 
+## Give a repository more than one listener
+
+Register several listeners to the same private repository when it needs to run multiple jobs at once. Size the pool for the smaller of the repository's desired parallel jobs and `ENGSYS_RUNNER_SLOTS`. Use a separate owner-only environment file for each registration. Keep the repository, label, mount, and site network settings shared across the pool. Give each registration a unique instance, GitHub runner name, Linux user, and primary group. This example configures a second listener for the `example-person/second-project` pool.
+
+```dotenv
+ENGSYS_GITHUB_REPOSITORY=example-person/second-project
+ENGSYS_RUNNER_LABEL=engsys-second-project-ci
+ENGSYS_RUNNER_INSTANCE=second-project-02
+ENGSYS_RUNNER_NAME=second-project-02
+ENGSYS_RUNNER_USER=second-project-02-ci
+ENGSYS_RUNNER_GROUP=second-project-02-ci
+```
+
+Preview, prepare, and register that instance with a token for the same repository. Target the shared label with `runs-on: engsys-second-project-ci`. The installer registers the custom label alone. For CI bursts where every job should run, keep the jobs eligible for parallel dispatch in GitHub. Scope serial deployment and supersedable workflow concurrency groups separately. [Runner routing](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#routing-precedence-for-self-hosted-runners) · [Workflow concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+
+To expand an organization pool, use the same `ENGSYS_GITHUB_RUNNER_GROUP` and `ENGSYS_RUNNER_LABEL` for each new instance. For example, each listener in the example organization pool sets `ENGSYS_GITHUB_RUNNER_GROUP=example-ci-pool` and `ENGSYS_RUNNER_LABEL=engsys-example-ci`. Register with a token for that organization and keep the group's existing repository and workflow access policy.
+
+With four host slots and at least four idle listeners matching one repository, four of its six independent jobs can run and two wait. If a second repository also submits three jobs, four jobs can execute across the two pools when enough matching listeners are available. The other five wait in GitHub or at the host admission hook. The host limit controls how many jobs start, and each completed job releases a slot for the next eligible job. Check the running count and queued jobs with a burst of smoke jobs before moving required workflows to the pool.
+
 ## Limit concurrent jobs across the host
 
 Put `ENGSYS_RUNNER_SLOTS` in the host operator's private `.env`. For a limit of two jobs, use `ENGSYS_RUNNER_SLOTS=2`. Preview the installer from the engsys checkout.
@@ -115,7 +134,7 @@ For first installation on an existing host, let active jobs finish and stop the 
 PYTHONPATH=src python3 -B -m install.install_job_slots --env-file .env --apply
 ```
 
-GitHub may assign a job while the host is full. The job waits in **Set up runner** before workflow steps begin. Assigned jobs join the host queue in arrival order. Jobs still waiting for GitHub to assign a listener join later. Cancelled jobs leave the queue, and workflow steps start when a slot becomes available. The socket uses systemd's default limit of 64 simultaneous connections. Each listener needs at most one connection while requesting a slot. [GitHub runner job hooks](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts) · [systemd socket limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html#MaxConnections=)
+GitHub may assign a job while the host is full. The listener holds that assignment and waits in **Set up runner** before workflow steps begin. Assigned jobs join the host queue in arrival order. Jobs with no available matching listener stay in GitHub's queue until assigned. Cancelled jobs leave the queue, and workflow steps start when a slot becomes available and the job reaches the front of the host queue. The socket uses systemd's default limit of 64 simultaneous connections. Each listener needs at most one connection while requesting a slot. [GitHub runner job hooks](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts) · [systemd socket limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html#MaxConnections=)
 
 Edit `ENGSYS_RUNNER_SLOTS` and rerun the apply command to tune the limit. It takes effect for later admissions while active jobs run to completion.
 

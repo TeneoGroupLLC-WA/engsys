@@ -4,11 +4,14 @@ import sqlite3
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
 
+from engsys.config import read_env
+from engsys.host_config import host_settings
 from install import job_slots, runtime
 
 
@@ -98,6 +101,75 @@ def write_process(root, pid, *, parent, started, state="S"):
     )
     (directory / "cgroup").write_text("0::/system.slice/engsys-example.service\n")
     return directory
+
+
+@pytest.mark.parametrize("second_group", ["", "engsys-org-ci"])
+def test_listener_pools_share_four_slots_during_a_mixed_burst(tmp_path, monkeypatch, second_group):
+    proc = tmp_path / "proc"
+    control = tmp_path / "runners"
+    limit = tmp_path / "limit"
+    proc.mkdir()
+    limit.write_text("4\n")
+    monkeypatch.setattr(job_slots, "PROC", proc)
+    monkeypatch.setattr(job_slots, "CONTROL", control)
+    monkeypatch.setattr(job_slots, "LIMIT", limit)
+    base = read_env(Path(".env.example"), example=True)
+    listeners = []
+    for index, project in enumerate(["project-a"] * 6 + ["project-b"] * 3, start=1):
+        instance = f"{project}-{index:02d}"
+        spec = host_settings(
+            base
+            | {
+                "ENGSYS_GITHUB_REPOSITORY": f"example-org/{project}",
+                "ENGSYS_GITHUB_RUNNER_GROUP": second_group if project == "project-b" else "",
+                "ENGSYS_RUNNER_INSTANCE": instance,
+                "ENGSYS_RUNNER_NAME": instance,
+                "ENGSYS_RUNNER_LABEL": f"engsys-{project}",
+                "ENGSYS_RUNNER_USER": instance,
+                "ENGSYS_RUNNER_GROUP": instance,
+            }
+        )
+        data = control / spec.registration_key
+        data.mkdir(parents=True)
+        (data / "registered").touch()
+        unit = f"{spec.unit}.service"
+        uid = 200 + index
+        (data / "runtime.json").write_text(
+            json.dumps({"unit": unit, "uid": uid, "home": str(spec.home)})
+        )
+        worker_pid = 20 + index * 2
+        hook_pid = worker_pid + 1
+        worker = write_process(proc, worker_pid, parent=1, started=worker_pid + 100)
+        hook = write_process(proc, hook_pid, parent=worker_pid, started=hook_pid + 100)
+        (worker / "exe").symlink_to(spec.home / "bin" / "Runner.Worker")
+        for path in (worker, hook):
+            (path / "cgroup").write_text(f"0::/system.slice/{unit}\n")
+        listeners.append(job_slots.authorized_worker(hook_pid, uid))
+
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.execute(job_slots.SCHEMA)
+        first_repo = [job_slots.claim(database, *listener) for listener in listeners[:6]]
+        assert first_repo == [True, True, True, True, False, False]
+        assert [job_slots.claim(database, *listener) for listener in listeners[6:]] == [
+            False,
+            False,
+            False,
+        ]
+        assert database.execute("SELECT count(*) FROM jobs WHERE admitted = 0").fetchone() == (5,)
+        # The later pool cannot bypass the oldest waiting job when two slots open.
+        for _, worker in listeners[:2]:
+            (proc / str(worker.pid) / "stat").unlink()
+        assert not job_slots.claim(database, *listeners[6])
+        assert job_slots.claim(database, *listeners[4])
+        assert job_slots.claim(database, *listeners[5])
+        assert not job_slots.claim(database, *listeners[6])
+        for (_, finished), waiting in zip(listeners[2:5], listeners[6:], strict=True):
+            (proc / str(finished.pid) / "stat").unlink()
+            assert job_slots.claim(database, *waiting)
+            assert database.execute("SELECT count(*) FROM jobs WHERE admitted = 1").fetchone() == (
+                4,
+            )
+        assert database.execute("SELECT count(*) FROM jobs WHERE admitted = 0").fetchone() == (0,)
 
 
 @pytest.fixture

@@ -104,12 +104,9 @@ def host_settings(values: dict[str, str]) -> HostSettings:
     repo = setting(values, "ENGSYS_GITHUB_REPOSITORY", repository)
     if repo.rsplit("/", 1)[-1] in {".", ".."}:
         raise EvidenceError("Choose a valid GitHub repository name.")
-    github_group = github_runner_group(values)
     instance = setting(
         values, "ENGSYS_RUNNER_INSTANCE", r"(?:[a-z0-9](?:[a-z0-9-]{0,29}[a-z0-9])?)?"
     )
-    if instance and github_group:
-        raise EvidenceError("Use ENGSYS_RUNNER_INSTANCE for a repository registration.")
     return HostSettings(
         Path(mount),
         setting(values, "ENGSYS_DATA_UUID", uuid).lower(),
@@ -126,6 +123,6 @@ def host_settings(values: dict[str, str]) -> HostSettings:
         int(setting(values, "ENGSYS_LOG_RETENTION_DAYS", r"[1-9][0-9]{0,2}", "7")),
         int(setting(values, "ENGSYS_LOG_MAX_BYTES", r"[1-9][0-9]{0,9}", "10485760")),
         int(setting(values, "ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?", "5")),
-        github_group,
+        github_runner_group(values),
         instance,
     )
