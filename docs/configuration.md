@@ -37,6 +37,8 @@ Use the same repository and label for each listener in a repository pool. For an
 
 Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTES` when the defaults need tuning for the host. Defaults are 3 GiB soft memory pressure, 4 GiB hard memory, and an 8 GiB disk-space reserve. The configured byte values remain stable when the host's memory allocation varies. See the [host runbook](installation.md).
 
+Set `ENGSYS_PRIVATE_LOOPBACK=true` on listeners whose jobs need isolated test servers. The default is `false`. This is a host setting for each registration. Apply it to each eligible listener in the pool before a workflow requires `engsys-loopback`. [Enable private loopback](installation.md#enable-private-loopback-for-tests)
+
 ### Workflow routing
 
 Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access on that group alone. Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies the event is a push or manual dispatch, the branch is protected, and both the original and current actor are approved before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)

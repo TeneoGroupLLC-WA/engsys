@@ -23,7 +23,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from engsys.host_config import HostSettings, host_settings
 
-from . import firewall, runtime, units
+from . import firewall, loopback, runtime, units
 from .install_common import (
     InstallError,
     command,
@@ -44,6 +44,7 @@ BSDTAR = Path("/usr/bin/bsdtar")
 NFT_CONFIG = Path("/etc/nftables.conf")
 NFT_DROP_IN = "60-engsys-policy.conf"
 NFT_STOP = Path("/etc/engsys/nftables-stop.nft")
+LOOPBACK_DROP_IN = "60-engsys-private-loopback.conf"
 
 
 def check_root(path: Path, *, must_exist: bool = False) -> None:
@@ -191,6 +192,7 @@ def plan(spec: HostSettings) -> str:
         fields.pop("github_group")
     if not spec.instance:
         fields.pop("instance")
+    fields.pop("private_loopback")
     return json.dumps(fields, sort_keys=True, default=str) + "\n"
 
 
@@ -198,8 +200,11 @@ def conflicts(spec: HostSettings, data: Path) -> tuple[Path, ...]:
     unit_paths = (
         SYSTEMD / name for name in units.files(spec, data) if name.endswith((".service", ".timer"))
     )
+    drop_in = SYSTEMD / f"{spec.unit}.service.d" / LOOPBACK_DROP_IN
     return tuple(
-        path for path in (spec.home, data, *unit_paths) if path.exists() or path.is_symlink()
+        path
+        for path in (spec.home, data, *unit_paths, drop_in)
+        if path.exists() or path.is_symlink()
     )
 
 
@@ -291,16 +296,32 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     egress.write_text(firewall.policy(table, uid, spec.dns, spec.denied_networks), encoding="utf-8")
     publish_egress(egress, data, spec.group)
     command("systemctl", "start", f"{spec.unit}-egress.service", sudo=True)
+    if spec.private_loopback:
+        publish_loopback(spec, data, stage)
     saved_plan = stage / "plan.json"
     saved_plan.write_text(plan(spec), encoding="utf-8")
     put(saved_plan, data / "plan.json", "0640", spec.group)
 
 
 def transient(
-    spec: HostSettings, data: Path, action: str, *args: str, stdin: str | None = None
+    spec: HostSettings,
+    data: Path,
+    action: str,
+    *args: str,
+    stdin: str | None = None,
+    program: tuple[str, ...] | None = None,
 ) -> None:
     writable = " ".join(str(spec.home / name) for name in ("_work", "_diag", "_temp"))
     mount = units.mount_unit(spec.mount)
+    sandbox = units.sandbox(spec, data, writable, private_loopback=spec.private_loopback)
+    if program is None:
+        program = (
+            "/usr/bin/python3",
+            "-I",
+            str(data / "runtime.py"),
+            action,
+            str(data / "runtime.json"),
+        )
     command(
         "systemd-run",
         "--quiet",
@@ -313,13 +334,9 @@ def transient(
         f"--property=BindsTo={mount}",
         f"--property=After={mount} {spec.unit}-egress.service {spec.unit}-watch.timer",
         f"--property=ExecStartPre=+{units.program(data, 'verify')}",
-        *(f"--property={option}" for option in units.sandbox(spec, data, writable)),
+        *(f"--property={option}" for option in sandbox),
         f"--setenv=HOME={spec.home}/_temp",
-        "/usr/bin/python3",
-        "-I",
-        str(data / "runtime.py"),
-        action,
-        str(data / "runtime.json"),
+        *program,
         *args,
         sudo=True,
         stdin=stdin,
@@ -346,10 +363,79 @@ def verify_sandbox(spec: HostSettings, data: Path) -> None:
             shared.name,
             f"/proc/{os.getpid()}/cmdline",
         )
+    if spec.private_loopback:
+        verify_loopback(spec, data)
+
+
+def verify_loopback(spec: HostSettings, data: Path) -> None:
+    with (
+        socket.create_server(("127.0.0.1", 0)) as ipv4,
+        socket.create_server(("::1", 0), family=socket.AF_INET6) as ipv6,
+    ):
+        for server in (ipv4, ipv6):
+            address, port, *_ = server.getsockname()
+            with socket.create_connection((address, port), timeout=1):
+                server.accept()[0].close()
+        transient(
+            spec,
+            data,
+            "probe",
+            "--verify",
+            str(ipv4.getsockname()[1]),
+            str(ipv6.getsockname()[1]),
+            program=(str(data / loopback.LAUNCHER),),
+        )
+
+
+def require_stopped(unit: str) -> None:
+    service = f"{unit}.service"
+    state = command("systemctl", "show", "-p", "ActiveState", "--value", service, capture=True)
+    if state.strip() != "inactive":
+        raise InstallError(f"Wait for jobs to finish and stop {service} before changing loopback.")
+
+
+def publish_loopback(spec: HostSettings, data: Path, stage: Path) -> None:
+    require_stopped(spec.unit)
+    drop_ins = SYSTEMD / f"{spec.unit}.service.d"
+    check_root(drop_ins)
+    destination = drop_ins / LOOPBACK_DROP_IN
+    if destination.exists() or destination.is_symlink():
+        if root_text(destination) != units.LOOPBACK_DROP_IN:
+            raise InstallError(f"Expected an engsys private loopback drop-in: {destination}.")
+    launcher = data / loopback.LAUNCHER
+    if spec.private_loopback:
+        put(Path(loopback.__file__).resolve(), launcher, "0750", spec.group)
+        verify_loopback(spec, data)
+        require_stopped(spec.unit)
+        directory(drop_ins)
+        source = stage / LOOPBACK_DROP_IN
+        source.write_text(units.LOOPBACK_DROP_IN, encoding="utf-8")
+        put(source, destination)
+    else:
+        command("rm", "-f", "--", str(destination), sudo=True)
+    command("systemctl", "daemon-reload", sudo=True)
 
 
 def read_plan(data: Path) -> str:
     return command("cat", str(data / "plan.json"), sudo=True, capture=True)
+
+
+def configure_loopback(spec: HostSettings, data: Path, stage: Path) -> None:
+    check_root(data, must_exist=True)
+    check_root(spec.home, must_exist=True)
+    entries = command("ls", "-1A", str(data), sudo=True, capture=True).splitlines()
+    if "registered" not in entries:
+        raise InstallError("Configure private loopback on a registered runner.")
+    root_text(SYSTEMD / f"{spec.unit}.service")
+    expected, installed = json.loads(plan(spec)), json.loads(read_plan(data))
+    # Resource overrides can be applied independently of the prepared plan.
+    for key in ("memory_high", "memory_max"):
+        expected.pop(key, None)
+        installed.pop(key, None)
+    if installed != expected:
+        raise InstallError("The runner settings differ from the prepared installation.")
+    check_firewall(installed=True)
+    publish_loopback(spec, data, stage)
 
 
 def register(spec: HostSettings, data: Path) -> None:
@@ -357,6 +443,12 @@ def register(spec: HostSettings, data: Path) -> None:
     check_root(spec.home, must_exist=True)
     if read_plan(data) != plan(spec):
         raise InstallError("The runner settings differ from the prepared installation.")
+    drop_in = SYSTEMD / f"{spec.unit}.service.d" / LOOPBACK_DROP_IN
+    loopback_enabled = drop_in.exists() or drop_in.is_symlink()
+    if loopback_enabled != spec.private_loopback or (
+        loopback_enabled and root_text(drop_in) != units.LOOPBACK_DROP_IN
+    ):
+        raise InstallError("The private loopback setting differs from the prepared installation.")
     if "registering" in command("ls", "-1A", str(data), sudo=True, capture=True).splitlines():
         raise InstallError("Registration already started. Reconcile it in GitHub before retrying.")
     registration = spec.home / "_temp" / "registration"
@@ -432,6 +524,11 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--register", action="store_true", help="register and start a prepared runner"
     )
+    mode.add_argument(
+        "--configure-loopback",
+        action="store_true",
+        help="update private loopback on a stopped runner",
+    )
     args = parser.parse_args(argv)
     try:
         guard_operator()
@@ -457,6 +554,10 @@ def main(argv: list[str] | None = None) -> int:
             command("sudo", "-v")
             check_firewall(installed=True)
             register(spec, data)
+        elif args.configure_loopback:
+            command("sudo", "-v")
+            with TemporaryDirectory(prefix="engsys-loopback-") as folder:
+                configure_loopback(spec, data, Path(folder))
         else:
             for path in conflicts(spec, data):
                 print(f"Existing installation path: {path}")
