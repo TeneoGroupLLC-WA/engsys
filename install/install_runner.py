@@ -185,7 +185,10 @@ def packages(stage: Path) -> Path:
 
 
 def plan(spec: HostSettings) -> str:
-    return json.dumps(asdict(spec), sort_keys=True, default=str) + "\n"
+    fields = asdict(spec)
+    if not spec.github_group:
+        fields.pop("github_group")
+    return json.dumps(fields, sort_keys=True, default=str) + "\n"
 
 
 def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
@@ -369,7 +372,7 @@ def register(spec: HostSettings, data: Path) -> None:
                 "Registration already started. Reconcile it in GitHub before retrying."
             )
     verify_sandbox(spec, data)
-    token = getpass.getpass("Short-lived GitHub repository runner registration token: ").strip()
+    token = getpass.getpass("Short-lived GitHub runner registration token: ").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{12,512}", token):
         raise InstallError("The runner registration token format is invalid.")
     control = ("/usr/bin/python3", "-I", str(data / "runtime.py"))
@@ -381,7 +384,8 @@ def register(spec: HostSettings, data: Path) -> None:
         "register",
         str(registration),
         "--url",
-        f"https://github.com/{spec.repository}",
+        f"https://github.com/{spec.owner if spec.github_group else spec.repository}",
+        *(("--runnergroup", spec.github_group) if spec.github_group else ()),
         "--name",
         spec.name,
         "--no-default-labels",
@@ -425,6 +429,8 @@ def main(argv: list[str] | None = None) -> int:
         check_storage(spec, data)
         print(f"{spec.repository} → {spec.unit}.service ({spec.user}:{spec.group})")
         print(f"Workspace: {spec.home}; label: {spec.label}; resolver: {spec.dns}")
+        if spec.github_group:
+            print(f"Organization registration: {spec.owner}, runner group: {spec.github_group}")
         if args.apply:
             with TemporaryDirectory(prefix="engsys-runner-") as folder:
                 prepare(spec, data, Path(folder))

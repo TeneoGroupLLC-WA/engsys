@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import validate_label
+from .config import github_runner_group, validate_label
 from .evidence import EvidenceError
 
 IPV6_TRANSITION_PREFIXES = ("2001::/32", "2002::/16")
@@ -37,6 +37,7 @@ class HostSettings:
     days: int
     log_bytes: int
     log_backups: int
+    github_group: str = ""
 
     @property
     def owner(self) -> str:
@@ -104,4 +105,5 @@ def host_settings(values: dict[str, str]) -> HostSettings:
         int(setting(values, "ENGSYS_LOG_RETENTION_DAYS", r"[1-9][0-9]{0,2}", "7")),
         int(setting(values, "ENGSYS_LOG_MAX_BYTES", r"[1-9][0-9]{0,9}", "10485760")),
         int(setting(values, "ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?", "5")),
+        github_runner_group(values),
     )
