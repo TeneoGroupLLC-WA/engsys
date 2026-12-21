@@ -1,5 +1,9 @@
 #!/usr/bin/python3 -I
-"""Run a command with fresh IPv4 and IPv6 loopback in a rootless Linux namespace."""
+"""Run a command with fresh IPv4 and IPv6 loopback in a rootless Linux namespace.
+
+The namespace also holds one non-loopback test address on `lo` with no route,
+for tests that list or probe a host's own interface addresses.
+"""
 
 import fcntl
 import os
@@ -9,9 +13,15 @@ import sys
 from pathlib import Path
 
 LAUNCHER = "engsys-loopback"
+# RFC 2544 benchmarking range: never routed, so it cannot shadow a real network.
+TEST_ADDRESS = "198.18.0.1"
+TEST_LABEL = b"lo:1"
 INTERFACE = "16sh22x"  # Linux x86-64 struct ifreq with ifr_flags.
+ADDRESS = "16sH2x4s16x"  # Linux x86-64 struct ifreq with an IPv4 sockaddr.
 SIOCGIFFLAGS = 0x8913
 SIOCSIFFLAGS = 0x8914
+SIOCSIFADDR = 0x8916
+SIOCSIFNETMASK = 0x891C
 IFF_UP = 1
 CLONE_NEWUSER = 0x10000000
 CLONE_NEWNET = 0x40000000
@@ -37,6 +47,13 @@ def isolate() -> None:
         request = struct.pack(INTERFACE, b"lo", 0)
         _, flags = struct.unpack(INTERFACE, fcntl.ioctl(control, SIOCGIFFLAGS, request))
         fcntl.ioctl(control, SIOCSIFFLAGS, struct.pack(INTERFACE, b"lo", flags | IFF_UP))
+        # A host prefix keeps the rest of the range unreachable.
+        for operation, value in ((SIOCSIFADDR, TEST_ADDRESS), (SIOCSIFNETMASK, "255.255.255.255")):
+            fcntl.ioctl(
+                control,
+                operation,
+                struct.pack(ADDRESS, TEST_LABEL, socket.AF_INET, socket.inet_aton(value)),
+            )
 
 
 def verify_host(ports: list[int]) -> None:
@@ -46,11 +63,21 @@ def verify_host(ports: list[int]) -> None:
                 raise ValueError(f"The runner reached the host loopback probe on {address}.")
         except (TimeoutError, ConnectionRefusedError, PermissionError):
             pass
+    # The service allows the test address for the namespaces, so the host
+    # firewall alone must keep the runner from reaching it on the host.
+    try:
+        with socket.create_connection((TEST_ADDRESS, ports[0]), timeout=1):
+            raise ValueError(f"The runner reached {TEST_ADDRESS} on the host.")
+    except OSError:
+        pass
 
 
 def verify_private(ports: list[int]) -> None:
     for family, address, port in zip(
-        (socket.AF_INET, socket.AF_INET6), ("127.0.0.1", "::1"), ports, strict=True
+        (socket.AF_INET, socket.AF_INET6, socket.AF_INET),
+        ("127.0.0.1", "::1", TEST_ADDRESS),
+        [*ports, 0],
+        strict=True,
     ):
         with socket.create_server((address, port), family=family) as server:
             server.settimeout(1)

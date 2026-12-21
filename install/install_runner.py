@@ -400,7 +400,10 @@ def publish_loopback(spec: HostSettings, data: Path, stage: Path) -> None:
     check_root(drop_ins)
     destination = drop_ins / LOOPBACK_DROP_IN
     if destination.exists() or destination.is_symlink():
-        if root_text(destination) != units.LOOPBACK_DROP_IN:
+        if root_text(destination) not in (
+            units.LOOPBACK_DROP_IN,
+            *units.PREVIOUS_LOOPBACK_DROP_INS,
+        ):
             raise InstallError(f"Expected an engsys private loopback drop-in: {destination}.")
     launcher = data / loopback.LAUNCHER
     if spec.private_loopback:

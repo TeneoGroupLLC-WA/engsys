@@ -130,7 +130,7 @@ PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --configure-
 sudo systemctl start engsys-example-org.service
 ```
 
-The configure command preserves the GitHub registration and validates both address families under the runner UID before publishing the service drop-in. If the host policy blocks unprivileged user namespaces, leave the option off and use a host with an approved namespace policy. To disable the option, set `ENGSYS_PRIVATE_LOOPBACK=false` and repeat the stopped-listener procedure.
+The configure command preserves the GitHub registration and validates both address families and the test address under the runner UID before publishing the service drop-in. It replaces a drop-in written by an earlier engsys release. If the host policy blocks unprivileged user namespaces, leave the option off and use a host with an approved namespace policy. To disable the option, set `ENGSYS_PRIVATE_LOOPBACK=false` and repeat the stopped-listener procedure.
 
 Wrap each command that needs an isolated test server. For a shard pool, add `engsys-loopback --` to the beginning of each worker's command. Run checkout, dependency installation, and artifact uploads in separate steps with the regular runner network.
 
@@ -139,7 +139,7 @@ uv sync --locked
 engsys-loopback -- uv run --frozen --no-sync pytest tests/integration
 ```
 
-Every invocation lets its own processes use `127.0.0.1` and `::1`. Use this on commands that can run with loopback-only networking. The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
+Every invocation lets its own processes use `127.0.0.1`, `::1`, and the non-loopback test address `198.18.0.1`, which appears on interface label `lo:1` of the loopback device. Only the namespace's own addresses are routed. The address is IPv4 only. Use this on commands that can run with loopback-only networking. The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
 
 ## Limit concurrent jobs across the host
 

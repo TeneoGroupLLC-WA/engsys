@@ -5,13 +5,18 @@ from pathlib import Path
 from engsys.host_config import HostSettings
 
 from .firewall import NON_PUBLIC_V4, NON_PUBLIC_V6
+from .loopback import TEST_ADDRESS
 
-LOOPBACK_ADDRESSES = "127.0.0.1 ::1"
+LOOPBACK_ADDRESSES = f"127.0.0.1 ::1 {TEST_ADDRESS}"
 LOOPBACK_NAMESPACES = "user net"
 LOOPBACK_DROP_IN = (
     "[Service]\nRestrictNamespaces=\n"
     f"RestrictNamespaces={LOOPBACK_NAMESPACES}\n"
     f"IPAddressAllow={LOOPBACK_ADDRESSES}\n"
+)
+# Earlier engsys releases wrote these drop-ins; publishing replaces them.
+PREVIOUS_LOOPBACK_DROP_INS = (
+    "[Service]\nRestrictNamespaces=\nRestrictNamespaces=user net\nIPAddressAllow=127.0.0.1 ::1\n",
 )
 
 
