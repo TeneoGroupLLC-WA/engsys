@@ -83,6 +83,26 @@ Create only the pilot directory initially. The installer stages program files an
 
 Add each owner one at a time after the pilot passes. Select repository versus organization registration using the [architecture](architecture.md#decision-4--design-for-one-host-going-offline), and confirm all repositories assigned to an organization runner share the approved trust boundary.
 
+## Limit concurrent jobs across the host
+
+Put `ENGSYS_RUNNER_SLOTS` in the host operator's private `.env`. For a limit of two jobs, use `ENGSYS_RUNNER_SLOTS=2`. Preview the installer from the engsys checkout.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_job_slots --env-file .env
+```
+
+For first installation on an existing host, let active jobs finish and stop the engsys listener services. Apply host admission and start the listeners again. Every enrolled listener can remain online.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_job_slots --env-file .env --apply
+```
+
+GitHub may assign a job while the host is full. The job waits in **Set up runner** before workflow steps begin. Assigned jobs join the host queue in arrival order. Jobs still waiting for GitHub to assign a listener join later. Cancelled jobs leave the queue, and workflow steps start when a slot becomes available. The socket uses systemd's default limit of 64 simultaneous connections. Each listener needs at most one connection while requesting a slot. [GitHub runner job hooks](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts) · [systemd socket limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html#MaxConnections=)
+
+Edit `ENGSYS_RUNNER_SLOTS` and rerun the apply command to tune the limit. It takes effect for later admissions while active jobs run to completion.
+
+To upgrade installed admission code and units after updating the checkout, drain and stop the listeners, rerun the apply command with `--refresh`, and start the listeners again.
+
 ## Propose a repository's gate installation
 
 From the engsys checkout, pass an operator-reviewed Actions workflow for the target repository. Review the proposed runner admission and the job order `Unit tests`, `Coverage`, and `Mutation tests` before publishing. Use the repository's commands and approved runner group in that workflow. The installer uses an isolated worktree to propose the workflow on the target repository's default branch.

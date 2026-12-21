@@ -25,6 +25,8 @@ from tempfile import TemporaryDirectory
 NFT = "/usr/sbin/nft"
 SYSTEMCTL = "/usr/bin/systemctl"
 REGISTRATION_FILES = (".runner", ".credentials", ".credentials_rsaparams")
+JOB_LIMIT = Path("/etc/engsys/job-slots/limit")
+JOB_SOCKET = "/run/engsys-job-slots.sock"
 
 
 @dataclass(frozen=True)
@@ -250,7 +252,20 @@ def probe(spec: Runtime, port: int, fixtures: list[str]) -> None:
         pass
 
 
+def wait_for_job_slot() -> None:
+    try:
+        JOB_LIMIT.stat()
+    except FileNotFoundError:
+        return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.connect(JOB_SOCKET)
+        print("Waiting for an engsys host job slot.", flush=True)
+        if client.recv(1) != b"1":
+            raise ValueError("The host job admission service did not grant a slot.")
+
+
 def reserve(spec: Runtime) -> None:
+    wait_for_job_slot()
     disk_check(spec)
     # The listener runs one job at a time. Keep the newest log of each active writer.
     cutoff = time.time() - spec.days * 86400

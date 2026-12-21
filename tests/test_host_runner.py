@@ -1266,6 +1266,7 @@ def test_archive_probe_extracts_nested_content_and_cleans_up(tmp_path, monkeypat
 
 
 def test_job_reserve_prunes_only_closed_rotated_diagnostics(service, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime, "JOB_LIMIT", tmp_path / "no-limit")
     path = Path(service.home) / "_diag"
     path.mkdir(parents=True)
     now = 1_800_000_000
