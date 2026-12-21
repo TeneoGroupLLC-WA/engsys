@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import grp
 import hashlib
+import io
 import json
 import os
 import pwd
@@ -14,6 +15,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -207,20 +209,37 @@ def seal(spec: Runtime, source: Path) -> None:
     sync_directory(Path(spec.home))
 
 
+def probe_archive(home: Path) -> None:
+    # GitHub Actions extracts nested action archives with the first tar on PATH.
+    with TemporaryDirectory(dir=home / "_temp", prefix="engsys-archive-") as folder:
+        staging = Path(folder)
+        archive = staging / "action.tar.gz"
+        contents = b"engsys archive probe\n"
+        member = tarfile.TarInfo("action/file.txt")
+        member.size = len(contents)
+        with tarfile.open(archive, "w:gz") as stream:
+            stream.addfile(member, io.BytesIO(contents))
+        output("tar", "-xzf", str(archive), "-C", str(staging))
+        if (staging / member.name).read_bytes() != contents:
+            raise ValueError("The runner could not verify action archive extraction.")
+
+
 def probe(spec: Runtime, port: int, fixtures: list[str]) -> None:
+    home = Path(spec.home)
     disk_check(spec)
     for fixture in fixtures:
         if os.access(fixture, os.R_OK):
             raise ValueError(f"The runner can read protected fixture {fixture}.")
     for name in ("_work", "_diag", "_temp"):
-        path = Path(spec.home) / name / ".engsys-probe"
+        path = home / name / ".engsys-probe"
         with path.open("x", encoding="utf-8"):
             pass
         path.unlink()
+    probe_archive(home)
     with urllib.request.urlopen("https://github.com/", timeout=10) as response:  # nosec B310
         if response.status != 200:
             raise ValueError("The runner could not verify GitHub HTTPS.")
-    if not output(str(Path(spec.home) / "bin" / "Runner.Listener"), "--version").strip():
+    if not output(str(home / "bin" / "Runner.Listener"), "--version").strip():
         raise ValueError("The runner listener did not report a release version.")
     if not output(str(Path(__file__).with_name("gitleaks")), "version").strip():
         raise ValueError("Gitleaks did not report a release version.")

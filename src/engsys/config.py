@@ -95,14 +95,14 @@ def runner_target(values: dict[str, str]) -> str:
         } - {""}
         if (
             not group
-            or values.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or values.get("GITHUB_EVENT_NAME") not in {"push", "workflow_dispatch"}
             or values.get("GITHUB_REF_PROTECTED") != "true"
             or values.get("GITHUB_ACTOR", "").lower() not in operators
             or values.get("GITHUB_TRIGGERING_ACTOR", "").lower() not in operators
         ):
             raise EvidenceError(
                 "Public runner access requires an approved operator, a protected default "
-                "branch, manual dispatch and an assigned runner group."
+                "branch, a push or manual dispatch, and an assigned runner group."
             )
     elif visibility != "private":
         raise EvidenceError("Expected a public or private repository.")
@@ -124,7 +124,7 @@ def validate_routing(values: dict[str, str], *, deployed: bool = False) -> None:
     if deployed:
         branch = values.get("ENGSYS_DEFAULT_BRANCH")
         if not branch or values.get("GITHUB_REF") != f"refs/heads/{branch}":
-            raise EvidenceError("Dispatch Pilot CI from the exact default branch.")
+            raise EvidenceError("Pilot CI must run from the exact default branch.")
     validate_label(values.get("ENGSYS_RUNNER_LABEL", ""))
     parallel = values.get("ENGSYS_MUTATION_SHARDS_PER_RUNNER", "1")
     shards = values.get("ENGSYS_MUTATION_SHARDS", parallel)

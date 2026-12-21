@@ -1,16 +1,25 @@
 # Install the host runner
 
-The pilot runs on an existing Ubuntu host. Use a repository-scoped registration for an approved private repository or a dedicated organization runner group for an approved public pilot. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. The sandbox probe checks that the pinned runner and scanner start before registration.
+The pilot runs on an existing Ubuntu host. Use a repository-scoped registration for an approved private repository or a dedicated organization runner group for an approved public pilot. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. Install `libarchive-tools` on Ubuntu 26.04.
 
-Use the [example configuration](../.env.example) and keep actual settings in a mode-0600 deployment file. Run the read-only preview as the operator, then prepare and verify the service before obtaining a registration token.
+On Ubuntu 26.04, the installer puts `bsdtar` first on the executable search path used by the listener and its jobs. Systemd's `RestrictSUIDSGID` blocks `openat2`, which Ubuntu 26.04's GNU tar uses to extract nested files. Use options supported by `bsdtar` when a job uses `tar` on that release. The sandbox probe extracts a nested archive with the runner's search path and checks that the pinned runner and scanner start. [systemd documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RestrictSUIDSGID=)
+
+Use the [example configuration](../.env.example) and keep actual settings in a gitignored `.env` file with mode `0600` at the root of the installer checkout. Run the read-only preview as the operator, then prepare and verify the service before obtaining a registration token.
 
 ```text
-PYTHONPATH=src python3 -m install.install_runner --env-file pilot.env
-PYTHONPATH=src python3 -m install.install_runner --env-file pilot.env --apply
-PYTHONPATH=src python3 -m install.install_runner --env-file pilot.env --register
+PYTHONPATH=src python3 -B -m install.install_runner --env-file .env
+PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --apply
+PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --register
 ```
 
 `--apply` installs the pinned files and starts the UID-scoped egress policy so a transient unit can verify the sandbox. `--register` checks the prepared settings and repeats that probe before asking for the short-lived token and starting the listener. Confirm that the repository writers are trusted. For a repository-scoped pilot, confirm the repository is private and fork workflows are disabled. For a public pilot, follow the organization-group setup below before obtaining a token.
+
+If you are upgrading an installed runner to Ubuntu 26.04 or prepared a 26.04 runner before the installer selected `bsdtar`, install `libarchive-tools` and add the link in the existing runner's control directory. Substitute the lowercase GitHub owner for `example-org`. Skip creating the link if it already points to `/usr/bin/bsdtar`. A running service will find the link on its next job.
+
+```bash
+sudo apt-get install libarchive-tools
+sudo ln -sT /usr/bin/bsdtar /etc/engsys/runners/example-org/tar
+```
 
 ## Enroll a public repository through an organization group
 
@@ -61,7 +70,7 @@ Create only the pilot directory initially. The installer stages program files an
 1. **Preview.** Read the owner-only settings file and show the runner name, repository, paths, identity, and resource limits. Verify the mount, UUID, available storage, and the proposed UID and GID. Refuse symlinks, unexpected ownership, and storage paths outside the validated mount. An existing identity can be reused when the installer has a root-owned record and the configured UID, GID, home, and group membership still match. Inspect GitHub for a registration already using the intended label. If replacing a registration, drain it, retain bounded diagnostics, and confirm its removal before creating the replacement.
 2. **Install.** Verify pinned runner and scan-tool releases and install under the validated runner directory. Create a non-login account with a private primary group. Populate the tree behind a root-only directory and hand off the writable subtrees when the copy is complete. Bind the root-owned unit to the mount. Check its UUID and writable state at startup and periodically while the listener runs. Apply CPU, memory, task, and log limits, and configure the free-space reserve. Verify the service's read and write boundaries and network access before enrollment. [systemd unit dependencies](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
 3. **Register.** Prompt the operator for a short-lived registration token from the approved repository or organization. Deliver it through the configurator's protected input, keeping it out of arguments, history, and logs. Register the dedicated label and disable automatic binary updates for the checksum-pinned package. The root-owned control directory records the attempt before the configurator starts. The listener requires a ready marker written after the credentials have been sealed. Keep GitHub App keys, operator SSH keys, and deployment credentials outside the service's accessible paths. If a registration is interrupted, reconcile its GitHub entry and locally staged credential state before clearing the attempt marker. If credentials are sealed and the service fails to start, inspect the named service and policy journal before restarting. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
-4. **Start and smoke-test.** Confirm the runner is online and its label exactly matches `ENGSYS_RUNNER_LABEL` in GitHub. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER=4` for the pilot. Dispatch the reviewed default-branch workflow. Verify the exact checkout SHA, distinct check results, the hosted aggregate gate, and at most four active mutation shard workers within the single active job. Require `CI gate` only after [PR routing](technical-design.md#repository-and-workflow-contracts) and the smoke tests are verified.
+4. **Start and smoke-test.** Confirm the runner is online and its label exactly matches `ENGSYS_RUNNER_LABEL` in GitHub. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER=4` for the pilot. Verify the automatic run on protected `main` or dispatch the reviewed workflow manually. Check the exact checkout SHA, distinct check results, the hosted aggregate gate, and at most four active mutation shard workers within the single active job. Require the three self-hosted test checks and the aggregate gate for [promotion](deployment.md#protect-the-deployment-branch) after verifying their names and source.
 
 ## Verify before expanding
 

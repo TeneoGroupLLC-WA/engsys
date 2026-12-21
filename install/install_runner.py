@@ -40,6 +40,7 @@ GITLEAKS_VERSION = "8.30.1"
 GITLEAKS_SHA256 = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
 CONTROL = Path("/etc/engsys/runners")
 SYSTEMD = Path("/etc/systemd/system")
+BSDTAR = Path("/usr/bin/bsdtar")
 NFT_CONFIG = Path("/etc/nftables.conf")
 NFT_DROP_IN = "60-engsys-policy.conf"
 NFT_STOP = Path("/etc/engsys/nftables-stop.nft")
@@ -205,6 +206,9 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
         )
     ):
         raise InstallError("Runner installation paths already exist. Inspect the earlier attempt.")
+    needs_bsdtar = platform.freedesktop_os_release().get("VERSION_ID") == "26.04"
+    if needs_bsdtar and not os.access(BSDTAR, os.X_OK):
+        raise InstallError("Install libarchive-tools before preparing the runner on Ubuntu 26.04.")
     command("sudo", "-v")
     check_firewall(installed=False)
     bundle = packages(stage)
@@ -258,6 +262,8 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     command("chmod", "0750", str(spec.home), sudo=True)
     put(Path(runtime.__file__).resolve(), data / "runtime.py", "0640", spec.group)
     put(stage / "gitleaks", data / "gitleaks", "0750", spec.group)
+    if needs_bsdtar:
+        command("ln", "-sT", str(BSDTAR), str(data / "tar"), sudo=True)
 
     files = units.files(spec, data) | {"runtime.json": json.dumps(asdict(manifest)) + "\n"}
     journal = Path(f"/etc/systemd/journald@{spec.unit}.conf.d")
@@ -302,7 +308,7 @@ def transient(
         f"--property=BindsTo={mount}",
         f"--property=After={mount} {spec.unit}-egress.service {spec.unit}-watch.timer",
         f"--property=ExecStartPre=+{units.program(data, 'verify')}",
-        *(f"--property={option}" for option in units.sandbox(spec, writable)),
+        *(f"--property={option}" for option in units.sandbox(spec, data, writable)),
         f"--setenv=HOME={spec.home}/_temp",
         "/usr/bin/python3",
         "-I",

@@ -11,11 +11,12 @@ def mount_unit(mount: Path) -> str:
     return str(mount).strip("/").replace("-", r"\x2d").replace("/", "-") + ".mount"
 
 
-def sandbox(spec: HostSettings, writable: str) -> tuple[str, ...]:
+def sandbox(spec: HostSettings, data: Path, writable: str) -> tuple[str, ...]:
     return (
         f"User={spec.user}",
         f"Group={spec.group}",
         f"WorkingDirectory={spec.home}",
+        f"Environment=PATH={data}:/usr/local/bin:/usr/bin:/bin",
         "ProtectHome=yes",
         "PrivateTmp=yes",
         "PrivateIPC=yes",
@@ -59,7 +60,7 @@ def files(spec: HostSettings, data: Path) -> dict[str, str]:
     mib = (spec.log_bytes + (1 << 20) - 1) >> 20
     size = spec.log_bytes * (spec.log_backups + 1)
     writable = " ".join(str(home / name) for name in ("_work", "_diag", "_temp"))
-    runtime = "\n".join(sandbox(spec, writable))
+    runtime = "\n".join(sandbox(spec, data, writable))
     mount = mount_unit(spec.mount)
     return {
         f"{unit}.service": f"""[Unit]
@@ -78,7 +79,6 @@ ExecStartPre=+{program(data, "verify")}
 ExecStart={home}/bin/runsvc.sh
 Environment=HOME={home}/_work/_home
 Environment=TMPDIR={home}/_temp
-Environment=PATH={data}:/usr/local/bin:/usr/bin:/bin
 Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED={data}/reserve.sh
 Environment=RUNNER_LOGSIZE={mib}
 Environment=WORKER_LOGSIZE={mib}
