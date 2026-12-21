@@ -1,6 +1,8 @@
 import socket
 import struct
 from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -108,5 +110,34 @@ def test_host_probe_fails_if_a_host_socket_is_reachable(monkeypatch, reachable):
     )
 
 
-def test_private_probe_opens_both_address_families():
+def test_private_probe_opens_both_address_families(monkeypatch):
+    network = Mock()
+    ipv4 = Mock()
+    ipv4.getsockname.return_value = ("127.0.0.1", 22001)
+    ipv6 = Mock()
+    ipv6.getsockname.return_value = ("::1", 22002, 0, 0)
+    for server in (ipv4, ipv6):
+        server.accept.return_value = (Mock(), ())
+    network.create_server.side_effect = [nullcontext(ipv4), nullcontext(ipv6)]
+    network.create_connection.return_value = nullcontext()
+    monkeypatch.setattr(
+        loopback,
+        "socket",
+        SimpleNamespace(
+            AF_INET=socket.AF_INET,
+            AF_INET6=socket.AF_INET6,
+            create_server=network.create_server,
+            create_connection=network.create_connection,
+        ),
+    )
+
     assert loopback.main(["--probe", "0", "0"]) == 0
+    assert network.mock_calls == [
+        call.create_server(("127.0.0.1", 0), family=socket.AF_INET),
+        call.create_connection(("127.0.0.1", 22001), timeout=1),
+        call.create_server(("::1", 0), family=socket.AF_INET6),
+        call.create_connection(("::1", 22002), timeout=1),
+    ]
+    for server in (ipv4, ipv6):
+        server.settimeout.assert_called_once_with(1)
+        server.accept.return_value[0].close.assert_called_once_with()

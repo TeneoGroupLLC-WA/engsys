@@ -2,12 +2,15 @@ import hashlib
 import io
 import json
 import os
+import socket
 import stat
 import subprocess
 import tarfile
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -1528,18 +1531,53 @@ def test_sandbox_verification_supplies_live_world_readable_fixtures(spec, tmp_pa
     assert len(seen) == 3 and all(not path.exists() for path in seen)
 
 
-def test_loopback_probe_provides_two_live_host_listeners(spec, tmp_path, monkeypatch):
-    import socket
+def test_loopback_probe_checks_both_host_listeners_before_entering_sandbox(
+    spec, tmp_path, monkeypatch
+):
+    network = Mock()
+    ipv4_server = Mock()
+    ipv4_server.getsockname.return_value = ("127.0.0.1", 22001)
+    ipv6_server = Mock()
+    ipv6_server.getsockname.return_value = ("::1", 22002, 0, 0)
+    contexts = [MagicMock(), MagicMock()]
+    for server, context in zip((ipv4_server, ipv6_server), contexts, strict=True):
+        server.accept.return_value = (Mock(), ())
+        context.__enter__.return_value = server
+    network.create_server.side_effect = contexts
+    network.create_connection.return_value = nullcontext()
+    monkeypatch.setattr(
+        runner,
+        "socket",
+        SimpleNamespace(
+            AF_INET6=socket.AF_INET6,
+            create_server=network.create_server,
+            create_connection=network.create_connection,
+        ),
+    )
+
+    probes = []
 
     def transient(actual_spec, data, mode, option, ipv4, ipv6, *, program):
         assert (actual_spec, data, mode, option) == (spec, tmp_path, "probe", "--verify")
         assert program == (str(tmp_path / "engsys-loopback"),)
-        for address, port in (("127.0.0.1", ipv4), ("::1", ipv6)):
-            with socket.create_connection((address, int(port)), timeout=1):
-                pass
+        for server, context in zip((ipv4_server, ipv6_server), contexts, strict=True):
+            context.__enter__.assert_called_once_with()
+            context.__exit__.assert_not_called()
+            server.close.assert_not_called()
+        assert network.mock_calls == [
+            call.create_server(("127.0.0.1", 0)),
+            call.create_server(("::1", 0), family=socket.AF_INET6),
+            call.create_connection(("127.0.0.1", 22001), timeout=1),
+            call.create_connection(("::1", 22002), timeout=1),
+        ]
+        probes.append((ipv4, ipv6))
 
     monkeypatch.setattr(runner, "transient", transient)
     runner.verify_loopback(spec, tmp_path)
+    assert probes == [("22001", "22002")]
+    for server, context in zip((ipv4_server, ipv6_server), contexts, strict=True):
+        context.__exit__.assert_called_once_with(None, None, None)
+        server.accept.return_value[0].close.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
