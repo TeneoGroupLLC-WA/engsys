@@ -10,6 +10,8 @@ from pathlib import Path
 from .config import github_runner_group, validate_label
 from .evidence import EvidenceError
 
+IPV6_TRANSITION_PREFIXES = ("2001::/32", "2002::/16")
+
 
 def setting(values: dict[str, str], key: str, pattern: str, default: str = "") -> str:
     value = values.get(key, default)
@@ -64,7 +66,12 @@ def host_settings(values: dict[str, str]) -> HostSettings:
     validate_label(label)
     try:
         resolver = ipaddress.ip_address(values.get("ENGSYS_DNS_RESOLVER", ""))
-        if resolver.is_unspecified or resolver.is_multicast or "%" in str(resolver):
+        if (
+            resolver.is_unspecified
+            or resolver.is_multicast
+            or "%" in str(resolver)
+            or any(resolver in ipaddress.ip_network(prefix) for prefix in IPV6_TRANSITION_PREFIXES)
+        ):
             raise ValueError("Invalid resolver address.")
         denied = tuple(
             str(ipaddress.ip_network(item))

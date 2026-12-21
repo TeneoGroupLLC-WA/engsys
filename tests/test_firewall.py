@@ -24,6 +24,10 @@ def test_policy_scopes_the_default_deny_to_one_uid_and_resolver():
     ]
     assert "        ip daddr 10.42.0.0/16 drop" in rules
     assert "        ip6 daddr 2001:db8:abcd::/48 drop" in rules
+    for prefix in ("2001::/32", "2002::/16"):
+        assert rules.index(f"        ip6 daddr {prefix} drop") < rules.index(
+            "        tcp dport { 80, 443 } accept"
+        )
     assert rules[-5:] == [
         "        ip6 daddr != 2000::/3 drop",
         "        tcp dport { 80, 443 } accept",

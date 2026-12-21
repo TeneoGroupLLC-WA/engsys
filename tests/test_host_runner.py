@@ -3,6 +3,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import tarfile
 from dataclasses import replace
 from pathlib import Path
@@ -90,6 +91,8 @@ def test_host_settings_define_distinct_owner_storage_and_limits(values):
         ("ENGSYS_DNS_RESOLVER", "224.0.0.1", "DNS resolver"),
         ("ENGSYS_DNS_RESOLVER", "::", "DNS resolver"),
         ("ENGSYS_DNS_RESOLVER", "fe80::1%eth0", "DNS resolver"),
+        ("ENGSYS_DNS_RESOLVER", "2001::53", "DNS resolver"),
+        ("ENGSYS_DNS_RESOLVER", "2002::53", "DNS resolver"),
         ("ENGSYS_PRIVATE_NETWORKS", "not-a-network", "private networks"),
         ("ENGSYS_MEMORY_MAX_BYTES", "2147483648", "MemoryHigh"),
         ("ENGSYS_LOG_RETENTION_DAYS", "0", "LOG_RETENTION_DAYS"),
@@ -184,6 +187,8 @@ def test_units_render_sandbox_dependency_and_reserved_outputs(spec):
         "::/3",
         "4000::/2",
         "8000::/1",
+        "2001::/32",
+        "2002::/16",
         *spec.denied_networks,
     ]
     assert units.mount_unit(Path("/srv/test-disk/next_dir")) == r"srv-test\x2ddisk-next_dir.mount"
@@ -360,6 +365,57 @@ def test_installs_shared_nftables_stop_without_overwriting_operator_changes(tmp_
     assert written == [nft_stop, command_file]
 
 
+@pytest.mark.parametrize("failure", [None, "start", "stop"])
+def test_publish_egress_checks_both_batches_before_making_fragment_visible(
+    tmp_path, monkeypatch, failure
+):
+    source = tmp_path / "source.nft"
+    source.write_text("candidate")
+    data = tmp_path / "example-org"
+    data.mkdir()
+    target = data / "egress.nft"
+    target.write_text("previous")
+    pending = data / ".egress.nft.pending"
+    checked = []
+
+    def put(path, dest, mode, group):
+        assert (path, dest, mode, group) == (source, pending, "0640", "ci-group")
+        dest.write_text(source.read_text())
+
+    def command(*args, sudo, stdin=None):
+        assert sudo is True
+        assert pending.read_text() == "candidate"
+        assert list(data.glob("egress.nft")) == [target]
+        assert target.read_text() == "previous"
+        if args == ("mv", "-T", "--", str(pending), str(target)):
+            assert checked == ["start", "stop"] and stdin is None
+            pending.replace(target)
+            return
+        assert args == (runtime.NFT, "--check", "--file", "-")
+        name, base = (
+            ("start", Path("/etc/nftables.conf"))
+            if not checked
+            else ("stop", Path("/etc/engsys/nftables-stop.nft"))
+        )
+        assert stdin == f'include "{base}"\ninclude "{pending}"\n'
+        checked.append(name)
+        if name == failure:
+            raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(runner, "put", put)
+    monkeypatch.setattr(runner, "command", command)
+    if failure:
+        with pytest.raises(subprocess.CalledProcessError):
+            runner.publish_egress(source, data, "ci-group")
+        assert checked == (["start"] if failure == "start" else ["start", "stop"])
+        assert target.read_text() == "previous"
+        assert pending.read_text() == "candidate"
+    else:
+        runner.publish_egress(source, data, "ci-group")
+        assert target.read_text() == "candidate"
+        assert not pending.exists()
+
+
 def test_storage_checks_configured_mount_and_parent_paths(spec, tmp_path, monkeypatch):
     spec.mount.mkdir()
     checks = []
@@ -505,6 +561,9 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
     monkeypatch.setattr(
         runner, "install_firewall_stop", lambda path: calls.append(("firewall-stop", path))
     )
+    monkeypatch.setattr(
+        runner, "publish_egress", lambda *args: calls.append(("publish-egress", *args))
+    )
     monkeypatch.setattr(runner, "check_storage", lambda *args: calls.append(args))
     monkeypatch.setattr(runner, "initialize_account", lambda *args: calls.append(args))
     monkeypatch.setattr(
@@ -627,19 +686,16 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
             str(stage / "retention.conf"),
             journal + "/retention.conf",
         ),
-        *(
-            (
-                "install",
-                "-m",
-                "0640",
-                "-o",
-                "root",
-                "-g",
-                spec.group,
-                str(stage / filename),
-                str(data / filename),
-            )
-            for filename in ("egress.nft", "runtime.json")
+        (
+            "install",
+            "-m",
+            "0640",
+            "-o",
+            "root",
+            "-g",
+            spec.group,
+            str(stage / "runtime.json"),
+            str(data / "runtime.json"),
         ),
         ("systemctl", "daemon-reload"),
         ("systemctl", "start", "engsys-example-org-egress.service"),
@@ -658,6 +714,7 @@ def test_prepare_installs_private_paths_and_starts_filter_before_registration(
     remaining = [(args, {"sudo": True}) for args in expected]
     remaining.insert(-3, ("firewall-stop", stage))
     remaining.insert(-2, ("firewall-check", {"installed": True}))
+    remaining.insert(-2, ("publish-egress", stage / "egress.nft", data, spec.group))
     assert calls[8:] == remaining
     manifest = runtime.Runtime.load(stage / "runtime.json")
     assert manifest == runtime.Runtime(
