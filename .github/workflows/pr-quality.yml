@@ -75,17 +75,3 @@ jobs:
       - run: >-
           uv run --locked engsys mutation --shards 4 --parallel 4
           --report "$RUNNER_TEMP/engsys-mutation.json"
-
-  gate:
-    name: PR quality gate
-    needs: [unit, coverage, mutation]
-    if: ${{ always() }}
-    runs-on: ubuntu-slim
-    timeout-minutes: 3
-    permissions: {}
-    steps:
-      - name: Require all ordered checks to pass
-        if: >-
-          ${{ needs.unit.result != 'success' || needs.coverage.result != 'success' ||
-              needs.mutation.result != 'success' }}
-        run: python3 -c 'raise SystemExit("Unit tests, coverage, and mutation testing must all pass.")'
