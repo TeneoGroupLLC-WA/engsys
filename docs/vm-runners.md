@@ -133,6 +133,8 @@ A reload with invalid settings keeps the last valid settings and reports the err
 | Jobs that list interfaces through netlink, on any event | VM pool label |
 | Windows and macOS jobs | GitHub-hosted runners |
 
+A repository can also send all of its Linux jobs to the VM pool, default-branch jobs included. It then needs no persistent host listener, and every Linux job gets its own kernel.
+
 Give the VM pool its own organization runner group. Allow public repositories on it, select only the enrolled repositories, and allow all of their workflows. The VM is the boundary, and pull request runs use `refs/pull/N/merge` refs that a default-branch workflow restriction would not match. The host pool's group stays restricted to the reviewed workflow on the protected default branch. A pull request that changes its `runs-on` to the host label therefore cannot get a host runner. Set the fork-approval policy on public repositories to **Require approval for all external contributors**, so that the VM pool does not run fork code before a maintainer approves it. An approved run starts on the VM pool with no further check, so approve only after reading the pull request's workflow and build changes. [Fork workflow approval](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks)
 
 ## Metrics
