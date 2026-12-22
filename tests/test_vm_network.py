@@ -370,7 +370,7 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
         (net.IPTABLES, "-w", "-n", "-L", "DOCKER-USER"): (0, ""),
         (net.IPTABLES, "-w", "-C"): checked,
         (net.IPTABLES, "-w", "-D"): deleted,
-        (net.IP, "-j", "link", "show", "master", net.BRIDGE): (0, json.dumps([{"ifname": "x"}])),
+        (net.IP, "-j", "link", "show"): (0, json.dumps([{"ifname": "x"}])),
     }
     shell = Shell(replies)
     net.unload(shell, state)
@@ -382,7 +382,6 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
     absent = Shell({(net.IPTABLES,): (1, ""), (net.IP, "link", "show"): (1, "", "does not exist")})
     net.unload(absent, state)
     assert (net.IP, "link", "delete", "dev", net.BRIDGE) not in absent.calls
-    assert not any(call[:3] == (net.IP, "-j", "link") for call in absent.calls)
     failing = Shell(
         {
             (net.NFT, "destroy"): (1, "", "netlink error"),
@@ -398,10 +397,10 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
 
 def test_unload_refuses_while_vm_taps_remain(tmp_path):
     links = [{"ifname": "engsys-vmt2"}, {"ifname": "other0"}, {"ifname": "engsys-vmt5"}, {}]
-    shell = Shell({(net.IP, "-j", "link", "show", "master", net.BRIDGE): (0, json.dumps(links))})
+    shell = Shell({(net.IP, "-j", "link", "show"): (0, json.dumps(links))})
     with pytest.raises(net.NetworkError, match="taps remain: engsys-vmt2, engsys-vmt5"):
         net.unload(shell, tmp_path)
-    assert len(shell.calls) == 2
+    assert shell.calls == [(net.IP, "-j", "link", "show")]
 
 
 def test_read_env_skips_comments_and_blank_lines(tmp_path):

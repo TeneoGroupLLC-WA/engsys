@@ -5,6 +5,7 @@ import os
 import pwd
 import stat
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -297,6 +298,8 @@ def make(tmp_path):
 
         shell.replies.setdefault((vl.QEMU_IMG, "create"), create)
         chowned = []
+        checked = []
+        groups = {}
         launcher = vl.QemuLauncher(
             settings,
             shell,
@@ -306,6 +309,8 @@ def make(tmp_path):
             network_check=lambda network: list(problems),
             owner=lambda path: owners.get(path.name, 0),
             readable=lambda path, gid: readable.get(path, True),
+            storage=lambda root: checked.append(root),
+            memberships=lambda name, gid: groups.get(name, [gid]),
         )
         return SimpleNamespace(
             launcher=launcher,
@@ -316,9 +321,29 @@ def make(tmp_path):
             shared=shared,
             image=image,
             readable=readable,
+            checked=checked,
+            groups=groups,
         )
 
     return build
+
+
+def test_start_checks_slot_groups_and_storage_each_time(make):
+    env = make()
+    env.launcher.start(2, "engsys-vm-host_2-aa", "CONFIG", 4096, 30, env.image)
+    assert env.checked == [env.image.resolve().parent / "slots"]
+    env.groups["engsys-vm-slot3"] = [990, 27]
+    with pytest.raises(OSError, match="engsys-vm-slot3 must belong to engsys-vm alone"):
+        env.launcher.start(3, "engsys-vm-host_3-aa", "CONFIG", 4096, 30, env.image)
+    assert not env.launcher.directory(3).exists()
+
+
+def test_check_storage_requires_root_owned_directories(tmp_path):
+    vl.check_storage(Path("/usr/engsys-absent"))
+    with pytest.raises(OSError, match="only root can change"):
+        vl.check_storage(tmp_path / "slots")
+    with pytest.raises(FileNotFoundError):
+        vl.check_storage(Path("/usr/engsys-absent/slots"))
 
 
 def test_start_prepares_private_disks_and_a_tap_then_runs_the_unit(make):

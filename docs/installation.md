@@ -75,7 +75,7 @@ Before the first `--apply`, use `sudoedit /etc/nftables.conf` to add this final 
 include "/etc/engsys/runners/*/egress.nft"
 ```
 
-On a host that runs [single-use VM runners](vm-runners.md), also add this top-level line after any `flush ruleset`, so that a firewall reload restores the VM tables:
+On a host that runs [single-use VM runners](vm-runners.md), also add this top-level line after any `flush ruleset`, so that a firewall reload restores the VM tables. The installer checks `/etc/nftables.conf` itself, not the files it includes, so keep any `flush ruleset` out of included files:
 
 ```nftables
 include "/etc/engsys/vm/*.nft"
@@ -221,7 +221,7 @@ The apply step checks the host, the accounts, and the settings before it changes
 PYTHONPATH=src python3 -B -m install.install_vm --env-file .env --apply
 ```
 
-Rerun the apply command after changing settings. It reloads the network and the controller, and running VMs keep going. Some settings need a restart, which ends running VM jobs: the organization, the host ID, the subnet, the DNS resolvers, `ENGSYS_PRIVATE_NETWORKS`, and the vCPUs. While the controller runs, the installer refuses those changes. Let VM jobs finish, then rerun with `--restart`. Use `--restart` also to run new code after an upgrade. `ENGSYS_VM_UID_BASE` and `ENGSYS_VM_GROUP` are fixed once the slot accounts exist.
+Rerun the apply command after changing settings. It reloads the network and the controller, and running VMs keep going. Some changes need a restart, which ends running VM jobs: the organization, the host ID, the image path, the subnet, the DNS resolvers, `ENGSYS_PRIVATE_NETWORKS`, the vCPUs, the metrics directory, and new code that changes the VM network rules. While the controller runs, the installer refuses those changes. Let VM jobs finish, then rerun with `--restart`. The restart stops the controller and checks that every VM has stopped before it changes anything. Use `--restart` also to run other new code after an upgrade. `ENGSYS_VM_GROUP` must name a new group, which the installer creates. `ENGSYS_VM_UID_BASE` and `ENGSYS_VM_GROUP` are fixed once the slot accounts exist. Keep the image in a directory that only root can change, on a path whose every directory only root can change.
 
 To turn the pool off, set `ENGSYS_VM_ENABLED=false` and rerun the apply command. It stops the controller, which stops every VM, then removes the VM network and its firewall rules. If a VM does not stop, the installer reports it. Rerun after the VM stops.
 

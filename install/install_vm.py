@@ -33,14 +33,16 @@ CONTROLLER_UNIT = "engsys-vm.service"
 # Keys the VM units read. Everything else in the deployment file stays out.
 KEYS = re.compile(
     r"ENGSYS_(?:VM_[A-Z0-9_]+|GITHUB_APP_ID|GITHUB_APP_KEY_FILE|PRESSURE_SAMPLE_SEC"
-    r"|PRIVATE_NETWORKS|FREE_BYTES)"
+    r"|PRIVATE_NETWORKS|FREE_BYTES|METRICS_TEXTFILE_DIR)"
 )
 # Settings that running VMs or slot records depend on. Changing one needs a drained restart.
 RESTART_KEYS = (
+    "ENGSYS_METRICS_TEXTFILE_DIR",
     "ENGSYS_PRIVATE_NETWORKS",
     "ENGSYS_VM_DNS_RESOLVERS",
     "ENGSYS_VM_GROUP",
     "ENGSYS_VM_HOST_ID",
+    "ENGSYS_VM_IMAGE",
     "ENGSYS_VM_ORGANIZATION",
     "ENGSYS_VM_SUBNET",
     "ENGSYS_VM_UID_BASE",
@@ -94,6 +96,47 @@ def installed_settings() -> dict[str, str]:
         return parse_env(command("cat", "--", str(vm_controller.SETTINGS), sudo=True, capture=True))
     except subprocess.CalledProcessError:
         return {}
+
+
+def installed_rules() -> str:
+    try:
+        return command("cat", "--", str(vm_network.PERSIST), sudo=True, capture=True)
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def require_slots_stopped() -> None:
+    """Refuse to go on while any VM's unit still runs, so no guest outlives its network."""
+    running = command(
+        "systemctl",
+        "list-units",
+        "--plain",
+        "--no-legend",
+        "--state=active,activating,deactivating,reloading",
+        "engsys-vm-slot*.service",
+        capture=True,
+    ).split()
+    units = [word for word in running if word.endswith(".service")]
+    if units:
+        raise InstallError(f"VMs are still running: {', '.join(units)}. Rerun once they stop.")
+
+
+def check_host(chosen: dict[str, str]) -> None:
+    """Run the controller's memory check and the network's route check before any change."""
+    try:
+        vm_controller.check_host(vm_controller.parse(chosen), vm_controller.meminfo("MemTotal"))
+    except ValueError as error:
+        raise InstallError(str(error)) from error
+    overlapping = vm_network.routes_overlap(vm_network.parse(chosen), vm_network.execute)
+    if overlapping:
+        raise InstallError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
+
+
+def check_key(path: str) -> None:
+    """Resolve the App key as root, as the controller will, and keep it outside home."""
+    resolved = command("readlink", "-e", "--", path, sudo=True, capture=True).strip()
+    if vm_launcher.hidden(Path(resolved)):
+        raise InstallError("ENGSYS_GITHUB_APP_KEY_FILE leads into a home directory.")
 
 
 def controller_active() -> bool:
@@ -175,7 +218,7 @@ WantedBy=multi-user.target
 def check_include(text: str) -> None:
     """Require the host firewall to include the VM rules after its last flush."""
     lines = [line.strip() for line in text.splitlines()]
-    flushes = [index for index, line in enumerate(lines) if line.startswith("flush ruleset")]
+    flushes = [index for index, line in enumerate(lines) if re.match(r"flush\s+ruleset\b", line)]
     includes = [index for index, line in enumerate(lines) if line == vm_network.HOST_INCLUDE]
     if not includes or (flushes and includes[-1] < flushes[-1]):
         raise InstallError(
@@ -220,7 +263,21 @@ def check_identities(uid_base: int, group: str) -> list[int]:
         entry = None
     names = {vm_launcher.account(slot) for slot in range(vm_network.MAX_SLOTS)}
     if entry is not None:
-        primary = {item.pw_name for item in pwd.getpwall() if item.pw_gid == entry.gr_gid}
+        # Accept an existing group only if this installer made it: a slot account uses it.
+        everyone = pwd.getpwall()
+        if not any(item.pw_name in names and item.pw_gid == entry.gr_gid for item in everyone):
+            raise InstallError(
+                f"The group {group} already exists. Name a new group for ENGSYS_VM_GROUP; "
+                f"the installer creates it."
+            )
+        aliases = [
+            item.gr_name
+            for item in grp.getgrall()
+            if item.gr_gid == entry.gr_gid and item.gr_name != group
+        ]
+        if aliases:
+            raise InstallError(f"The GID of {group} is shared with {', '.join(aliases)}.")
+        primary = {item.pw_name for item in everyone if item.pw_gid == entry.gr_gid}
         strangers = (set(entry.gr_mem) | primary) - names
         if strangers:
             raise InstallError(
@@ -279,6 +336,7 @@ def create_identities(uid_base: int, group: str, missing: list[int]) -> int:
 def disable() -> None:
     """Stop the controller, which stops every VM, then remove the network and its rules."""
     command("systemctl", "disable", "--now", CONTROLLER_UNIT, NETWORK_UNIT, sudo=True)
+    require_slots_stopped()
     # Unload again directly: the unit may already be stopped with the network left behind.
     # This refuses while a VM's tap remains, so the installer cannot report a false success.
     if PROGRAM.exists():
@@ -308,11 +366,16 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
     check_root(exporter, must_exist=True)
     for path in (HOME.parent, HOME, LIBRARY.parent, LIBRARY):
         check_root(path)
-    command("test", "-f", chosen["ENGSYS_GITHUB_APP_KEY_FILE"], sudo=True)
+    check_key(chosen["ENGSYS_GITHUB_APP_KEY_FILE"])
+    check_host(chosen)
     missing = check_identities(uid_base, group)
     active = controller_active()
     previous = installed_settings()
-    changed = [key for key in RESTART_KEYS if previous and previous.get(key) != chosen.get(key)]
+    # Without the running pool's settings, assume every restart-only value changes.
+    changed = [key for key in RESTART_KEYS if not previous or previous.get(key) != chosen.get(key)]
+    # New code can generate different rules for the same settings.
+    if installed_rules() != vm_network.rules(vm_network.parse(chosen)):
+        changed.append("the VM network rules")
     if active and changed and not restart:
         raise InstallError(
             f"Changing {', '.join(changed)} needs a restart, which ends running VM jobs. "
@@ -339,6 +402,7 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
         if active and restart:
             # Stop the VMs before the network or the code changes under them.
             command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+            require_slots_stopped()
         publish(stage / "engsys-vm.pyz", PROGRAM)
         publish(stage / "settings.env", vm_controller.SETTINGS, mode="0600")
         publish(stage / "kvm.rules", UDEV)

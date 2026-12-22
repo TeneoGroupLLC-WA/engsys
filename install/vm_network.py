@@ -384,16 +384,17 @@ def unload_unlocked(run: Runner, state: Path, persist: Path | None) -> None:
 
     Refuses while any VM tap exists, so a running guest never loses its filtering.
     """
+    # List every link, not only the bridge's ports: a tap detached from the bridge still
+    # belongs to a running guest.
+    links = require(run, IP, "-j", "link", "show")
+    taps = [
+        str(link.get("ifname"))
+        for link in json.loads(links or "[]")
+        if str(link.get("ifname", "")).startswith("engsys-vmt")
+    ]
+    if taps:
+        raise NetworkError(f"Stop the VMs first; taps remain: {', '.join(taps)}.")
     present = link_exists(run, BRIDGE)
-    if present:
-        links = require(run, IP, "-j", "link", "show", "master", BRIDGE)
-        taps = [
-            str(link.get("ifname"))
-            for link in json.loads(links or "[]")
-            if str(link.get("ifname", "")).startswith("engsys-vmt")
-        ]
-        if taps:
-            raise NetworkError(f"Stop the VMs first; taps remain: {', '.join(taps)}.")
     # Remove the persistent copy first, so a firewall reload cannot restore the tables.
     if persist is not None:
         persist.unlink(missing_ok=True)

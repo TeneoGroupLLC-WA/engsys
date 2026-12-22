@@ -261,6 +261,23 @@ def qemu(settings: LaunchSettings, slot: int, memory_mib: int, directory: Path) 
     ]
 
 
+def check_storage(root: Path) -> None:
+    """Require the slot directory and every ancestor to be root-owned and root-writable only.
+
+    The launcher runs as root and deletes slot directories, so nobody else may plant a link
+    or rename a directory on the way.
+    """
+    for path in (root, *root.parents):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path == root:
+                continue
+            raise
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise OSError(f"Expected a directory that only root can change: {path}.")
+
+
 class QemuLauncher:
     """The VM controller's launcher: one QEMU unit per slot."""
 
@@ -275,6 +292,8 @@ class QemuLauncher:
         network_check: Callable[[Network], list[str]] = vm_network.check,
         owner: Callable[[Path], int] = lambda path: path.lstat().st_uid,
         readable: Callable[[Path, int], bool] = group_readable,
+        storage: Callable[[Path], None] = check_storage,
+        memberships: Callable[[str, int], list[int]] = os.getgrouplist,
     ) -> None:
         self.settings = settings
         self.run = run
@@ -284,6 +303,8 @@ class QemuLauncher:
         self.network_check = network_check
         self.owner = owner
         self.readable = readable
+        self.storage = storage
+        self.memberships = memberships
 
     def directory(self, slot: int) -> Path:
         return self.settings.root / str(slot)
@@ -338,6 +359,12 @@ class QemuLauncher:
         if leftovers:
             raise OSError(f"Slot {slot} UID still owns: {', '.join(leftovers[:5])}")
         uid, gid = self.settings.uid(slot), self.settings.gid
+        # QEMU inherits the account's groups as they are now, so check them at every start.
+        if set(self.memberships(account(slot), gid)) != {gid}:
+            raise OSError(
+                f"The account {account(slot)} must belong to {self.settings.group} alone."
+            )
+        self.storage(self.settings.root)
         directory = self.directory(slot)
         self.settings.root.mkdir(exist_ok=True)
         # Set the mode explicitly: the controller's umask may be stricter.
