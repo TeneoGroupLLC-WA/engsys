@@ -151,7 +151,12 @@ def bounded(values: dict[str, str], key: str, low: int, high: int) -> int:
 def parse(values: dict[str, str]) -> Settings:
     known = set(DEFAULTS) | set(REQUIRED) | set(LAUNCHER_KEYS) | set(OPTIONAL)
     for key in values:
-        if key.startswith("ENGSYS_VM_") and key not in known:
+        # ENGSYS_VM_BUILD_ settings belong to the image builder.
+        if (
+            key.startswith("ENGSYS_VM_")
+            and not key.startswith("ENGSYS_VM_BUILD_")
+            and key not in known
+        ):
             raise SettingsError(f"Unknown VM setting {key}.")
     for key in REQUIRED:
         if not values.get(key):

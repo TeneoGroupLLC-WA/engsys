@@ -32,7 +32,7 @@ NETWORK_UNIT = "engsys-vm-network.service"
 CONTROLLER_UNIT = "engsys-vm.service"
 # Keys the VM units read. Everything else in the deployment file stays out.
 KEYS = re.compile(
-    r"ENGSYS_(?:VM_[A-Z0-9_]+|GITHUB_APP_ID|GITHUB_APP_KEY_FILE|PRESSURE_SAMPLE_SEC"
+    r"ENGSYS_(?:VM_(?!BUILD_)[A-Z0-9_]+|GITHUB_APP_ID|GITHUB_APP_KEY_FILE|PRESSURE_SAMPLE_SEC"
     r"|PRIVATE_NETWORKS|FREE_BYTES|METRICS_TEXTFILE_DIR)"
 )
 # Settings that running VMs or slot records depend on. Changing one needs a drained restart.

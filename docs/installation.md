@@ -225,6 +225,17 @@ Rerun the apply command after changing settings. It reloads the network and the 
 
 To turn the pool off, set `ENGSYS_VM_ENABLED=false` and rerun the apply command. It stops the controller, which stops every VM, then removes the VM network and its firewall rules. If a VM does not stop, the installer reports it. Rerun after the VM stops.
 
+### Build the base image
+
+Install `libguestfs-tools` and `qemu-utils`, and set `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL` and `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` from the Ubuntu cloud image release you choose. Preview, then build:
+
+```bash
+PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env
+PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env --apply
+```
+
+The builder checks both downloads against their digests and writes `base-<UTC time>.qcow2` next to `ENGSYS_VM_IMAGE`, readable by `ENGSYS_VM_GROUP`. It prints the new `ENGSYS_VM_IMAGE` and `ENGSYS_VM_IMAGE_SHA256`. Put them in `.env`, let VM jobs finish, and rerun the VM installer with `--apply --restart`. Keep the previous image until the new one has run jobs, so you can roll back by restoring its two settings.
+
 Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/engsys-vm.pyz network check`.
 
 ## Propose a repository's gate installation

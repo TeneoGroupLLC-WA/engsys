@@ -54,6 +54,8 @@ These host settings apply when `ENGSYS_VM_ENABLED=true`, which is off by default
 | `ENGSYS_VM_MEMORY_MIB`, `ENGSYS_VM_VCPUS`, `ENGSYS_VM_DISK_GIB` | `8192`, `4`, `40` | Fixed memory, virtual CPUs, and largest overlay for each VM. |
 | `ENGSYS_VM_HOST_RESERVE_MIB` | `6144` | Memory that must stay available to the host after a VM's full size is counted. |
 | `ENGSYS_VM_IMAGE`, `ENGSYS_VM_IMAGE_SHA256` | none | Base image path on the data mount, outside home directories and readable by `ENGSYS_VM_GROUP`, and its expected checksum. |
+| `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL`, `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` | none | HTTPS URL of the Ubuntu cloud image the image builder starts from, and its SHA-256 digest from the release's checksum file. Only the builder reads `ENGSYS_VM_BUILD_` settings. |
+| `ENGSYS_VM_BUILD_PACKAGES` | none | Extra Ubuntu packages, separated by spaces or commas, that the builder adds to the base image, such as the toolchains adopting workflows need. |
 | `ENGSYS_VM_SUBNET`, `ENGSYS_VM_DNS_RESOLVERS` | none | Private IPv4 subnet, /16 to /27, for the isolated bridge, and one to three IPv4 resolvers outside it that guests may query. |
 | `ENGSYS_VM_POLL_SEC`, `ENGSYS_VM_IDLE_MIN`, `ENGSYS_VM_MAX_LIFETIME_MIN` | `15`, `10`, `360` | Demand polling interval, how long a guest waits for a job, and the hard lifetime cap from boot. Set VM jobs' `timeout-minutes` below the cap minus the idle time. |
 | `ENGSYS_PRESSURE_POOLS` | `vm` | Pools under the governor. Add `host` only when host admission adopts it. |
