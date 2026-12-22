@@ -75,7 +75,7 @@ Before the first `--apply`, use `sudoedit /etc/nftables.conf` to add this final 
 include "/etc/engsys/runners/*/egress.nft"
 ```
 
-On a host that runs [single-use VM runners](vm-runners.md), also add this line before the runner include, so that a firewall reload restores the VM tables:
+On a host that runs [single-use VM runners](vm-runners.md), also add this top-level line after any `flush ruleset`, so that a firewall reload restores the VM tables:
 
 ```nftables
 include "/etc/engsys/vm/*.nft"
@@ -215,17 +215,15 @@ Run untrusted jobs in [single-use VMs](vm-runners.md) on a host with `/dev/kvm`.
 PYTHONPATH=src python3 -B -m install.install_vm --env-file .env
 ```
 
-The apply step creates `ENGSYS_VM_GROUP` and the 16 accounts `engsys-vm-slot0` to `engsys-vm-slot15` from `ENGSYS_VM_UID_BASE`. It adds a udev rule that gives the group sole access to `/dev/kvm`, writes `/etc/engsys/vm/settings.env`, installs the controller, launcher, and network modules as `/usr/local/lib/engsys/vm/engsys-vm.pyz`, and, when `ENGSYS_VM_ENABLED=true`, starts `engsys-vm-network.service` and `engsys-vm.service`. With `ENGSYS_VM_ENABLED=false` it stops and disables both, controller first, so the host keeps no VM bridge or rules.
+The apply step checks the host, the accounts, and the settings before it changes anything. It then creates `ENGSYS_VM_GROUP` and the 16 accounts `engsys-vm-slot0` to `engsys-vm-slot15` from `ENGSYS_VM_UID_BASE`, with no other group memberships. It adds a udev rule that gives the group sole access to `/dev/kvm`, writes `/etc/engsys/vm/settings.env`, installs the controller, launcher, and network modules as `/usr/local/lib/engsys/vm/engsys-vm.pyz`, and starts `engsys-vm-network.service` and `engsys-vm.service`. It creates the image directory, owned by the group, only if the directory is missing.
 
 ```bash
 PYTHONPATH=src python3 -B -m install.install_vm --env-file .env --apply
 ```
 
-Rerun the apply command after changing settings. It reloads the network and the controller. Running VMs keep their settings. A restart tears down every VM, so after an upgrade, or after changing `ENGSYS_VM_UID_BASE`, `ENGSYS_VM_GROUP`, `ENGSYS_VM_VCPUS`, or the network, restart the controller yourself when no VM job is running:
+Rerun the apply command after changing settings. It reloads the network and the controller, and running VMs keep going. Some settings need a restart, which ends running VM jobs: the organization, the host ID, the subnet, the DNS resolvers, `ENGSYS_PRIVATE_NETWORKS`, and the vCPUs. While the controller runs, the installer refuses those changes. Let VM jobs finish, then rerun with `--restart`. Use `--restart` also to run new code after an upgrade. `ENGSYS_VM_UID_BASE` and `ENGSYS_VM_GROUP` are fixed once the slot accounts exist.
 
-```bash
-sudo systemctl restart engsys-vm.service
-```
+To turn the pool off, set `ENGSYS_VM_ENABLED=false` and rerun the apply command. It stops the controller, which stops every VM, then removes the VM network and its firewall rules. If a VM does not stop, the installer reports it. Rerun after the VM stops.
 
 Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/engsys-vm.pyz network check`.
 

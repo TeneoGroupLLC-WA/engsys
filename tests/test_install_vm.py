@@ -32,24 +32,27 @@ VALUES = {
     "ENGSYS_METRICS_TEXTFILE_DIR": "/var/lib/node_exporter/textfile",
     "ENGSYS_RUNNER_USER": "ci-runner",
     "ENGSYS_PRESSURE_VM_FLOOR": "0",
+    "ENGSYS_FREE_BYTES": "107374182400",
 }
 
 
-def test_vm_settings_keep_only_vm_keys_sorted_and_valid():
-    content = installer.vm_settings(VALUES)
-    keys = [line.split("=")[0] for line in content.splitlines()]
-    assert keys == sorted(keys)
-    assert "ENGSYS_RUNNER_USER" not in keys and "ENGSYS_METRICS_TEXTFILE_DIR" not in keys
-    assert "ENGSYS_PRESSURE_VM_FLOOR" not in keys
+def test_vm_settings_keep_only_vm_keys_and_validate_them():
+    chosen = installer.vm_settings(VALUES)
+    assert "ENGSYS_RUNNER_USER" not in chosen and "ENGSYS_METRICS_TEXTFILE_DIR" not in chosen
+    assert "ENGSYS_PRESSURE_VM_FLOOR" not in chosen
     for key in (
         "ENGSYS_GITHUB_APP_ID",
         "ENGSYS_GITHUB_APP_KEY_FILE",
         "ENGSYS_PRESSURE_SAMPLE_SEC",
         "ENGSYS_PRIVATE_NETWORKS",
         "ENGSYS_VM_UID_BASE",
+        "ENGSYS_FREE_BYTES",
     ):
-        assert key in keys
-    assert "ENGSYS_VM_SUBNET=10.231.0.0/24\n" in content
+        assert key in chosen
+    text = installer.render(chosen)
+    keys = [line.split("=")[0] for line in text.splitlines()]
+    assert keys == sorted(keys) and "ENGSYS_VM_SUBNET=10.231.0.0/24\n" in text
+    assert installer.parse_env(text + "junk\n") == chosen
 
 
 @pytest.mark.parametrize(
@@ -57,8 +60,11 @@ def test_vm_settings_keep_only_vm_keys_sorted_and_valid():
     [
         ({"ENGSYS_VM_MAX": "0"}, "ENGSYS_VM_MAX"),
         ({"ENGSYS_VM_SUBNET": "bad"}, "valid VM subnet"),
-        ({"ENGSYS_VM_UID_BASE": None}, "Set ENGSYS_VM_UID_BASE"),
-        ({"ENGSYS_VM_GROUP": None}, "Set ENGSYS_VM_GROUP"),
+        ({"ENGSYS_VM_UID_BASE": None}, "ENGSYS_VM_UID_BASE"),
+        ({"ENGSYS_VM_GROUP": None}, "ENGSYS_VM_GROUP"),
+        ({"ENGSYS_VM_VCPUS": "65"}, "ENGSYS_VM_VCPUS"),
+        ({"ENGSYS_VM_UID_BASE": "59990"}, "no room"),
+        ({"ENGSYS_GITHUB_APP_KEY_FILE": "/home/ops/app.pem"}, "outside home directories"),
     ],
 )
 def test_vm_settings_reject_invalid_values(change, message):
@@ -145,6 +151,12 @@ def test_check_include_requires_the_vm_rules_in_the_host_firewall():
     installer.check_include(f'flush ruleset\n  {vm_network.HOST_INCLUDE}\ninclude "x"\n')
     with pytest.raises(installer.InstallError, match="Add this top-level line"):
         installer.check_include('flush ruleset\ninclude "/etc/engsys/runners/*/egress.nft"\n')
+    installer.check_include(f"{vm_network.HOST_INCLUDE}\n")
+    with pytest.raises(installer.InstallError, match="after any flush ruleset"):
+        installer.check_include(f"{vm_network.HOST_INCLUDE}\nflush ruleset\n")
+    installer.check_include(
+        f"{vm_network.HOST_INCLUDE}\nflush ruleset\nflush ruleset\n{vm_network.HOST_INCLUDE}\n"
+    )
 
 
 def test_check_tools_refuses_a_host_without_kvm_or_qemu(tmp_path, monkeypatch):
@@ -198,84 +210,159 @@ def commands(monkeypatch):
     return calls
 
 
-def test_ensure_group_reuses_or_creates(monkeypatch, commands):
-    monkeypatch.setattr(
-        installer.grp, "getgrnam", lambda name: grp.struct_group((name, "x", 990, []))
-    )
-    assert installer.ensure_group("engsys-vm") == 990
-    assert commands == []
-    created = []
-
-    def lookup(name):
-        if not created:
-            raise KeyError(name)
-        return grp.struct_group((name, "x", 991, []))
-
-    monkeypatch.setattr(installer.grp, "getgrnam", lookup)
-    monkeypatch.setattr(installer, "command", lambda *args, **kw: created.append(args))
-    assert installer.ensure_group("engsys-vm") == 991
-    assert created == [("groupadd", "--system", "engsys-vm")]
-
-
 def account(name, uid, gid=990, shell="/usr/sbin/nologin"):
     return pwd.struct_passwd((name, "x", uid, gid, "", "/nonexistent", shell))
 
 
-def test_ensure_accounts_creates_missing_and_checks_existing(monkeypatch, commands):
-    existing = {"engsys-vm-slot0": account("engsys-vm-slot0", 50000)}
-    by_uid = {50000: existing["engsys-vm-slot0"]}
+@pytest.fixture
+def accounts(monkeypatch):
+    state = SimpleNamespace(
+        group=grp.struct_group(("engsys-vm", "x", 990, [])),
+        users={"engsys-vm-slot0": account("engsys-vm-slot0", 50000)},
+        others=[],
+        extra=[],
+    )
 
-    def by_name(name):
-        if name in existing:
-            return existing[name]
+    def getgrnam(name):
+        if state.group is None:
+            raise KeyError(name)
+        return state.group
+
+    def getpwnam(name):
+        if name in state.users:
+            return state.users[name]
         raise KeyError(name)
 
-    def uid_lookup(uid):
-        if uid in by_uid:
-            return by_uid[uid]
+    def getpwuid(uid):
+        for entry in [*state.users.values(), *state.others]:
+            if entry.pw_uid == uid:
+                return entry
         raise KeyError(uid)
 
-    monkeypatch.setattr(installer.pwd, "getpwnam", by_name)
-    monkeypatch.setattr(installer.pwd, "getpwuid", uid_lookup)
-    installer.ensure_accounts(50000, "engsys-vm", 990)
-    assert len(commands) == 15
-    assert commands[0] == (
-        "useradd",
-        "--system",
-        "--uid",
-        "50001",
-        "--gid",
-        "engsys-vm",
-        "--home-dir",
-        "/nonexistent",
-        "--no-create-home",
-        "--shell",
-        "/usr/sbin/nologin",
-        "engsys-vm-slot1",
-    )
-    assert commands[-1][-1] == "engsys-vm-slot15"
-    by_uid[50003] = account("postgres", 50003)
+    monkeypatch.setattr(installer.grp, "getgrnam", getgrnam)
+    monkeypatch.setattr(installer.pwd, "getpwnam", getpwnam)
+    monkeypatch.setattr(installer.pwd, "getpwuid", getpwuid)
+    monkeypatch.setattr(installer.pwd, "getpwall", lambda: [*state.users.values(), *state.others])
+    monkeypatch.setattr(installer.os, "getgrouplist", lambda name, gid: [gid, *state.extra])
+    return state
+
+
+def test_check_identities_returns_missing_slots_and_rejects_mismatches(accounts):
+    assert installer.check_identities(50000, "engsys-vm") == list(range(1, 16))
+    accounts.group = grp.struct_group(("engsys-vm", "x", 990, ["ops"]))
+    with pytest.raises(installer.InstallError, match="Only VM slot accounts may belong.*ops"):
+        installer.check_identities(50000, "engsys-vm")
+    accounts.group = grp.struct_group(("engsys-vm", "x", 990, []))
+    accounts.others = [account("backup", 1200, gid=990)]
+    with pytest.raises(installer.InstallError, match="backup"):
+        installer.check_identities(50000, "engsys-vm")
+    accounts.others = [account("postgres", 50003, gid=5)]
     with pytest.raises(installer.InstallError, match="UID 50003 belongs to postgres"):
-        installer.ensure_accounts(50000, "engsys-vm", 990)
-    del by_uid[50003]
+        installer.check_identities(50000, "engsys-vm")
+    accounts.others = []
+    accounts.extra = [27]
+    with pytest.raises(installer.InstallError, match="slot0 does not match.*fixed once"):
+        installer.check_identities(50000, "engsys-vm")
+    accounts.extra = []
     for wrong in (
         account("engsys-vm-slot0", 50009),
         account("engsys-vm-slot0", 50000, gid=1),
         account("engsys-vm-slot0", 50000, shell="/bin/bash"),
     ):
-        existing["engsys-vm-slot0"] = wrong
+        accounts.users["engsys-vm-slot0"] = wrong
         with pytest.raises(installer.InstallError, match="engsys-vm-slot0 does not match"):
-            installer.ensure_accounts(50000, "engsys-vm", 990)
+            installer.check_identities(50000, "engsys-vm")
+
+
+def test_check_identities_rejects_an_account_when_the_group_is_missing(accounts):
+    accounts.group = None
+    with pytest.raises(installer.InstallError, match="slot0 does not match"):
+        installer.check_identities(50000, "engsys-vm")
+    accounts.users = {}
+    assert installer.check_identities(50000, "engsys-vm") == list(range(16))
+
+
+def test_create_identities_adds_the_group_and_missing_accounts(accounts, monkeypatch):
+    calls = []
+    monkeypatch.setattr(installer, "command", lambda *args, **kw: calls.append((args, kw)))
+    assert installer.create_identities(50000, "engsys-vm", []) == 990
+    assert calls == []
+    accounts.group = None
+
+    def command(*args, **kw):
+        calls.append((args, kw))
+        if args[0] == "groupadd":
+            accounts.group = grp.struct_group(("engsys-vm", "x", 991, []))
+
+    monkeypatch.setattr(installer, "command", command)
+    assert installer.create_identities(50000, "engsys-vm", [1, 15]) == 991
+    assert calls == [
+        (("groupadd", "--system", "engsys-vm"), {"sudo": True}),
+        (
+            (
+                "useradd",
+                "--system",
+                "--uid",
+                "50001",
+                "--gid",
+                "engsys-vm",
+                "--home-dir",
+                "/nonexistent",
+                "--no-create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                "engsys-vm-slot1",
+            ),
+            {"sudo": True},
+        ),
+        ((*calls[2][0][:-1], "engsys-vm-slot15"), {"sudo": True}),
+    ]
+    assert calls[2][0][3] == "50015"
+
+
+def test_disable_stops_both_units_and_unloads_the_network(monkeypatch, commands, tmp_path):
+    monkeypatch.setattr(installer, "PROGRAM", tmp_path / "engsys-vm.pyz")
+    installer.disable()
+    assert commands == [
+        ("systemctl", "disable", "--now", "engsys-vm.service", "engsys-vm-network.service")
+    ]
+    (tmp_path / "engsys-vm.pyz").write_bytes(b"")
+    installer.disable()
+    assert commands[-1] == ("python3", "-I", str(tmp_path / "engsys-vm.pyz"), "network", "unload")
+
+
+def test_installed_settings_and_controller_state(monkeypatch):
+    monkeypatch.setattr(installer, "command", lambda *a, **kw: "ENGSYS_VM_SUBNET=10.1.0.0/24\n")
+    assert installer.installed_settings() == {"ENGSYS_VM_SUBNET": "10.1.0.0/24"}
+
+    def missing(*args, **kw):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(installer, "command", missing)
+    assert installer.installed_settings() == {}
+    for state, active in (
+        ("active", True),
+        ("reloading", True),
+        ("activating", True),
+        ("inactive", False),
+        ("failed", False),
+    ):
+        monkeypatch.setattr(installer, "command", lambda *a, state=state, **kw: state + "\n")
+        assert installer.controller_active() is active
 
 
 @pytest.fixture
 def host(monkeypatch, tmp_path, commands):
     published = {}
+    state = SimpleNamespace(
+        active=False, previous={}, missing=[3], published=published, commands=commands
+    )
     monkeypatch.setattr(
         installer,
         "publish",
-        lambda source, target, mode="0644", group="root": published.update(
-            {str(target): (source.read_bytes(), mode)}
+        lambda source, target, mode="0644", group="root": (
+            commands.append(("publish", str(target))),
+            published.update({str(target): (source.read_bytes(), mode)}),
         ),
     )
     monkeypatch.setattr(installer, "root_text", lambda path: vm_network.HOST_INCLUDE + "\n")
@@ -289,28 +376,39 @@ def host(monkeypatch, tmp_path, commands):
     )
     monkeypatch.setattr(installer, "check_tools", lambda: None)
     monkeypatch.setattr(installer, "check_kvm_owner", lambda group: None)
-    monkeypatch.setattr(installer, "ensure_group", lambda name: 990)
-    monkeypatch.setattr(installer, "ensure_accounts", lambda base, group, gid: None)
+    monkeypatch.setattr(installer, "check_identities", lambda base, group: state.missing)
+    monkeypatch.setattr(
+        installer,
+        "create_identities",
+        lambda base, group, missing: commands.append(("identities", tuple(missing))) or 990,
+    )
     monkeypatch.setattr(installer, "verify_kvm", lambda gid: None)
-    return SimpleNamespace(published=published, commands=commands)
+    monkeypatch.setattr(installer, "controller_active", lambda: state.active)
+    monkeypatch.setattr(installer, "installed_settings", lambda: state.previous)
+    monkeypatch.setattr(installer, "disable", lambda: commands.append(("disable",)))
+    image = tmp_path / "vm" / "base.qcow2"
+    state.values = VALUES | {"ENGSYS_VM_IMAGE": str(image)}
+    state.image = image
+    return state
 
 
 def test_install_dry_run_validates_and_reports_only(host, capsys):
-    installer.install(VALUES, apply=False, source=SOURCE)
+    installer.install(host.values, apply=False, source=SOURCE)
     out = capsys.readouterr().out
-    assert "engsys-vm-network.service and engsys-vm.service (enabled)" in out
+    assert "engsys-vm-network.service and engsys-vm.service" in out
     assert "engsys-vm-slot0..engsys-vm-slot15 from UID 50000" in out
     assert host.commands == [] and host.published == {}
-    installer.install(VALUES | {"ENGSYS_VM_ENABLED": "false"}, apply=False, source=SOURCE)
-    assert "(installed, not enabled)" in capsys.readouterr().out
+    installer.install(host.values | {"ENGSYS_VM_ENABLED": "false"}, apply=False, source=SOURCE)
+    assert "ENGSYS_VM_ENABLED=false: stop and disable" in capsys.readouterr().out
+    assert host.commands == []
     with pytest.raises(installer.InstallError, match="ENGSYS_METRICS_TEXTFILE_DIR"):
         installer.install(
-            VALUES | {"ENGSYS_METRICS_TEXTFILE_DIR": "relative"}, apply=False, source=SOURCE
+            host.values | {"ENGSYS_METRICS_TEXTFILE_DIR": "relative"}, apply=False, source=SOURCE
         )
 
 
-def test_install_publishes_files_and_starts_the_controller(host, capsys, monkeypatch):
-    installer.install(VALUES, apply=True, source=SOURCE)
+def test_install_publishes_files_and_starts_the_controller(host):
+    installer.install(host.values, apply=True, source=SOURCE)
     assert set(host.published) == {
         "/usr/local/lib/engsys/vm/engsys-vm.pyz",
         "/etc/engsys/vm/settings.env",
@@ -319,59 +417,85 @@ def test_install_publishes_files_and_starts_the_controller(host, capsys, monkeyp
         "/etc/systemd/system/engsys-vm.service",
     }
     assert host.published["/etc/engsys/vm/settings.env"] == (
-        installer.vm_settings(VALUES).encode(),
+        installer.render(installer.vm_settings(host.values)).encode(),
         "0600",
     )
     assert host.published["/usr/local/lib/engsys/vm/engsys-vm.pyz"][0] == installer.zipapp(SOURCE)
-    assert host.commands == [
+    calls = [call for call in host.commands if call[0] != "publish"]
+    assert calls == [
+        ("test", "-f", "/etc/engsys/vm/app.pem"),
+        ("identities", (3,)),
         ("install", "-d", "-m", "0700", "-o", "root", "-g", "root", "/etc/engsys/vm"),
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/usr/local/lib/engsys"),
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/usr/local/lib/engsys/vm"),
-        ("install", "-d", "-m", "0750", "-o", "root", "-g", "engsys-vm", "/srv/engsys/vm"),
+        ("install", "-d", "-m", "0750", "-o", "root", "-g", "engsys-vm", str(host.image.parent)),
         ("udevadm", "control", "--reload"),
         ("udevadm", "trigger", "--sysname-match=kvm", "--settle"),
         ("systemctl", "daemon-reload"),
         ("systemctl", "enable", "--now", "engsys-vm-network.service"),
         ("systemctl", "reload", "engsys-vm-network.service"),
         ("systemctl", "enable", "engsys-vm.service"),
-        ("systemctl", "show", "-p", "ActiveState", "--value", "engsys-vm.service"),
         ("systemctl", "start", "engsys-vm.service"),
     ]
 
 
-def test_install_reloads_a_running_controller_and_says_how_to_restart(host, capsys, monkeypatch):
-    calls = host.commands
-
-    def command(*args, **kw):
-        calls.append(args)
-        return "active\n" if args[:2] == ("systemctl", "show") else ""
-
-    monkeypatch.setattr(installer, "command", command)
-    installer.install(VALUES, apply=True, source=SOURCE)
-    assert calls[-1] == ("systemctl", "reload", "engsys-vm.service")
-    assert "sudo systemctl restart engsys-vm.service` when no VM job is running" in (
-        capsys.readouterr().out
-    )
+def test_install_leaves_an_existing_image_directory_alone(host):
+    host.image.parent.mkdir()
+    installer.install(host.values, apply=True, source=SOURCE)
+    assert not [call for call in host.commands if str(host.image.parent) in call]
 
 
-def test_install_disables_the_controller_when_vms_are_off(host, capsys):
-    installer.install(VALUES | {"ENGSYS_VM_ENABLED": "false"}, apply=True, source=SOURCE)
-    assert host.commands[-1] == (
-        "systemctl",
-        "disable",
-        "--now",
-        "engsys-vm.service",
-        "engsys-vm-network.service",
-    )
-    assert ("systemctl", "enable", "--now", "engsys-vm-network.service") not in host.commands
+def test_install_reloads_a_running_controller_when_nothing_needs_a_restart(host, capsys):
+    host.active = True
+    host.previous = installer.vm_settings(host.values) | {"ENGSYS_VM_MAX": "1"}
+    installer.install(host.values, apply=True, source=SOURCE)
+    assert host.commands[-1] == ("systemctl", "reload", "engsys-vm.service")
+    assert ("systemctl", "stop", "engsys-vm.service") not in host.commands
+    assert "rerun with --restart" in capsys.readouterr().out
+
+
+def test_install_refuses_restart_only_changes_while_vms_may_run(host):
+    host.active = True
+    host.previous = installer.vm_settings(host.values) | {
+        "ENGSYS_VM_DNS_RESOLVERS": "192.0.2.54",
+        "ENGSYS_VM_ORGANIZATION": "old-org",
+    }
+    with pytest.raises(
+        installer.InstallError,
+        match="Changing ENGSYS_VM_DNS_RESOLVERS, ENGSYS_VM_ORGANIZATION needs a restart",
+    ):
+        installer.install(host.values, apply=True, source=SOURCE)
+    assert host.published == {}
+    assert ("identities", (3,)) not in host.commands
+
+
+def test_install_restart_stops_the_controller_before_publishing(host):
+    host.active = True
+    host.previous = installer.vm_settings(host.values) | {"ENGSYS_VM_SUBNET": "10.9.0.0/24"}
+    installer.install(host.values, apply=True, source=SOURCE, restart=True)
+    stop = host.commands.index(("systemctl", "stop", "engsys-vm.service"))
+    first = next(i for i, call in enumerate(host.commands) if call[0] == "publish")
+    assert stop < first
+    assert host.commands[-1] == ("systemctl", "start", "engsys-vm.service")
+
+
+def test_install_first_run_ignores_missing_previous_settings(host):
+    host.active = True
+    installer.install(host.values, apply=True, source=SOURCE)
+    assert host.commands[-1] == ("systemctl", "reload", "engsys-vm.service")
+
+
+def test_install_disables_the_pool_when_vms_are_off(host, capsys):
+    installer.install({"ENGSYS_VM_ENABLED": "false"}, apply=True, source=SOURCE)
+    assert host.commands == [("disable",)]
     assert "ends any running VM job" in capsys.readouterr().out
 
 
 def test_install_requires_the_host_firewall_include(host, monkeypatch):
     monkeypatch.setattr(installer, "root_text", lambda path: "flush ruleset\n")
     with pytest.raises(installer.InstallError, match="Add this top-level line"):
-        installer.install(VALUES, apply=True, source=SOURCE)
-    assert host.published == {}
+        installer.install(host.values, apply=True, source=SOURCE)
+    assert host.published == {} and host.commands == []
 
 
 def test_main_reports_failures(tmp_path, monkeypatch, capsys):
@@ -382,12 +506,15 @@ def test_main_reports_failures(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(installer, "require_ubuntu", lambda *v: None)
     seen = []
     monkeypatch.setattr(
-        installer, "install", lambda values, apply, source: seen.append((apply, source))
+        installer,
+        "install",
+        lambda values, apply, source, restart: seen.append((apply, source, restart)),
     )
     assert installer.main(["--env-file", str(env), "--apply"]) == 0, capsys.readouterr().err
-    assert seen == [(True, SOURCE)]
+    assert installer.main(["--env-file", str(env), "--apply", "--restart"]) == 0
+    assert seen == [(True, SOURCE, False), (True, SOURCE, True)]
 
-    def fail(values, apply, source):
+    def fail(values, apply, source, restart):
         raise installer.InstallError("Set ENGSYS_VM_GROUP")
 
     monkeypatch.setattr(installer, "install", fail)

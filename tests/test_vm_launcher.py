@@ -40,8 +40,22 @@ def slots(uid):
     raise KeyError(uid)
 
 
-def parse(values=VALUES, users=slots, groups=lambda name: group(), everyone=list):
-    return vl.parse(values, users=users, groups=groups, everyone=everyone)
+def parse(values=VALUES, users=slots, groups=lambda name: group(), everyone=list, memberships=None):
+    return vl.parse(
+        values,
+        users=users,
+        groups=groups,
+        everyone=everyone,
+        memberships=memberships or (lambda name, gid: [gid]),
+    )
+
+
+def test_parse_requires_slot_accounts_without_other_groups():
+    seen = []
+    assert parse(memberships=lambda name, gid: seen.append(name) or [gid, gid]).gid == 990
+    assert seen == [vl.account(slot) for slot in range(16)]
+    with pytest.raises(ValueError, match="engsys-vm-slot0 must belong to engsys-vm alone"):
+        parse(memberships=lambda name, gid: [gid, 27])
 
 
 def test_parse_reads_the_launcher_settings():

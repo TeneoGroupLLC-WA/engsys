@@ -569,3 +569,18 @@ def test_load_keeps_a_matching_bridge_address_so_guests_keep_their_gateway(tmp_p
     shell = Shell(replies)
     net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
     assert (net.IP, "address", "flush", "dev", net.BRIDGE) in shell.calls
+
+
+def test_load_stages_the_persistent_copy_before_changing_the_host(tmp_path, network):
+    persist = tmp_path / "etc" / "network.nft"
+    persist.parent.mkdir()
+    persist.write_text("old")
+    staged = []
+    replies = tables() | routes() | {(net.IPTABLES,): (1, "")}
+    replies[(net.NFT, "--check")] = lambda args: (
+        staged.append(persist.with_name("network.nft.new").read_text()) or (0, "")
+    )
+    replies[(net.NFT, "--file")] = (1, "", "boom")
+    with pytest.raises(net.NetworkError):
+        net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state", persist)
+    assert staged == [net.rules(network)] and persist.read_text() == "old"

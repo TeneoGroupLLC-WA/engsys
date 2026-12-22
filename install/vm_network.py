@@ -342,6 +342,10 @@ def load_unlocked(
     text = state / "network.nft"
     pending = state / "network.nft.new"
     pending.write_text(rules(network), encoding="ascii")
+    # Stage every file before changing the host, so a full disk fails first.
+    copy = None if persist is None else persist.with_name(persist.name + ".new")
+    if copy is not None:
+        copy.write_text(rules(network), encoding="ascii")
     # Validate the rules before changing anything on the host.
     require(run, NFT, "--check", "--file", str(pending))
     if not link_exists(run, BRIDGE):
@@ -363,9 +367,7 @@ def load_unlocked(
     digest = table_digest(run)
     staged = state / "network.sha256.new"
     staged.write_text(digest + "\n", encoding="ascii")
-    if persist is not None:
-        copy = persist.with_name(persist.name + ".new")
-        copy.write_text(rules(network), encoding="ascii")
+    if copy is not None and persist is not None:
         copy.replace(persist)
     pending.replace(text)
     staged.replace(state / "network.sha256")

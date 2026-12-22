@@ -69,14 +69,8 @@ class LaunchSettings:
         return self.uid_base + slot
 
 
-def parse(
-    values: dict[str, str],
-    *,
-    users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
-    groups: Callable[[str], grp.struct_group] = grp.getgrnam,
-    everyone: Callable[[], list[pwd.struct_passwd]] = pwd.getpwall,
-) -> LaunchSettings:
-    """Read the launcher settings and check the reserved UIDs and group."""
+def check_values(values: dict[str, str]) -> tuple[int, str, int, Path]:
+    """Check the launcher values alone: UID base, group, vCPUs, and image path."""
     uid_text = values.get("ENGSYS_VM_UID_BASE", "")
     group = values.get("ENGSYS_VM_GROUP", "")
     vcpus_text = values.get("ENGSYS_VM_VCPUS", "4")
@@ -92,6 +86,19 @@ def parse(
         raise ValueError("Set ENGSYS_VM_IMAGE to an absolute path outside home directories.")
     if uid_base + vm_network.MAX_SLOTS > 60000:
         raise ValueError("ENGSYS_VM_UID_BASE leaves no room for the VM slot UIDs.")
+    return uid_base, group, int(vcpus_text), image
+
+
+def parse(
+    values: dict[str, str],
+    *,
+    users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
+    groups: Callable[[str], grp.struct_group] = grp.getgrnam,
+    everyone: Callable[[], list[pwd.struct_passwd]] = pwd.getpwall,
+    memberships: Callable[[str, int], list[int]] = os.getgrouplist,
+) -> LaunchSettings:
+    """Read the launcher settings and check the reserved UIDs and group."""
+    uid_base, group, vcpus, image = check_values(values)
     for slot in range(vm_network.MAX_SLOTS):
         # systemd needs an account to run a unit under a UID.
         try:
@@ -115,11 +122,15 @@ def parse(
         raise ValueError(
             f"Only VM slot accounts may belong to {group}: {', '.join(sorted(strangers))}."
         )
+    # QEMU runs with each account's supplementary groups, so allow none.
+    for slot in range(vm_network.MAX_SLOTS):
+        if set(memberships(account(slot), entry.gr_gid)) != {entry.gr_gid}:
+            raise ValueError(f"The account {account(slot)} must belong to {group} alone.")
     return LaunchSettings(
         uid_base=uid_base,
         gid=entry.gr_gid,
         group=group,
-        vcpus=int(vcpus_text),
+        vcpus=vcpus,
         image=image,
         network=vm_network.parse(values),
     )
