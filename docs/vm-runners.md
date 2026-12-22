@@ -25,6 +25,8 @@ VM runners register at organization level, because only an organization can have
    - adopts a registration whose name matches a slot that was saved before its runner ID was known, and tears down such a slot when GitHub has no matching registration;
    - removes this host's other VM registrations in GitHub, but only after every slot without a record is stopped.
 
+   The controller reads at most 1,000 entries from each GitHub list, such as the organization's runners or a repository's queued runs.
+
    Teardown stops the VM before it removes the registration, and records each step, so a failure retries only the step that failed. When the operator stops the controller, it stops every VM first and then removes the registrations. A VM that the stop timeout interrupts is cleaned up at the next start.
 
 The controller never reads job output from a guest disk. Job logs and results go to GitHub through the runner's own connection. A VM job's results carry the same trust as a job on a GitHub-hosted runner: the repository's code produced them, which for a pull request is unreviewed.

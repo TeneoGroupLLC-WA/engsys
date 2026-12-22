@@ -55,7 +55,8 @@ REPOSITORY = re.compile(r"[A-Za-z0-9._-]{1,100}")
 LABEL = re.compile(r"engsys-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?")
 GROUP = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
-HOST_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,18}[a-z0-9])?")
+# Keeps runner names short: engsys-vm-, 12, _, 2 digits, -, 8 hex is at most 34 characters.
+HOST_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,10}[a-z0-9])?")
 NUMBER = re.compile(r"(?:0|[1-9][0-9]{0,12})")
 DEFAULTS = {
     "ENGSYS_VM_MAX": "2",
@@ -137,7 +138,7 @@ class Settings:
 
 def default_host_id() -> str:
     name = re.sub(r"[^a-z0-9-]+", "-", socket.gethostname().split(".")[0].lower())
-    return name.strip("-")[:20].strip("-")
+    return name.strip("-")[:12].strip("-")
 
 
 def bounded(values: dict[str, str], key: str, low: int, high: int) -> int:
@@ -183,7 +184,7 @@ def parse(values: dict[str, str]) -> Settings:
         paths[key] = path
     host_id = values.get("ENGSYS_VM_HOST_ID") or default_host_id()
     if not HOST_ID.fullmatch(host_id):
-        raise SettingsError("Set ENGSYS_VM_HOST_ID to 1-20 lowercase letters, digits, or hyphens.")
+        raise SettingsError("Set ENGSYS_VM_HOST_ID to 1-12 lowercase letters, digits, or hyphens.")
     idle = bounded(values, "ENGSYS_VM_IDLE_MIN", 1, 120)
     lifetime = bounded(values, "ENGSYS_VM_MAX_LIFETIME_MIN", 2, 1440)
     if lifetime <= idle:
@@ -531,7 +532,7 @@ def read_limit(path: Path, now: float, stale_after: float) -> int | None:
         published = json.loads(path.read_text(encoding="utf-8"))
         generated = float(published["generated"])
         limit = published["limits"][POOL]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
     if type(limit) is not int or limit < 0 or not 0 <= now - generated <= stale_after:
         return None
@@ -677,9 +678,18 @@ class Controller:
                 slot.removed_at, changed = now, True
             age = now - slot.started
             reason = None
+            try:
+                active = slot.stopped or self.launcher.active(index)
+            except (OSError, subprocess.SubprocessError) as error:
+                # Check the other slots; this one is checked again next pass, but the
+                # lifetime cap still applies.
+                self.log(f"VM status for slot {index} is unavailable: {error}")
+                if age >= slot.lifetime_sec:
+                    self.teardown(index, "lifetime")
+                continue
             if slot.stopped:
                 reason = "retry"
-            elif not self.launcher.active(index):
+            elif not active:
                 reason = "exited"
             elif age >= slot.lifetime_sec:
                 reason = "lifetime"
@@ -756,7 +766,7 @@ class Controller:
             runner, config = self.github.register(name)
         except ApiError as error:
             Counters.bump(self.counters.starts, "register")
-            if error.status is None:
+            if error.status is None or error.status >= 500:
                 # GitHub may have created the runner. Keep the record so reconciliation
                 # can find and remove it.
                 self.log(f"Runner registration outcome is unknown: {error}")
@@ -768,7 +778,9 @@ class Controller:
         self.slots[index].runner = runner
         self.save()
         # Registration can be slow: check the stop request and a fresh limit before booting.
-        reason = "stopping" if self.stopping else self.admit(self.clock(), exclude=index)
+        reason = self.admit(self.clock(), exclude=index)
+        if self.stopping:
+            reason = "stopping"
         if reason:
             Counters.bump(self.counters.deferrals, reason)
             self.teardown(index, "cancelled")
@@ -851,6 +863,12 @@ class Controller:
         """Tear down every VM when the operator stops the pool: local VMs first, so a
         stop timeout cannot leave a VM running while registrations are removed."""
         self.sweep()
+        if any(slot.runner is None for slot in self.slots.values()):
+            # Find registrations whose creation was not confirmed, so they are removed too.
+            try:
+                self.reconcile()
+            except ApiError as error:
+                self.log(f"Reconciliation failed: {error}")
         for index in sorted(self.slots):
             try:
                 self.halt(index)

@@ -65,11 +65,11 @@ def test_host_id_defaults_to_the_short_host_name(monkeypatch):
     monkeypatch.setattr(vm.socket, "gethostname", lambda: "CI_Box-07.example.test")
     assert vm.parse(values).host_id == "ci-box-07"
     monkeypatch.setattr(vm.socket, "gethostname", lambda: "-" + "a" * 30)
-    assert vm.parse(values).host_id == "a" * 20
+    assert vm.parse(values).host_id == "a" * 12
     monkeypatch.setattr(vm.socket, "gethostname", lambda: "___")
-    with pytest.raises(vm.SettingsError, match="ENGSYS_VM_HOST_ID to 1-20"):
+    with pytest.raises(vm.SettingsError, match="ENGSYS_VM_HOST_ID to 1-12"):
         vm.parse(values)
-    for bad in ("Host", "a" * 21, "-a", "a-"):
+    for bad in ("Host", "a" * 13, "-a", "a-", "a_b"):
         with pytest.raises(vm.SettingsError, match="ENGSYS_VM_HOST_ID"):
             vm.parse(VALUES | {"ENGSYS_VM_HOST_ID": bad})
 
@@ -674,6 +674,10 @@ def test_admission_fails_closed_without_a_fresh_limit(make):
     for text in ("", "{}", '{"generated": 1, "limits": {}}', '{"generated": "x", "limits": 1}'):
         controller.limits.write_text(text)
         assert controller.admit(START) == "signal"
+    controller.limits.write_text('{"generated": 1e400, "limits": {"vm": 1}}')
+    assert controller.admit(START) == "signal"
+    controller.limits.write_text('{"generated": ' + "9" * 400 + ', "limits": {"vm": 1}}')
+    assert controller.admit(START) == "signal"
     for limit in (-1, 1.5, "1", None, True):
         publish(controller.limits, limit, START)
         assert controller.admit(START) == "signal"
@@ -1354,3 +1358,77 @@ def test_a_second_sigterm_does_not_interrupt_shutdown(loop):
 
     loop.go(sleep)
     assert loop.clients[0].removed == [7]
+
+
+def test_observe_skips_a_slot_whose_vm_status_is_unavailable(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6)
+    launcher.running.discard(1)
+
+    def active(index):
+        if index == 0:
+            raise OSError("unit query failed")
+        return index in launcher.running
+
+    launcher.active = active
+    controller.observe(START + 1)
+    assert list(controller.slots) == [0]
+    assert logs[0] == "VM status for slot 0 is unavailable: unit query failed"
+
+
+def test_a_failing_status_probe_still_enforces_the_lifetime(make):
+    controller, github, launcher, _ = make()
+    running(controller, launcher, 0, 5, lifetime_sec=100)
+
+    def active(index):
+        raise OSError("unit query failed")
+
+    launcher.active = active
+    controller.observe(START + 99)
+    assert list(controller.slots) == [0]
+    controller.observe(START + 100)
+    assert controller.slots == {} and github.removed == [5]
+    assert controller.counters.teardowns == {"lifetime": 1}
+
+
+def test_a_server_error_during_registration_keeps_the_pending_slot(make):
+    controller, github, _, logs = make()
+
+    def fail(name):
+        raise vm.ApiError("bad gateway", 502)
+
+    github.register = fail
+    assert controller.start() is False
+    assert controller.slots[0].runner is None
+    assert logs == ["Runner registration outcome is unknown: bad gateway"]
+
+
+def test_a_stop_during_admission_checks_cancels_the_boot(make):
+    controller, github, launcher, _ = make()
+    original = controller.memory
+    calls = []
+
+    def memory():
+        calls.append(1)
+        if len(calls) == 2:
+            controller.stopping = True
+        return original()
+
+    controller.memory = memory
+    assert controller.start() is False
+    assert launcher.started == [] and github.removed == [101]
+    assert controller.counters.deferrals == {"stopping": 1}
+
+
+def test_shutdown_finds_and_removes_unconfirmed_registrations(make):
+    controller, github, launcher, logs = make()
+    controller.slots[0] = slot(None)
+    github.remote = {41: "engsys-vm-host-a_0-aa"}
+    controller.shutdown()
+    assert controller.slots == {} and github.removed == [41]
+    controller.slots[0] = slot(None)
+    github.fail = {"runners"}
+    controller.shutdown()
+    assert "Reconciliation failed: list down" in logs
+    assert controller.slots == {}
