@@ -1,0 +1,1434 @@
+import base64
+import hashlib
+import io
+import json
+import os
+import signal
+import subprocess
+import urllib.error
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from install import vm_controller as vm
+
+DIGEST = "ab" * 32
+VALUES = {
+    "ENGSYS_VM_ORGANIZATION": "example-org",
+    "ENGSYS_VM_REPOSITORIES": "example-org/app, tool,App",
+    "ENGSYS_VM_LABEL": "engsys-vm",
+    "ENGSYS_VM_RUNNER_GROUP": "engsys vm pool",
+    "ENGSYS_VM_IMAGE": "/srv/example-ci/vm/base.qcow2",
+    "ENGSYS_VM_IMAGE_SHA256": DIGEST,
+    "ENGSYS_GITHUB_APP_ID": "12345",
+    "ENGSYS_GITHUB_APP_KEY_FILE": "/etc/engsys/vm/app.pem",
+    "ENGSYS_VM_HOST_ID": "host-a",
+}
+GIB = 1 << 30
+MIB = 1 << 20
+
+
+@pytest.fixture
+def settings():
+    return vm.parse(VALUES)
+
+
+def test_parse_reads_required_values_and_defaults(settings):
+    assert settings == vm.Settings(
+        organization="example-org",
+        repositories=("app", "tool"),
+        label="engsys-vm",
+        runner_group="engsys vm pool",
+        image=Path("/srv/example-ci/vm/base.qcow2"),
+        image_sha256=DIGEST,
+        app_id="12345",
+        app_key=Path("/etc/engsys/vm/app.pem"),
+        maximum=2,
+        memory_mib=8192,
+        disk_gib=40,
+        reserve_mib=6144,
+        poll_sec=15,
+        idle_sec=600,
+        lifetime_sec=21600,
+        free_bytes=8589934592,
+        sample_sec=5,
+        host_id="host-a",
+    )
+    assert settings.prefix == "engsys-vm-host-a_"
+    assert not "engsys-vm-host-a-west_0-aa".startswith(settings.prefix)
+
+
+def test_host_id_defaults_to_the_short_host_name(monkeypatch):
+    values = {k: v for k, v in VALUES.items() if k != "ENGSYS_VM_HOST_ID"}
+    monkeypatch.setattr(vm.socket, "gethostname", lambda: "CI_Box-07.example.test")
+    assert vm.parse(values).host_id == "ci-box-07"
+    monkeypatch.setattr(vm.socket, "gethostname", lambda: "-" + "a" * 30)
+    assert vm.parse(values).host_id == "a" * 12
+    monkeypatch.setattr(vm.socket, "gethostname", lambda: "___")
+    with pytest.raises(vm.SettingsError, match="ENGSYS_VM_HOST_ID to 1-12"):
+        vm.parse(values)
+    for bad in ("Host", "a" * 13, "-a", "a-", "a_b"):
+        with pytest.raises(vm.SettingsError, match="ENGSYS_VM_HOST_ID"):
+            vm.parse(VALUES | {"ENGSYS_VM_HOST_ID": bad})
+
+
+def test_check_host_requires_the_pool_to_fit_in_memory(settings):
+    need = (2 * 8192 + 6144) * MIB
+    vm.check_host(settings, need)
+    with pytest.raises(vm.SettingsError, match="exceeds memory"):
+        vm.check_host(settings, need - 1)
+
+
+def test_parse_accepts_launcher_keys_and_ignores_other_settings():
+    extra = {key: "x" for key in vm.LAUNCHER_KEYS} | {"ENGSYS_RUNNER_SLOTS": "4"}
+    assert vm.parse(VALUES | extra).maximum == 2
+
+
+@pytest.mark.parametrize("key", vm.REQUIRED)
+def test_parse_requires_each_value(key):
+    with pytest.raises(vm.SettingsError, match=f"Set {key}."):
+        vm.parse(VALUES | {key: ""})
+    with pytest.raises(vm.SettingsError, match=f"Set {key}."):
+        vm.parse({k: v for k, v in VALUES.items() if k != key})
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        ({"ENGSYS_VM_SPEED": "1"}, "Unknown VM setting ENGSYS_VM_SPEED"),
+        ({"ENGSYS_VM_ORGANIZATION": "-bad"}, "organization name"),
+        ({"ENGSYS_VM_REPOSITORIES": "other/app"}, "other/app is outside"),
+        ({"ENGSYS_VM_REPOSITORIES": "app,.."}, "repository names"),
+        ({"ENGSYS_VM_REPOSITORIES": "app,"}, "repository names"),
+        ({"ENGSYS_VM_REPOSITORIES": "a b"}, "repository names"),
+        ({"ENGSYS_VM_LABEL": "vm"}, "ENGSYS_VM_LABEL has an invalid value"),
+        ({"ENGSYS_VM_RUNNER_GROUP": " pool"}, "ENGSYS_VM_RUNNER_GROUP has"),
+        ({"ENGSYS_VM_IMAGE_SHA256": "AB" * 32}, "ENGSYS_VM_IMAGE_SHA256 has"),
+        ({"ENGSYS_GITHUB_APP_ID": "0"}, "ENGSYS_GITHUB_APP_ID has"),
+        ({"ENGSYS_VM_IMAGE": "vm/base.qcow2"}, "Set ENGSYS_VM_IMAGE to an absolute path"),
+        ({"ENGSYS_GITHUB_APP_KEY_FILE": "/etc/../app.pem"}, "KEY_FILE to an absolute"),
+        ({"ENGSYS_VM_IDLE_MIN": "30", "ENGSYS_VM_MAX_LIFETIME_MIN": "30"}, "above"),
+    ],
+)
+def test_parse_rejects_invalid_values(change, message):
+    with pytest.raises(vm.SettingsError, match=message):
+        vm.parse(VALUES | change)
+
+
+@pytest.mark.parametrize(
+    "key,low,high,field,scale",
+    [
+        ("ENGSYS_VM_MAX", 1, 16, "maximum", 1),
+        ("ENGSYS_VM_MEMORY_MIB", 1024, 262144, "memory_mib", 1),
+        ("ENGSYS_VM_DISK_GIB", 8, 2048, "disk_gib", 1),
+        ("ENGSYS_VM_HOST_RESERVE_MIB", 0, 262144, "reserve_mib", 1),
+        ("ENGSYS_VM_POLL_SEC", 5, 300, "poll_sec", 1),
+        ("ENGSYS_VM_IDLE_MIN", 1, 120, "idle_sec", 60),
+        ("ENGSYS_FREE_BYTES", 1, 10**12, "free_bytes", 1),
+        ("ENGSYS_PRESSURE_SAMPLE_SEC", 1, 60, "sample_sec", 1),
+    ],
+)
+def test_parse_bounds_each_number(key, low, high, field, scale):
+    base = VALUES | {"ENGSYS_VM_MAX_LIFETIME_MIN": "1440"}
+    for value in (low, high):
+        assert getattr(vm.parse(base | {key: str(value)}), field) == value * scale
+    for value in (str(low - 1), str(high + 1), "01", "1.5", ""):
+        with pytest.raises(vm.SettingsError, match=f"Set {key} to a whole number from {low}"):
+            vm.parse(base | {key: value})
+
+
+def test_parse_bounds_the_lifetime():
+    assert vm.parse(VALUES | {"ENGSYS_VM_MAX_LIFETIME_MIN": "1440"}).lifetime_sec == 86400
+    assert vm.parse(VALUES | {"ENGSYS_VM_IDLE_MIN": "1", "ENGSYS_VM_MAX_LIFETIME_MIN": "2"})
+    for value in ("1", "1441"):
+        with pytest.raises(vm.SettingsError, match="LIFETIME_MIN to a whole number from 2 to"):
+            vm.parse(VALUES | {"ENGSYS_VM_MAX_LIFETIME_MIN": value})
+
+
+def test_read_env_reads_assignments_and_skips_comments(tmp_path):
+    path = tmp_path / "settings.env"
+    path.write_text("# note\n\n ENGSYS_VM_MAX=3 \nENGSYS_VM_LABEL=a=b\n")
+    assert vm.read_env(path) == {"ENGSYS_VM_MAX": "3", "ENGSYS_VM_LABEL": "a=b"}
+
+
+@pytest.mark.parametrize("text", ["ENGSYS_VM_MAX\n", "OTHER=1\n", "ENGSYS_A=1\nENGSYS_A=2\n"])
+def test_read_env_rejects_invalid_lines(tmp_path, text):
+    path = tmp_path / "settings.env"
+    path.write_text(text)
+    with pytest.raises(vm.SettingsError, match="invalid line"):
+        vm.read_env(path)
+
+
+def test_sign_rs256_uses_openssl_with_the_key(monkeypatch):
+    calls = []
+
+    def fake(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, b"signature", b"")
+
+    monkeypatch.setattr(vm.subprocess, "run", fake)
+    assert vm.sign_rs256(Path("/k.pem"), b"data") == b"signature"
+    assert calls == [
+        (
+            ["/usr/bin/openssl", "dgst", "-sha256", "-sign", "/k.pem"],
+            {"input": b"data", "capture_output": True, "timeout": 20, "check": False},
+        )
+    ]
+
+
+@pytest.mark.parametrize("code,output", [(1, b"signature"), (0, b"")])
+def test_sign_rs256_reports_failure(monkeypatch, code, output):
+    monkeypatch.setattr(
+        vm.subprocess, "run", lambda args, **k: subprocess.CompletedProcess(args, code, output)
+    )
+    with pytest.raises(vm.ApiError, match="could not sign"):
+        vm.sign_rs256(Path("/k.pem"), b"data")
+
+
+def test_parse_time_reads_github_timestamps():
+    assert vm.parse_time("2026-12-22T00:00:10Z") == 1797897610.0
+
+
+def decode(part):
+    return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+
+class Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class Opener:
+    def __init__(self, replies):
+        self.replies = replies
+        self.requests = []
+
+    def __call__(self, request, timeout):
+        assert timeout == 20
+        self.requests.append(request)
+        reply = self.replies[(request.get_method(), request.full_url)]
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, list):
+            reply = reply.pop(0)
+        return Response(reply if isinstance(reply, bytes) else json.dumps(reply).encode())
+
+
+def http_error(code):
+    return urllib.error.HTTPError("https://api.github.com/x", code, "error", {}, None)
+
+
+TOKEN = {"token": "installation-token", "expires_at": "2026-12-22T01:00:00Z"}
+START = vm.parse_time("2026-12-22T00:00:00Z")
+
+
+def client(settings, replies, now=START):
+    opener = Opener(
+        {
+            ("GET", "https://api.github.com/orgs/example-org/installation"): {"id": 77},
+            ("POST", "https://api.github.com/app/installations/77/access_tokens"): TOKEN,
+        }
+        | replies
+    )
+    signed = []
+
+    def sign(key, data):
+        signed.append((key, data))
+        return b"sig"
+
+    clock = [now]
+    github = vm.GitHub(settings, opener=opener, sign=sign, clock=lambda: clock[0])
+    return github, opener, signed, clock
+
+
+def test_jwt_is_signed_by_the_app_key(settings):
+    github, _, signed, _ = client(settings, {})
+    header, body, signature = github.jwt().split(".")
+    assert decode(header) == {"alg": "RS256", "typ": "JWT"}
+    assert decode(body) == {"iat": int(START) - 60, "exp": int(START) + 540, "iss": "12345"}
+    assert signature == base64.urlsafe_b64encode(b"sig").rstrip(b"=").decode()
+    assert signed == [(settings.app_key, f"{header}.{body}".encode())]
+
+
+def test_requests_use_an_installation_token_until_it_nears_expiry(settings):
+    url = "https://api.github.com/orgs/example-org/actions/runners/5"
+    github, opener, signed, clock = client(settings, {("GET", url): {"busy": True}})
+    assert github.busy(5) is True
+    clock[0] = vm.parse_time(TOKEN["expires_at"]) - 301
+    assert github.busy(5) is True
+    assert len(signed) == 1
+    clock[0] += 1
+    assert github.busy(5) is True
+    assert len(signed) == 2
+    request = opener.requests[2]
+    assert request.headers == {
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer installation-token",
+        "X-github-api-version": "2022-11-28",
+        "User-agent": "engsys-vm-controller",
+    }
+    assert opener.requests[0].headers["Authorization"].startswith("Bearer ey")
+
+
+def test_send_posts_json_and_handles_empty_replies(settings):
+    url = "https://api.github.com/x"
+    github, opener, _, _ = client(settings, {("POST", url): b""})
+    assert github.send("POST", "/x", "t", {"a": 1}) is None
+    assert opener.requests[0].data == b'{"a": 1}'
+    assert opener.requests[0].headers["Content-type"] == "application/json"
+
+
+@pytest.mark.parametrize(
+    "reply,message,status",
+    [
+        (http_error(403), "GitHub returned 403 for GET /x.", 403),
+        (urllib.error.URLError("down"), "could not be reached for GET /x", None),
+        (b"{bad", "invalid JSON for GET /x", None),
+    ],
+)
+def test_send_reports_failures(settings, reply, message, status):
+    github, _, _, _ = client(settings, {("GET", "https://api.github.com/x"): reply})
+    with pytest.raises(vm.ApiError, match=message) as raised:
+        github.send("GET", "/x", "t")
+    assert raised.value.status == status
+
+
+def test_queued_lists_labelled_queued_jobs_once_by_id(settings):
+    base = "https://api.github.com/repos/example-org"
+    job = {
+        "id": 11,
+        "status": "queued",
+        "labels": ["engsys-vm"],
+        "created_at": "2026-12-22T00:00:05Z",
+    }
+    replies = {
+        ("GET", f"{base}/app/actions/runs?status=queued&per_page=100&page=1"): {
+            "workflow_runs": [{"id": 1}]
+        },
+        ("GET", f"{base}/app/actions/runs?status=in_progress&per_page=100&page=1"): {
+            "workflow_runs": [{"id": 2}]
+        },
+        ("GET", f"{base}/tool/actions/runs?status=queued&per_page=100&page=1"): {
+            "workflow_runs": []
+        },
+        ("GET", f"{base}/tool/actions/runs?status=in_progress&per_page=100&page=1"): {
+            "workflow_runs": []
+        },
+        ("GET", f"{base}/app/actions/runs/1/jobs?filter=latest&per_page=100&page=1"): {
+            "jobs": [
+                job,
+                job | {"id": 12, "labels": ["ubuntu-latest"]},
+                job | {"id": 13, "status": "in_progress"},
+            ]
+        },
+        ("GET", f"{base}/app/actions/runs/2/jobs?filter=latest&per_page=100&page=1"): {
+            "jobs": [
+                job,
+                job | {"id": 14, "created_at": "2026-12-22T00:00:01Z"},
+                {k: v for k, v in job.items() if k != "created_at"} | {"id": 15},
+                job | {"id": 16, "created_at": None},
+            ]
+        },
+    }
+    github, _, _, _ = client(settings, replies)
+    assert github.queued() == {11: START + 5, 14: START + 1, 15: None, 16: None}
+
+
+def test_register_creates_a_single_use_runner_in_the_group(settings):
+    base = "https://api.github.com/orgs/example-org/actions"
+    replies = {
+        ("GET", f"{base}/runner-groups?per_page=100&page=1"): {
+            "runner_groups": [{"id": 3, "name": "Default"}, {"id": 9, "name": "engsys vm pool"}]
+        },
+        ("POST", f"{base}/runners/generate-jitconfig"): [
+            {"runner": {"id": 41}, "encoded_jit_config": "abc"},
+            {"runner": {"id": 42}, "encoded_jit_config": "def"},
+        ],
+    }
+    github, opener, _, _ = client(settings, replies)
+    assert github.register("engsys-vm-0-aa") == (41, "abc")
+    assert github.register("engsys-vm-1-bb") == (42, "def")
+    posted = [r for r in opener.requests if r.get_method() == "POST" and "jit" in r.full_url]
+    assert json.loads(posted[0].data) == {
+        "name": "engsys-vm-0-aa",
+        "runner_group_id": 9,
+        "labels": ["engsys-vm"],
+        "work_folder": "_work",
+    }
+    groups = [r for r in opener.requests if "runner-groups" in r.full_url]
+    assert len(groups) == 1
+
+
+def test_register_requires_the_runner_group(settings):
+    url = "https://api.github.com/orgs/example-org/actions/runner-groups?per_page=100&page=1"
+    github, _, _, _ = client(settings, {("GET", url): {"runner_groups": []}})
+    with pytest.raises(vm.ApiError, match="Runner group engsys vm pool does not exist"):
+        github.register("engsys-vm-0-aa")
+
+
+@pytest.mark.parametrize(
+    "reply,expected", [({"busy": True}, True), ({"busy": False}, False), (http_error(404), None)]
+)
+def test_busy_reports_job_state_or_removal(settings, reply, expected):
+    url = "https://api.github.com/orgs/example-org/actions/runners/5"
+    github, _, _, _ = client(settings, {("GET", url): reply})
+    assert github.busy(5) is expected
+
+
+def test_busy_and_remove_raise_other_errors(settings):
+    url = "https://api.github.com/orgs/example-org/actions/runners/5"
+    github, _, _, _ = client(settings, {("GET", url): http_error(500), ("DELETE", url): b""})
+    with pytest.raises(vm.ApiError, match="500"):
+        github.busy(5)
+    github.remove(5)
+    for code in (404, 500):
+        github, _, _, _ = client(settings, {("DELETE", url): http_error(code)})
+        if code == 404:
+            github.remove(5)
+        else:
+            with pytest.raises(vm.ApiError, match="500"):
+                github.remove(5)
+
+
+def test_runners_lists_only_vm_registrations(settings):
+    url = "https://api.github.com/orgs/example-org/actions/runners?per_page=100&page=1"
+    runners = [
+        {"id": 1, "name": "engsys-vm-host-a_0-aa"},
+        {"id": 2, "name": "engsys-vm-host-b_0-aa"},
+        {"id": 3, "name": "engsys-ci"},
+    ]
+    github, _, _, _ = client(settings, {("GET", url): {"runners": runners}})
+    assert github.runners() == {1: "engsys-vm-host-a_0-aa"}
+
+
+@pytest.mark.parametrize("method", ["busy", "remove"])
+def test_a_missing_installation_is_not_a_removed_runner(settings, method):
+    github, _, _, _ = client(
+        settings, {("GET", "https://api.github.com/orgs/example-org/installation"): http_error(404)}
+    )
+    with pytest.raises(vm.ApiError, match="404"):
+        getattr(github, method)(5)
+
+
+def test_pages_follows_full_pages_up_to_the_cap(settings):
+    url = "https://api.github.com/orgs/example-org/actions/runners?per_page=100&page={}"
+    full = {"runners": [{"id": 1}] * 100}
+    github, opener, _, _ = client(
+        settings, {("GET", url.format(1)): full, ("GET", url.format(2)): {"runners": [{}]}}
+    )
+    assert len(github.pages("/orgs/example-org/actions/runners", "runners")) == 101
+    github, opener, _, _ = client(settings, {("GET", url.format(n)): full for n in range(1, 12)})
+    assert len(github.pages("/orgs/example-org/actions/runners", "runners")) == 1000
+    assert opener.requests[-1].full_url == url.format(vm.MAX_PAGES)
+    url = "https://api.github.com/x?a=1&per_page=100&page=1"
+    github, opener, _, _ = client(settings, {("GET", url): {"items": []}})
+    assert github.pages("/x?a=1", "items") == []
+
+
+def test_installation_token_is_scoped_to_the_controller(settings):
+    url = "https://api.github.com/orgs/example-org/actions/runners/5"
+    github, opener, _, _ = client(settings, {("GET", url): {"busy": False}})
+    github.busy(5)
+    assert json.loads(opener.requests[1].data) == {
+        "repositories": ["app", "tool"],
+        "permissions": {"actions": "read", "organization_self_hosted_runners": "write"},
+    }
+
+
+def test_send_reports_a_broken_http_response(settings):
+    import http.client
+
+    reply = http.client.IncompleteRead(b"")
+    github, _, _, _ = client(settings, {("GET", "https://api.github.com/x"): reply})
+    with pytest.raises(vm.ApiError, match="could not be reached"):
+        github.send("GET", "/x", "t")
+
+
+class FakeGitHub:
+    def __init__(self, settings=None):
+        self.settings = settings
+        self.jobs = {}
+        self.status = {}
+        self.registered = []
+        self.removed = []
+        self.remote = {}
+        self.fail = set()
+        self.next_id = 100
+
+    def queued(self):
+        if "queued" in self.fail:
+            raise vm.ApiError("poll failed")
+        return dict(self.jobs)
+
+    def register(self, name):
+        if "register" in self.fail:
+            raise vm.ApiError("no", 422)
+        if "register-lost" in self.fail:
+            raise vm.ApiError("timed out")
+        self.next_id += 1
+        self.registered.append(name)
+        return self.next_id, f"config-{name}"
+
+    def busy(self, runner):
+        if "busy" in self.fail:
+            raise vm.ApiError("status down")
+        return self.status.get(runner, False)
+
+    def runners(self):
+        if "runners" in self.fail:
+            raise vm.ApiError("list down")
+        return dict(self.remote)
+
+    def remove(self, runner):
+        if "remove" in self.fail:
+            raise vm.ApiError("remove down")
+        self.removed.append(runner)
+
+
+class FakeLauncher:
+    def __init__(self, state):
+        self.state = state
+        self.running = set()
+        self.started = []
+        self.stopped = []
+        self.resident = {}
+        self.disk = {}
+        self.fail = set()
+
+    def start(self, slot, name, config):
+        if "start" in self.fail:
+            raise OSError("boot failed")
+        saved = json.loads(self.state.read_text())["slots"]
+        assert saved[str(slot)]["name"] == name and saved[str(slot)]["runner"] is not None
+        self.started.append((slot, name, config))
+        self.running.add(slot)
+
+    def active(self, slot):
+        return slot in self.running
+
+    def stop(self, slot):
+        if "stop" in self.fail:
+            raise subprocess.CalledProcessError(1, "systemctl")
+        self.stopped.append(slot)
+        self.running.discard(slot)
+
+    def resident_bytes(self, slot):
+        return self.resident.get(slot, 0)
+
+    def disk_bytes(self, slot):
+        return self.disk.get(slot, 0)
+
+
+def publish(path, limit, generated):
+    path.write_text(json.dumps({"generated": generated, "limits": {"vm": limit}}))
+
+
+@pytest.fixture
+def make(settings, tmp_path):
+    def build(**changes):
+        github = FakeGitHub()
+        state = tmp_path / "state.json"
+        launcher = FakeLauncher(state)
+        limits = tmp_path / "limits.json"
+        publish(limits, 2, START)
+        logs = []
+        options = {
+            "state": state,
+            "limits": limits,
+            "clock": lambda: START,
+            "memory": lambda: 64 * GIB,
+            "free_disk": lambda path: 1000 * GIB,
+            "image_check": lambda path, digest: True,
+            "log": logs.append,
+        } | changes
+        controller = vm.Controller(settings, github, launcher, **options)
+        controller.passes = 1
+        controller.swept = True
+        return controller, github, launcher, logs
+
+    return build
+
+
+def slot(runner=5, index=0, started=START, **changes):
+    values = {
+        "runner": runner,
+        "name": f"engsys-vm-host-a_{index}-aa",
+        "started": started,
+        "memory_mib": 8192,
+        "disk_gib": 40,
+        "idle_sec": 600,
+        "lifetime_sec": 21600,
+    } | changes
+    return vm.Slot(**values)
+
+
+def running(controller, launcher, index, runner, **changes):
+    controller.slots[index] = slot(runner, index, **changes)
+    launcher.running.add(index)
+
+
+def test_start_records_the_name_registers_and_boots(make, monkeypatch):
+    controller, github, launcher, logs = make()
+    saved = []
+    original = github.register
+
+    def register(name):
+        saved.append(json.loads(controller.state.read_text())["slots"]["0"])
+        return original(name)
+
+    github.register = register
+    monkeypatch.setattr(vm.secrets, "token_hex", lambda size: "a1b2c3d4")
+    assert controller.start() is True
+    name = "engsys-vm-host-a_0-a1b2c3d4"
+    assert saved[0]["name"] == name and saved[0]["runner"] is None
+    assert github.registered == [name]
+    assert launcher.started == [(0, name, f"config-{name}")]
+    assert controller.slots == {0: slot(101, name=name)}
+    assert vm.load_state(controller.state) == controller.slots
+    assert controller.counters.starts == {"started": 1}
+    assert logs == [f"Slot 0 started {name}."]
+    assert controller.start() is True
+    assert sorted(controller.slots) == [0, 1]
+    assert controller.start() is False
+    assert controller.counters.deferrals == {"limit": 1}
+
+
+def test_start_pins_the_current_resources_and_deadlines(make, settings):
+    controller, *_ = make()
+
+    controller.settings = replace(
+        settings, memory_mib=4096, disk_gib=20, idle_sec=60, lifetime_sec=120
+    )
+    controller.start()
+    record = controller.slots[0]
+    assert (record.memory_mib, record.disk_gib, record.idle_sec, record.lifetime_sec) == (
+        4096,
+        20,
+        60,
+        120,
+    )
+
+
+def test_start_rechecks_admission_with_a_fresh_clock(make):
+    times = [START + 16]
+    controller, github, _, _ = make(clock=lambda: times[0])
+    assert controller.start() is False
+    assert controller.counters.deferrals == {"signal": 1}
+    assert github.registered == []
+    times[0] = START + 15
+    assert controller.start() is True
+    assert controller.slots[0].started == START + 15
+
+
+def test_start_refuses_an_image_that_does_not_match(make):
+    checked = []
+    controller, github, launcher, logs = make(
+        image_check=lambda path, digest: checked.append((path, digest)) and False
+    )
+    assert controller.start() is False
+    assert checked == [(controller.settings.image, DIGEST)]
+    assert github.registered == [] and launcher.started == []
+    assert controller.counters.starts == {"image": 1}
+    assert logs == ["The VM base image does not match ENGSYS_VM_IMAGE_SHA256."]
+
+
+def test_start_forgets_the_slot_when_registration_fails(make):
+    controller, github, launcher, logs = make()
+    github.fail = {"register"}
+    assert controller.start() is False
+    assert controller.slots == {} and launcher.started == []
+    assert vm.load_state(controller.state) == {}
+    assert controller.counters.starts == {"register": 1}
+    assert logs == ["Runner registration failed: no"]
+
+
+def test_start_tears_down_a_vm_that_fails_to_boot(make):
+    controller, github, launcher, logs = make()
+    launcher.fail = {"start"}
+    assert controller.start() is False
+    assert controller.slots == {}
+    assert github.removed == [101] and launcher.stopped == [0]
+    assert controller.counters.starts == {"boot": 1}
+    assert controller.counters.teardowns == {"boot": 1}
+    assert logs == ["Slot 0 failed to boot: boot failed", "Slot 0 torn down: boot."]
+    assert vm.load_state(controller.state) == {}
+
+
+def test_admission_waits_for_the_slot_sweep(make):
+    controller, *_ = make()
+    controller.swept = False
+    assert controller.admit(START) == "reconcile"
+
+
+def test_admission_fails_closed_without_a_fresh_limit(make):
+    controller, *_ = make()
+    assert controller.admit(START) is None
+    assert controller.admit(START + 15) is None
+    assert controller.admit(START + 15.5) == "signal"
+    assert controller.admit(START - 1) == "signal"
+    for text in ("", "{}", '{"generated": 1, "limits": {}}', '{"generated": "x", "limits": 1}'):
+        controller.limits.write_text(text)
+        assert controller.admit(START) == "signal"
+    controller.limits.write_text('{"generated": 1e400, "limits": {"vm": 1}}')
+    assert controller.admit(START) == "signal"
+    controller.limits.write_text('{"generated": ' + "9" * 400 + ', "limits": {"vm": 1}}')
+    assert controller.admit(START) == "signal"
+    for limit in (-1, 1.5, "1", None, True):
+        publish(controller.limits, limit, START)
+        assert controller.admit(START) == "signal"
+    controller.limits.unlink()
+    assert controller.admit(START) == "signal"
+
+
+def test_admission_applies_the_governor_limit_to_live_vms(make):
+    controller, _, launcher, _ = make()
+    running(controller, launcher, 0, 1)
+    publish(controller.limits, 1, START)
+    assert controller.admit(START) == "limit"
+    controller.slots[0].stopped = True
+    assert controller.admit(START) is None
+    controller.slots[0].stopped = False
+    publish(controller.limits, 0, START)
+    assert controller.admit(START) == "limit"
+    publish(controller.limits, 5, START)
+    assert controller.admit(START) is None
+    running(controller, launcher, 1, 2)
+    assert controller.admit(START) == "limit"
+
+
+def test_admission_counts_live_vms_unused_memory(make):
+    need = (8192 + 6144) * MIB + (4096 * MIB - 3 * GIB)
+    available = [need]
+    controller, _, launcher, _ = make(memory=lambda: available[0])
+    running(controller, launcher, 0, 1, memory_mib=4096)
+    running(controller, launcher, 1, 2, stopped=True)
+    launcher.resident[0] = 3 * GIB
+    publish(controller.limits, 5, START)
+    controller.settings = vm.Settings(**{**controller.settings.__dict__, "maximum": 3})
+    assert controller.admit(START) is None
+    available[0] -= 1
+    assert controller.admit(START) == "memory"
+    launcher.resident[0] = 9 * GIB
+    available[0] = (8192 + 6144) * MIB
+    assert controller.admit(START) is None
+
+
+def test_admission_counts_live_vms_disk_growth(make, settings):
+    need = 40 * GIB + (20 * GIB - 5 * GIB) + settings.free_bytes
+    free = [need]
+    seen = []
+    controller, _, launcher, _ = make(free_disk=lambda path: seen.append(path) or free[0])
+    running(controller, launcher, 0, 1, disk_gib=20)
+    launcher.disk[0] = 5 * GIB
+    assert controller.admit(START) is None
+    assert seen == [settings.image.parent]
+    free[0] -= 1
+    assert controller.admit(START) == "disk"
+    launcher.disk[0] = 50 * GIB
+    free[0] = 40 * GIB + settings.free_bytes
+    assert controller.admit(START) is None
+
+
+def test_observe_marks_assignment_and_tears_down_exited_vms(make):
+    controller, github, launcher, _ = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6)
+    github.status = {5: True}
+    controller.observe(START + 1)
+    assert controller.slots[0].assigned and not controller.slots[1].assigned
+    assert vm.load_state(controller.state)[0].assigned
+    launcher.running.discard(0)
+    controller.observe(START + 2)
+    assert list(controller.slots) == [1]
+    assert github.removed == [5] and launcher.stopped == [0]
+    assert controller.counters.teardowns == {"exited": 1}
+
+
+def test_observe_uses_each_vms_own_idle_time(make):
+    controller, github, launcher, _ = make()
+    running(controller, launcher, 0, 5, idle_sec=60)
+    running(controller, launcher, 1, 6, idle_sec=60)
+    github.status = {6: True}
+    controller.observe(START + 59)
+    assert sorted(controller.slots) == [0, 1]
+    github.status = {}
+    controller.observe(START + 60)
+    assert list(controller.slots) == [1]
+    assert controller.counters.teardowns == {"idle": 1}
+
+
+def test_observe_does_not_treat_unknown_status_as_idle(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    github.fail = {"busy"}
+    controller.observe(START + 600)
+    assert list(controller.slots) == [0]
+    assert logs[-1] == "Runner status for slot 0 is unavailable: status down"
+    github.fail = set()
+    controller.observe(START + 600)
+    assert controller.slots == {}
+
+
+def test_observe_enforces_each_vms_lifetime_even_without_github(make):
+    controller, github, launcher, _ = make()
+    running(controller, launcher, 0, 5, assigned=True, lifetime_sec=1000)
+    github.fail = {"busy"}
+    controller.observe(START + 999)
+    assert list(controller.slots) == [0]
+    controller.observe(START + 1000)
+    assert controller.slots == {}
+    assert controller.counters.teardowns == {"lifetime": 1}
+
+
+def test_observe_stops_a_vm_after_its_registration_is_removed(make):
+    controller, github, launcher, _ = make()
+    running(controller, launcher, 0, 5, assigned=True)
+    github.status = {5: None}
+    controller.observe(START + 10)
+    assert controller.slots[0].removed_at == START + 10
+    controller.observe(START + 10 + vm.FINISH_GRACE_SEC - 1)
+    assert controller.slots[0].removed_at == START + 10
+    controller.observe(START + 10 + vm.FINISH_GRACE_SEC)
+    assert controller.slots == {}
+    assert controller.counters.teardowns == {"finished": 1}
+
+
+def test_observe_leaves_a_pending_slot_to_reconciliation(make):
+    controller, github, launcher, _ = make()
+    controller.slots[0] = slot(None)
+    controller.observe(START + 100000)
+    assert list(controller.slots) == [0] and launcher.stopped == []
+    controller.slots[0].stopped = True
+    controller.observe(START + 1)
+    assert controller.slots == {} and github.removed == []
+    assert controller.counters.teardowns == {"retry": 1}
+
+
+def test_reconcile_tears_down_a_pending_slot_github_never_registered(make):
+    controller, github, launcher, _ = make()
+    controller.slots[0] = slot(None)
+    controller.reconcile()
+    assert controller.slots == {} and launcher.stopped == [0] and github.removed == []
+    assert controller.counters.teardowns == {"unregistered": 1}
+
+
+def test_start_keeps_a_pending_slot_when_registration_outcome_is_unknown(make):
+    controller, github, launcher, logs = make()
+    github.fail = {"register-lost"}
+    assert controller.start() is False
+    assert controller.slots[0].runner is None and launcher.started == []
+    assert vm.load_state(controller.state)[0].runner is None
+    assert controller.counters.starts == {"register": 1}
+    assert logs == ["Runner registration outcome is unknown: timed out"]
+    github.fail = set()
+    github.jobs = {1: START}
+    controller.passes = 5
+    controller.tick(START + 1)
+    assert controller.counters.teardowns == {"unregistered": 1}
+    assert controller.slots[0].runner == 101
+
+
+def test_start_cancels_when_the_limit_expires_or_a_stop_arrives_during_registration(make):
+    times = [START]
+    controller, github, launcher, logs = make(clock=lambda: times[0])
+    original = github.register
+
+    def slow(name):
+        times[0] = START + 16
+        return original(name)
+
+    github.register = slow
+    assert controller.start() is False
+    assert launcher.started == [] and github.removed == [101] and controller.slots == {}
+    assert controller.counters.deferrals == {"signal": 1}
+    assert controller.counters.teardowns == {"cancelled": 1}
+    times[0] = START
+
+    def stopped(name):
+        controller.stopping = True
+        return original(name)
+
+    github.register = stopped
+    assert controller.start() is False
+    assert launcher.started == [] and controller.slots == {}
+    assert controller.counters.deferrals == {"signal": 1, "stopping": 1}
+
+
+def test_start_counts_lifetime_from_boot(make):
+    times = [START]
+    controller, github, launcher, _ = make(clock=lambda: times[0])
+    original = launcher.start
+
+    def slow(*args):
+        times[0] = START + 10
+        original(*args)
+
+    launcher.start = slow
+    assert controller.start() is True
+    assert controller.slots[0].started == START + 10
+    assert vm.load_state(controller.state)[0].started == START + 10
+
+
+def test_admission_with_exclude_ignores_the_slot_being_started(make):
+    controller, _, launcher, _ = make()
+    publish(controller.limits, 1, START)
+    running(controller, launcher, 0, 5)
+    assert controller.admit(START) == "limit"
+    assert controller.admit(START, exclude=0) is None
+
+
+def test_teardown_retries_only_what_failed(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    controller.save()
+    github.fail = {"remove"}
+    controller.teardown(0, "idle")
+    assert controller.slots[0].stopped and launcher.stopped == [0]
+    assert vm.load_state(controller.state)[0].stopped
+    assert logs[-1] == "Teardown of slot 0 (idle) will be retried: remove down"
+    assert controller.counters.teardowns == {}
+    github.fail = set()
+    controller.observe(START + 1)
+    assert controller.slots == {} and launcher.stopped == [0]
+    assert controller.counters.teardowns == {"retry": 1}
+
+
+def test_teardown_keeps_the_slot_when_the_vm_does_not_stop(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    launcher.fail = {"stop"}
+    controller.teardown(0, "idle")
+    assert not controller.slots[0].stopped and github.removed == []
+    assert logs[-1].startswith("Teardown of slot 0 (idle) will be retried: ")
+
+
+def test_tick_starts_one_vm_per_unserved_job(make):
+    controller, github, launcher, _ = make()
+    github.jobs = {1: START + 3, 2: START + 5, 3: None}
+    publish(controller.limits, 5, START)
+    controller.settings = vm.Settings(**{**controller.settings.__dict__, "maximum": 5})
+    controller.tick(START + 10)
+    assert sorted(controller.slots) == [0, 1, 2]
+    assert controller.demand == 3 and controller.oldest == START + 3
+    controller.tick(START + 20)
+    assert len(github.registered) == 3
+    github.status = {101: True}
+    controller.tick(START + 30)
+    assert len(github.registered) == 4
+    controller.slots[1].removed_at = START
+    controller.slots[2].stopped = True
+    github.jobs = {9: None}
+    controller.tick(START + 40)
+    assert controller.oldest is None and controller.demand == 1
+
+
+def test_tick_stops_starting_on_deferral_failure_or_stop_request(make):
+    controller, github, _, _ = make(memory=lambda: 0)
+    github.jobs = {1: START, 2: START}
+    controller.tick(START + 1)
+    assert controller.slots == {}
+    assert controller.counters.deferrals == {"memory": 1}
+    controller, github, _, _ = make()
+    github.jobs = {1: START, 2: START}
+    github.fail = {"register"}
+    controller.tick(START + 1)
+    assert controller.counters.starts == {"register": 1}
+    controller, github, _, _ = make()
+    github.jobs = {1: START}
+    controller.stopping = True
+    controller.tick(START + 1)
+    assert github.registered == []
+
+
+def test_sweep_stops_unrecorded_slots_and_gates_admission(make):
+    controller, _, launcher, logs = make()
+    controller.swept = False
+    running(controller, launcher, 3, 5)
+    launcher.fail = {"stop"}
+    controller.sweep()
+    assert not controller.swept
+    assert len(logs) == 15
+    assert logs[0].startswith("Slot 0 cleanup failed; starts wait for it: ")
+    launcher.fail = set()
+    controller.sweep()
+    assert controller.swept
+    assert launcher.stopped == [i for i in range(16) if i != 3]
+
+
+def test_reconcile_adopts_pending_and_removes_untracked_registrations(make):
+    controller, github, launcher, logs = make()
+    controller.slots[0] = slot(None)
+    running(controller, launcher, 1, 6)
+    github.remote = {
+        41: "engsys-vm-host-a_0-aa",
+        6: "engsys-vm-host-a_1-aa",
+        9: "engsys-vm-host-a_2-old",
+        10: "engsys-vm-host-a_3-old",
+    }
+    original = github.remove
+
+    def remove(runner):
+        if runner == 10:
+            raise vm.ApiError("busy runner")
+        original(runner)
+
+    github.remove = remove
+    controller.reconcile()
+    assert controller.slots[0].runner == 41
+    assert vm.load_state(controller.state)[0].runner == 41
+    assert github.removed == [9]
+    assert logs == [
+        "Removed stray runner registration engsys-vm-host-a_2-old.",
+        "Stray runner registration engsys-vm-host-a_3-old remains: busy runner",
+    ]
+
+
+def test_tick_sweeps_and_reconciles_periodically_and_survives_failures(make):
+    controller, github, launcher, logs = make()
+    controller.passes = 0
+    controller.swept = False
+    github.remote = {9: "engsys-vm-host-a_1-old"}
+    github.fail = {"runners"}
+    github.jobs = {1: START}
+    controller.tick(START)
+    assert logs[0] == "Reconciliation failed: list down"
+    assert len(launcher.stopped) == 16
+    assert list(controller.slots) == [0]
+    github.fail = set()
+    for _ in range(vm.RECONCILE_EVERY - 1):
+        controller.tick(START)
+    assert github.removed == [] and len(launcher.stopped) == 16
+    controller.tick(START)
+    assert github.removed == [9] and len(launcher.stopped) == 31
+
+
+def test_tick_retries_a_failed_sweep_on_every_pass(make):
+    controller, _, launcher, _ = make()
+    controller.swept = False
+    controller.tick(START)
+    assert controller.swept and len(launcher.stopped) == 16
+
+
+def test_shutdown_stops_every_vm_before_removing_registrations(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 2, 6)
+    order = []
+    launcher.stop = lambda index: order.append(("stop", index))
+    github.remove = lambda runner: order.append(("remove", runner))
+    controller.shutdown()
+    assert order[-4:] == [("stop", 0), ("stop", 2), ("remove", 5), ("remove", 6)]
+    assert sorted(i for _, i in order[:-4]) == [i for i in range(16) if i not in (0, 2)]
+    assert controller.slots == {}
+    assert controller.counters.teardowns == {"stopped": 2}
+
+
+def test_shutdown_keeps_going_when_a_vm_does_not_stop(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6)
+    original = launcher.stop
+
+    def stop(index):
+        if index == 0:
+            raise OSError("stuck")
+        original(index)
+
+    launcher.stop = stop
+    controller.shutdown()
+    assert list(controller.slots) == [0]
+    assert logs[0] == "Slot 0 did not stop: stuck"
+    assert github.removed == [6]
+
+
+def test_unusable_state_starts_empty_so_the_sweep_cleans_up(make, tmp_path):
+    (tmp_path / "state.json").write_text('{"slots": []}')
+    controller, _, _, logs = make()
+    assert controller.slots == {}
+    assert logs[0].startswith("Ignored an unusable VM state file:")
+
+
+def test_load_state_reads_saved_slots(tmp_path):
+    path = tmp_path / "state.json"
+    assert vm.load_state(path) == {}
+    saved = slot(None, assigned=True, removed_at=START + 1, stopped=True)
+    vm.write_atomic(path, json.dumps({"slots": {"15": saved.__dict__}}))
+    assert vm.load_state(path) == {15: saved}
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.parametrize(
+    "index,change",
+    [
+        ("2", {"runner": "5"}),
+        ("2", {"runner": True}),
+        ("2", {"runner": 0}),
+        ("2", {"name": "other"}),
+        ("2", {"name": 7}),
+        ("2", {"started": "1797897600"}),
+        ("2", {"started": float("nan")}),
+        ("2", {"started": float("inf")}),
+        ("2", {"started": 10**400}),
+        ("2", {"assigned": 1}),
+        ("2", {"stopped": None}),
+        ("2", {"removed_at": "1"}),
+        ("2", {"removed_at": float("nan")}),
+        ("2", {"memory_mib": 0}),
+        ("2", {"disk_gib": 1.5}),
+        ("2", {"idle_sec": None}),
+        ("2", {"lifetime_sec": -1}),
+        ("2", {"extra": 1}),
+        ("16", {}),
+        ("-1", {}),
+        ("02x", {}),
+    ],
+)
+def test_load_state_rejects_invalid_slots(tmp_path, index, change):
+    path = tmp_path / "state.json"
+    record = slot(5).__dict__ | change
+    path.write_text(json.dumps({"slots": {index: record}}))
+    with pytest.raises(ValueError, match="invalid slot"):
+        vm.load_state(path)
+
+
+@pytest.mark.parametrize("text", ["[]", '{"slots": []}', "{}", '{"slots": {"1": []}}'])
+def test_load_state_rejects_invalid_tables(tmp_path, text):
+    path = tmp_path / "state.json"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="slot"):
+        vm.load_state(path)
+
+
+def test_meminfo_reads_named_fields(tmp_path):
+    (tmp_path / "meminfo").write_text("MemTotal:  4096 kB\nMemAvailable:   2048 kB\n")
+    assert vm.available_bytes(tmp_path) == 2048 * 1024
+    assert vm.meminfo("MemTotal", tmp_path) == 4096 * 1024
+    with pytest.raises(ValueError, match="SwapTotal is missing"):
+        vm.meminfo("SwapTotal", tmp_path)
+
+
+def test_image_matches_checks_the_whole_file(tmp_path):
+    image = tmp_path / "base.qcow2"
+    data = os.urandom((1 << 20) + 7)
+    image.write_bytes(data)
+    assert vm.image_matches(image, hashlib.sha256(data).hexdigest())
+    assert not vm.image_matches(image, hashlib.sha256(data[:-1]).hexdigest())
+    assert not vm.image_matches(tmp_path / "missing", hashlib.sha256(b"").hexdigest())
+
+
+def test_metrics_report_demand_outcomes_and_image_age(make, tmp_path, settings):
+    from dataclasses import replace
+
+    image = tmp_path / "base.qcow2"
+    image.write_bytes(b"x")
+    os.utime(image, (START - 100, START - 100))
+    controller, *_ = make()
+    controller.settings = replace(settings, image=image)
+    controller.slots[0] = slot(1)
+    controller.demand, controller.oldest = 3, START + 0.25
+    controller.counters.starts = {"started": 2, "boot": 1}
+    controller.counters.deferrals = {"memory": 4}
+    controller.counters.teardowns = {"idle": 1}
+    controller.counters.poll_errors = 2
+    text = controller.metrics(START + 0.5)
+    samples = [line for line in text.splitlines() if not line.startswith("#")]
+    assert samples == [
+        "engsys_vm_generated_timestamp_seconds 1797897600.5",
+        "engsys_vm_running 1",
+        "engsys_vm_demand 3",
+        "engsys_vm_oldest_demand_timestamp_seconds 1797897600.25",
+        'engsys_vm_starts_total{outcome="boot"} 1',
+        'engsys_vm_starts_total{outcome="started"} 2',
+        'engsys_vm_deferrals_total{reason="memory"} 4',
+        'engsys_vm_teardowns_total{reason="idle"} 1',
+        "engsys_vm_poll_errors_total 2",
+        "engsys_vm_image_age_seconds 100.5",
+    ]
+    assert "# TYPE engsys_vm_starts_total counter" in text
+    assert "# TYPE engsys_vm_demand gauge" in text
+    assert "# HELP engsys_vm_running VMs the controller is tracking." in text
+    controller.oldest = None
+    image.unlink()
+    names = [line.split()[0] for line in controller.metrics(START).splitlines() if line[0] != "#"]
+    assert "engsys_vm_oldest_demand_timestamp_seconds" not in names
+    assert "engsys_vm_image_age_seconds" not in names
+    assert "engsys_vm_running" in names
+
+
+def write_settings(path, values=VALUES):
+    path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+
+
+ENOUGH = 64 * GIB
+
+
+@pytest.fixture
+def loop(tmp_path, monkeypatch):
+    path = tmp_path / "settings.env"
+    write_settings(path)
+    handlers = {}
+    monkeypatch.setattr(
+        vm.signal, "signal", lambda number, handler: handlers.update({number: handler})
+    )
+    monkeypatch.setattr(vm, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(vm, "LIMITS", tmp_path / "limits.json")
+    clients = []
+
+    def client(settings):
+        fake = FakeGitHub(settings)
+        clients.append(fake)
+        return fake
+
+    launcher = FakeLauncher(tmp_path / "state.json")
+
+    def go(sleep, passes=None, total=ENOUGH, output=None):
+        vm.run(
+            path,
+            output or tmp_path / "out.prom",
+            launcher,
+            clock=lambda: START,
+            sleep=sleep,
+            passes=passes,
+            client=client,
+            total=lambda: total,
+        )
+
+    return SimpleNamespace(
+        path=path, handlers=handlers, clients=clients, launcher=launcher, go=go, tmp=tmp_path
+    )
+
+
+def test_run_polls_publishes_metrics_and_reloads(loop):
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            write_settings(loop.path, VALUES | {"ENGSYS_VM_POLL_SEC": "30"})
+            loop.handlers[signal.SIGHUP]()
+        if len(sleeps) == 2:
+            loop.clients[-1].fail = {"queued"}
+            loop.path.write_text("bad\n")
+            loop.handlers[signal.SIGHUP]()
+
+    loop.go(sleep, passes=3)
+    assert sleeps == [15, 30, 30]
+    assert [c.settings.poll_sec for c in loop.clients] == [15, 30]
+    text = (loop.tmp / "out.prom").read_text()
+    assert "engsys_vm_poll_errors_total 1" in text
+    assert oct((loop.tmp / "out.prom").stat().st_mode & 0o777) == "0o644"
+
+
+def test_run_keeps_the_client_when_reloaded_settings_are_unchanged(loop):
+    loop.go(lambda seconds: loop.handlers[signal.SIGHUP](), passes=2)
+    assert len(loop.clients) == 1
+
+
+def test_reload_refuses_a_new_owner_while_vms_run(loop):
+    def sleep(seconds):
+        loop.launcher.running.add(0)
+        write_settings(loop.path, VALUES | {"ENGSYS_VM_HOST_ID": "host-b"})
+        loop.handlers[signal.SIGHUP]()
+
+    (loop.tmp / "state.json").write_text(json.dumps({"slots": {"0": slot(5).__dict__}}))
+    loop.launcher.running.add(0)
+    loop.go(sleep, passes=2)
+    assert len(loop.clients) == 1
+
+
+def test_reload_accepts_a_new_owner_when_no_vm_runs(loop):
+    def sleep(seconds):
+        write_settings(
+            loop.path,
+            VALUES | {"ENGSYS_VM_ORGANIZATION": "other-org", "ENGSYS_VM_REPOSITORIES": "app"},
+        )
+        loop.handlers[signal.SIGHUP]()
+
+    loop.go(sleep, passes=2)
+    assert [c.settings.organization for c in loop.clients] == ["example-org", "other-org"]
+
+
+def test_run_refuses_a_pool_larger_than_memory(loop):
+    with pytest.raises(vm.SettingsError, match="exceeds memory"):
+        loop.go(lambda s: None, passes=1, total=GIB)
+
+
+def test_reload_rejects_a_pool_larger_than_memory(loop):
+    def sleep(seconds):
+        write_settings(loop.path, VALUES | {"ENGSYS_VM_MAX": "16"})
+        loop.handlers[signal.SIGHUP]()
+
+    loop.go(sleep, passes=2)
+    assert len(loop.clients) == 1
+
+
+def test_sigterm_while_waiting_stops_and_tears_down(loop):
+    (loop.tmp / "state.json").write_text(json.dumps({"slots": {"1": slot(7, 1).__dict__}}))
+    loop.launcher.running.add(1)
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        loop.handlers[signal.SIGTERM]()
+        raise AssertionError("the stop request should interrupt the wait")
+
+    loop.go(sleep)
+    assert sleeps == [15]
+    assert loop.clients[0].removed == [7] and 1 not in loop.launcher.running
+
+
+def test_sigterm_during_a_pass_finishes_it_without_waiting(loop):
+    (loop.tmp / "state.json").write_text(json.dumps({"slots": {"1": slot(7, 1).__dict__}}))
+    loop.launcher.running.add(1)
+
+    def busy(runner):
+        loop.handlers[signal.SIGTERM]()
+        return True
+
+    sleeps = []
+    original = FakeGitHub.busy
+    FakeGitHub.busy = lambda self, runner: busy(runner)
+    try:
+        loop.go(sleeps.append)
+    finally:
+        FakeGitHub.busy = original
+    assert sleeps == []
+    assert loop.clients[0].removed == [7]
+    assert (loop.tmp / "out.prom").exists()
+
+
+def test_run_survives_a_metrics_write_failure(loop):
+    output = loop.tmp / "missing" / "out.prom"
+    loop.go(lambda s: None, passes=2, output=output)
+    assert not output.exists()
+
+
+def test_main_needs_a_launcher_and_reports_bad_settings(tmp_path, monkeypatch, capsys):
+    assert vm.main([str(tmp_path / "out.prom")]) == 2
+    assert "launcher is not installed" in capsys.readouterr().err
+    path = tmp_path / "settings.env"
+    write_settings(path, VALUES | {"ENGSYS_VM_MAX": "0"})
+    launcher = FakeLauncher(tmp_path / "state.json")
+    assert vm.main(["--settings", str(path), str(tmp_path / "out.prom")], launcher) == 1
+    assert "VM controller stopped: Set ENGSYS_VM_MAX" in capsys.readouterr().err
+    calls = []
+    monkeypatch.setattr(vm, "run", lambda *args: calls.append(args))
+    assert vm.main(["--settings", str(path), str(tmp_path / "out.prom")], launcher) == 0
+    assert calls == [(path, tmp_path / "out.prom", launcher)]
+
+
+def test_sign_rs256_reports_a_timeout(monkeypatch):
+    def hang(*args, **kwargs):
+        raise subprocess.TimeoutExpired("openssl", 30)
+
+    monkeypatch.setattr(vm.subprocess, "run", hang)
+    with pytest.raises(vm.ApiError, match="could not sign a token: "):
+        vm.sign_rs256(Path("/k.pem"), b"data")
+
+
+def test_reconcile_keeps_stray_registrations_until_the_sweep_succeeds(make):
+    controller, github, _, _ = make()
+    controller.swept = False
+    github.remote = {9: "engsys-vm-host-a_2-old"}
+    controller.reconcile()
+    assert github.removed == []
+    controller.swept = True
+    controller.reconcile()
+    assert github.removed == [9]
+
+
+def test_a_second_sigterm_does_not_interrupt_shutdown(loop):
+    (loop.tmp / "state.json").write_text(json.dumps({"slots": {"1": slot(7, 1).__dict__}}))
+    loop.launcher.running.add(1)
+    original = loop.launcher.stop
+
+    def stop(index):
+        loop.handlers[signal.SIGTERM]()
+        original(index)
+
+    loop.launcher.stop = stop
+
+    def sleep(seconds):
+        loop.handlers[signal.SIGTERM]()
+
+    loop.go(sleep)
+    assert loop.clients[0].removed == [7]
+
+
+def test_observe_skips_a_slot_whose_vm_status_is_unavailable(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6)
+    launcher.running.discard(1)
+
+    def active(index):
+        if index == 0:
+            raise OSError("unit query failed")
+        return index in launcher.running
+
+    launcher.active = active
+    controller.observe(START + 1)
+    assert list(controller.slots) == [0]
+    assert logs[0] == "VM status for slot 0 is unavailable: unit query failed"
+
+
+def test_a_failing_status_probe_still_enforces_the_lifetime(make):
+    controller, github, launcher, _ = make()
+    running(controller, launcher, 0, 5, lifetime_sec=100)
+
+    def active(index):
+        raise OSError("unit query failed")
+
+    launcher.active = active
+    controller.observe(START + 99)
+    assert list(controller.slots) == [0]
+    controller.observe(START + 100)
+    assert controller.slots == {} and github.removed == [5]
+    assert controller.counters.teardowns == {"lifetime": 1}
+
+
+def test_a_server_error_during_registration_keeps_the_pending_slot(make):
+    controller, github, _, logs = make()
+
+    def fail(name):
+        raise vm.ApiError("bad gateway", 502)
+
+    github.register = fail
+    assert controller.start() is False
+    assert controller.slots[0].runner is None
+    assert logs == ["Runner registration outcome is unknown: bad gateway"]
+
+
+def test_a_stop_during_admission_checks_cancels_the_boot(make):
+    controller, github, launcher, _ = make()
+    original = controller.memory
+    calls = []
+
+    def memory():
+        calls.append(1)
+        if len(calls) == 2:
+            controller.stopping = True
+        return original()
+
+    controller.memory = memory
+    assert controller.start() is False
+    assert launcher.started == [] and github.removed == [101]
+    assert controller.counters.deferrals == {"stopping": 1}
+
+
+def test_shutdown_finds_and_removes_unconfirmed_registrations(make):
+    controller, github, launcher, logs = make()
+    controller.slots[0] = slot(None)
+    github.remote = {41: "engsys-vm-host-a_0-aa"}
+    controller.shutdown()
+    assert controller.slots == {} and github.removed == [41]
+    controller.slots[0] = slot(None)
+    github.fail = {"runners"}
+    controller.shutdown()
+    assert "Reconciliation failed: list down" in logs
+    assert controller.slots == {}

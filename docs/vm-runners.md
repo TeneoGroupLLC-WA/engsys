@@ -8,9 +8,9 @@ VM runners register at organization level, because only an organization can have
 
 ## Job lifecycle
 
-1. **Demand.** A root-owned controller, `engsys-vm.service`, polls the GitHub API every `ENGSYS_VM_POLL_SEC` seconds for queued jobs in enrolled repositories that request the VM label. Unserved demand is the number of those queued jobs minus the VMs that are booting or waiting for a job. A job stays queued while its VM boots, so this prevents a second VM for the same job. The controller serves the oldest demand first across repositories.
-2. **Admission.** The controller starts a VM only when the [pressure governor](#pressure-governor) allows one more VM in the `vm` pool and the [memory and disk checks](#admission-checks) pass. Otherwise the job stays queued in GitHub. Time spent queued does not count against the job's `timeout-minutes`. GitHub fails a job that stays queued for 24 hours.
-3. **Registration.** The controller asks GitHub for an organization just-in-time runner configuration in `ENGSYS_VM_RUNNER_GROUP` with the VM label. It uses the registrar App described in [Decision 2](architecture.md#decision-2--protect-the-host-and-control-what-can-queue), with the organization `Self-hosted runners: write` permission. A just-in-time runner accepts one job and then GitHub removes it. The App key stays with the controller and never enters the guest. [Just-in-time runners](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-an-organization)
+1. **Demand.** A root-owned controller, `engsys-vm.service`, polls the GitHub API every `ENGSYS_VM_POLL_SEC` seconds for queued jobs in enrolled repositories that request the VM label. Unserved demand is the number of those queued jobs minus the VMs that are booting or waiting for a job. A job stays queued while its VM boots, so this prevents a second VM for the same job. The controller counts each job once by its ID. GitHub chooses which queued job a new runner takes.
+2. **Admission.** The controller starts a VM only when the [pressure governor](#pressure-governor) allows one more VM in the `vm` pool and the [memory and disk checks](#admission-checks) pass. It checks admission again just before it registers each runner, after the image check, so a limit that went stale during a slow poll cannot start a VM. Otherwise the job stays queued in GitHub. Time spent queued does not count against the job's `timeout-minutes`. GitHub fails a job that stays queued for 24 hours.
+3. **Registration.** The controller asks GitHub for an organization just-in-time runner configuration in `ENGSYS_VM_RUNNER_GROUP` with the VM label. It uses the registrar App described in [Decision 2](architecture.md#decision-2--protect-the-host-and-control-what-can-queue), with the organization `Self-hosted runners: write` permission. A just-in-time runner accepts one job and then GitHub removes it. Each installation token the controller requests is limited to `actions: read` on the enrolled repositories and `organization_self_hosted_runners: write`. The App key stays with the controller and never enters the guest. Runner names start with `engsys-vm-`, the host's `ENGSYS_VM_HOST_ID`, and `_`. A host ID cannot contain `_`, so controllers on different hosts never treat each other's runners as strays. The controller saves the runner name before it asks GitHub to register it. If the controller stops, or GitHub's reply is lost, before the controller learns the runner's ID, the next reconciliation finds the registration by name. Registration can be slow, so after it the controller checks again for a stop request and a fresh limit, and removes the registration instead of booting if either fails. [Just-in-time runners](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-an-organization)
 4. **Boot.** The controller creates a copy-on-write overlay of the verified base image and a per-VM seed disk with the runner configuration and network settings. It then starts QEMU with KVM in a transient systemd unit under the VM slot's own unprivileged UID, `ENGSYS_VM_UID_BASE` plus the slot number. The controller makes the overlay and seed disk readable only by that UID. A guest that escaped into its QEMU process therefore cannot reach another VM's process, disk, or runner configuration. Only the slot UIDs belong to `ENGSYS_VM_GROUP`, the group that can open `/dev/kvm`. Runner accounts and job processes on the host cannot. Before reusing a slot, the controller checks that its UID owns no process and no file outside the slot's directory. QEMU runs with its seccomp sandbox enabled. The unit sets `PrivateTmp=yes` and `RemoveIPC=yes`, and uses the [host service hardening](technical-design.md#host-service-hardening) settings that QEMU tolerates.
 5. **Run.** The guest starts the runner with its single-use configuration. GitHub assigns a matching queued job. That might be a different job from the one that triggered the start, which is harmless because each job runs on a fresh guest. Inside the guest, the job has root and a container engine, as on a GitHub-hosted runner.
 6. **Teardown.** When the runner exits, the guest powers off. The controller stops the unit, deletes the overlay and seed disk, and frees the slot. It also tears down a VM when any of these is true:
@@ -20,10 +20,14 @@ VM runners register at organization level, because only an organization can have
    - the VM fails to start or boot.
 
    If the runner registration remains, the controller deletes it through the API. The lifetime cap counts from boot and stops a running job, so a VM workflow sets `timeout-minutes` below `ENGSYS_VM_MAX_LIFETIME_MIN` minus `ENGSYS_VM_IDLE_MIN`. Then GitHub ends a stuck job before the cap does.
-7. **Reconcile.** On start and on a timer, the controller removes:
-   - VM registrations in GitHub that have no running VM;
-   - overlays and seed disks that have no unit;
-   - units that have no record in its state.
+7. **Reconcile.** On start and on a timer, the controller:
+   - stops the VM and deletes the overlay and seed disk in every slot that has no record, and starts no VM until this succeeds for every slot;
+   - adopts a registration whose name matches a slot that was saved before its runner ID was known, and tears down such a slot when GitHub has no matching registration;
+   - removes this host's other VM registrations in GitHub, but only after every slot without a record is stopped.
+
+   The controller reads at most 1,000 entries from each GitHub list, such as the organization's runners or a repository's queued runs.
+
+   Teardown stops the VM before it removes the registration, and records each step, so a failure retries only the step that failed. When the operator stops the controller, it stops every VM first and then removes the registrations. A VM that the stop timeout interrupts is cleaned up at the next start.
 
 The controller never reads job output from a guest disk. Job logs and results go to GitHub through the runner's own connection. A VM job's results carry the same trust as a job on a GitHub-hosted runner: the repository's code produced them, which for a pull request is unreviewed.
 
@@ -121,7 +125,7 @@ All limits, thresholds, windows, and hold times come from [deployment configurat
 
 The controller warns, without rejecting the settings, when the VM total plus `ENGSYS_RUNNER_SLOTS` × `ENGSYS_MEMORY_MAX_BYTES` exceeds total memory. The installer refuses to enable VMs when `/dev/kvm` is missing.
 
-A reload with invalid settings keeps the last valid settings and reports the error. A valid reload applies to the next start decision and leaves running VMs alone. If a reload lowers a pool's maximum below its current limit, the limit drops to the new maximum. Raising the maximum lets the ladder climb with its normal holds.
+A reload with invalid settings keeps the last valid settings and reports the error. A valid reload applies to the next start decision and leaves running VMs alone: each VM keeps the memory, disk, idle time, and lifetime it started with. A reload that changes `ENGSYS_VM_ORGANIZATION` or `ENGSYS_VM_HOST_ID` is refused while the controller has any VM record, including one still being registered or torn down, because the controller could no longer find those registrations. If a reload lowers a pool's maximum below its current limit, the limit drops to the new maximum. Raising the maximum lets the ladder climb with its normal holds.
 
 ## Routing for a public repository
 
@@ -146,7 +150,7 @@ Add these series to the metrics collector. Names ending in `_total` are counters
 | `engsys_pressure_signal_error` | `1` while a signal cannot be read |
 | `engsys_pressure_memory_some_ratio{window}`, `engsys_pressure_swapin_pages_per_second{window}`, `engsys_pressure_memory_available_bytes` | The signals at the last sample, for calibration |
 | `engsys_vm_demand`, `engsys_vm_oldest_demand_timestamp_seconds` | Queued VM jobs and the oldest queue time |
-| `engsys_vm_starts_total{outcome}`, `engsys_vm_deferrals_total{reason}` | VM starts, and starts deferred by `limit`, `memory`, `disk`, or `signal` |
+| `engsys_vm_starts_total{outcome}`, `engsys_vm_deferrals_total{reason}` | VM starts by outcome (`started`, `image`, `register`, `boot`), and starts deferred by `limit`, `memory`, `disk`, `signal`, `reconcile`, or `stopping` |
 | `engsys_vm_image_age_seconds` | Age of the base image in use |
 
 Alert on:
