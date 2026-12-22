@@ -137,6 +137,7 @@ def check_key(path: str) -> None:
     resolved = command("readlink", "-e", "--", path, sudo=True, capture=True).strip()
     if vm_launcher.hidden(Path(resolved)):
         raise InstallError("ENGSYS_GITHUB_APP_KEY_FILE leads into a home directory.")
+    command("test", "-f", resolved, "-a", "-s", resolved, sudo=True)
 
 
 def controller_active() -> bool:
@@ -215,11 +216,38 @@ WantedBy=multi-user.target
 """
 
 
+def nft_commands(text: str) -> list[str]:
+    """Split an nftables file into its commands: join continued lines, drop comments, and
+    split on newlines and semicolons outside quotes. Whitespace inside a command is collapsed."""
+    commands: list[str] = []
+    current: list[str] = []
+    quoted = False
+    joined = re.sub(r"\\\n", " ", text)
+    index = 0
+    while index < len(joined):
+        char = joined[index]
+        if char == '"':
+            quoted = not quoted
+        elif char == "#" and not quoted:
+            end = joined.find("\n", index)
+            index = len(joined) if end < 0 else end
+            continue
+        elif char in "\n;" and not quoted:
+            commands.append(" ".join("".join(current).split()))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    commands.append(" ".join("".join(current).split()))
+    return [item for item in commands if item]
+
+
 def check_include(text: str) -> None:
     """Require the host firewall to include the VM rules after its last flush."""
-    lines = [line.strip() for line in text.splitlines()]
-    flushes = [index for index, line in enumerate(lines) if re.match(r"flush\s+ruleset\b", line)]
-    includes = [index for index, line in enumerate(lines) if line == vm_network.HOST_INCLUDE]
+    commands = nft_commands(text)
+    flushes = [index for index, item in enumerate(commands) if re.match(r"flush\s+ruleset\b", item)]
+    includes = [index for index, item in enumerate(commands) if item == vm_network.HOST_INCLUDE]
     if not includes or (flushes and includes[-1] < flushes[-1]):
         raise InstallError(
             f"Add this top-level line to {NFT_CONFIG}, after any flush ruleset: "
@@ -335,8 +363,10 @@ def create_identities(uid_base: int, group: str, missing: list[int]) -> int:
 
 def disable() -> None:
     """Stop the controller, which stops every VM, then remove the network and its rules."""
-    command("systemctl", "disable", "--now", CONTROLLER_UNIT, NETWORK_UNIT, sudo=True)
+    # Stop the controller and check that every VM stopped before the network goes away.
+    command("systemctl", "disable", "--now", CONTROLLER_UNIT, sudo=True)
     require_slots_stopped()
+    command("systemctl", "disable", "--now", NETWORK_UNIT, sudo=True)
     # Unload again directly: the unit may already be stopped with the network left behind.
     # This refuses while a VM's tap remains, so the installer cannot report a false success.
     if PROGRAM.exists():
@@ -402,6 +432,9 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
         if active and restart:
             # Stop the VMs before the network or the code changes under them.
             command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+        if restart or not active:
+            # A VM can outlive a controller that failed to stop it. Never change the network
+            # under one.
             require_slots_stopped()
         publish(stage / "engsys-vm.pyz", PROGRAM)
         publish(stage / "settings.env", vm_controller.SETTINGS, mode="0600")

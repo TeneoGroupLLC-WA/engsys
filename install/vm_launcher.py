@@ -62,8 +62,9 @@ class LaunchSettings:
 
     @property
     def root(self) -> Path:
-        # Resolve the image's directory, so no symlink leads QEMU through a hidden tree.
-        return self.image.resolve().parent / "slots"
+        # Use the configured directory, not the image's resolved one, so retargeting an image
+        # link never moves running VMs' storage. check_storage refuses links on this path.
+        return self.image.parent / "slots"
 
     def uid(self, slot: int) -> int:
         return self.uid_base + slot
@@ -294,6 +295,7 @@ class QemuLauncher:
         readable: Callable[[Path, int], bool] = group_readable,
         storage: Callable[[Path], None] = check_storage,
         memberships: Callable[[str, int], list[int]] = os.getgrouplist,
+        users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
     ) -> None:
         self.settings = settings
         self.run = run
@@ -305,6 +307,7 @@ class QemuLauncher:
         self.readable = readable
         self.storage = storage
         self.memberships = memberships
+        self.users = users
 
     def directory(self, slot: int) -> Path:
         return self.settings.root / str(slot)
@@ -359,8 +362,17 @@ class QemuLauncher:
         if leftovers:
             raise OSError(f"Slot {slot} UID still owns: {', '.join(leftovers[:5])}")
         uid, gid = self.settings.uid(slot), self.settings.gid
-        # QEMU inherits the account's groups as they are now, so check them at every start.
-        if set(self.memberships(account(slot), gid)) != {gid}:
+        # systemd runs QEMU as whichever account has the UID now, with that account's groups,
+        # so check the account behind the UID at every start.
+        try:
+            entry = self.users(uid)
+        except KeyError:
+            raise OSError(f"No account has the UID {uid} of {account(slot)}.") from None
+        if (
+            entry.pw_name != account(slot)
+            or entry.pw_gid != gid
+            or set(self.memberships(entry.pw_name, gid)) != {gid}
+        ):
             raise OSError(
                 f"The account {account(slot)} must belong to {self.settings.group} alone."
             )
@@ -450,6 +462,8 @@ class QemuLauncher:
         device = vm_network.tap(slot)
         if vm_network.link_exists(self.run, device):
             self.require(vm_network.IP, "link", "delete", "dev", device)
+        # Check before deleting as root: a link on the way could lead the deletion elsewhere.
+        self.storage(self.settings.root)
         directory = self.directory(slot)
         if directory.exists():
             shutil.rmtree(directory)

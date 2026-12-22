@@ -347,7 +347,7 @@ def test_disable_stops_both_units_and_unloads_the_network(monkeypatch, commands,
     monkeypatch.setattr(installer, "PROGRAM", tmp_path / "engsys-vm.pyz")
     installer.disable()
     assert commands == [
-        ("systemctl", "disable", "--now", "engsys-vm.service", "engsys-vm-network.service"),
+        ("systemctl", "disable", "--now", "engsys-vm.service"),
         (
             "systemctl",
             "list-units",
@@ -356,6 +356,7 @@ def test_disable_stops_both_units_and_unloads_the_network(monkeypatch, commands,
             "--state=active,activating,deactivating,reloading",
             "engsys-vm-slot*.service",
         ),
+        ("systemctl", "disable", "--now", "engsys-vm-network.service"),
     ]
     (tmp_path / "engsys-vm.pyz").write_bytes(b"")
     installer.disable()
@@ -467,6 +468,7 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/usr/local/lib/engsys"),
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/usr/local/lib/engsys/vm"),
         ("install", "-d", "-m", "0750", "-o", "root", "-g", "engsys-vm", str(host.image.parent)),
+        ("slots stopped",),
         ("udevadm", "control", "--reload"),
         ("udevadm", "trigger", "--sysname-match=kvm", "--settle"),
         ("systemctl", "daemon-reload"),
@@ -621,8 +623,42 @@ def test_check_key_resolves_the_path_as_root(monkeypatch):
     )
     installer.check_key("/etc/engsys/vm/key")
     assert seen == [
-        (("readlink", "-e", "--", "/etc/engsys/vm/key"), {"sudo": True, "capture": True})
+        (("readlink", "-e", "--", "/etc/engsys/vm/key"), {"sudo": True, "capture": True}),
+        (
+            ("test", "-f", "/etc/engsys/vm/app.pem", "-a", "-s", "/etc/engsys/vm/app.pem"),
+            {"sudo": True},
+        ),
     ]
     monkeypatch.setattr(installer, "command", lambda *a, **kw: "/home/ops/app.pem\n")
     with pytest.raises(installer.InstallError, match="leads into a home directory"):
         installer.check_key("/etc/engsys/vm/key")
+
+
+def test_nft_commands_split_like_nftables():
+    text = (
+        'table inet x { chain y { } }; flush \\\n  ruleset # note "\n'
+        'define s = "a;b#c"\n\n  include   "/x"  ;'
+    )
+    assert installer.nft_commands(text) == [
+        "table inet x { chain y { } }",
+        "flush ruleset",
+        'define s = "a;b#c"',
+        'include "/x"',
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{include}\ntable inet t {{ }}; flush ruleset\n",
+        "{include}\nflush \\\nruleset\n",
+        "{include}\nflush\truleset\n",
+    ],
+)
+def test_check_include_finds_hidden_flushes(text):
+    with pytest.raises(installer.InstallError, match="after any flush ruleset"):
+        installer.check_include(text.format(include=vm_network.HOST_INCLUDE))
+
+
+def test_check_include_ignores_commented_flushes():
+    installer.check_include(f"{vm_network.HOST_INCLUDE}\n# flush ruleset\n")
