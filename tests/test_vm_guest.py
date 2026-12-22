@@ -167,6 +167,7 @@ def test_main_runs_the_runner_once_then_powers_off(tmp_path, capsys):
         "Q09ORklH",
     ) in run.calls
     assert run.calls[-1] == (guest.SYSTEMCTL, "poweroff", "--no-block")
+    assert run.calls[0] == (guest.UDEVADM, "settle", "--timeout=60")
     engine = run.calls.index(
         (
             guest.TIMEOUT,

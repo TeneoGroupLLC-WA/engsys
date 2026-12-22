@@ -37,6 +37,7 @@ PROGRAM = LIBRARY / "engsys-vm.pyz"
 UDEV = Path("/etc/udev/rules.d/60-engsys-vm-kvm.rules")
 NETWORK_UNIT = "engsys-vm-network.service"
 CONTROLLER_UNIT = "engsys-vm.service"
+WANTS = "multi-user.target.wants"
 # Keys the VM units read. Everything else in the deployment file stays out.
 KEYS = re.compile(
     r"ENGSYS_(?:VM_(?!BUILD_)[A-Z0-9_]+|GITHUB_APP_ID|GITHUB_APP_KEY_FILE|PRESSURE_SAMPLE_SEC"
@@ -233,6 +234,7 @@ def nft_commands(text: str) -> list[str]:
     current: list[str] = []
     quoted = False
     depth = start = 0
+    blank = True  # Whether the physical line so far holds only whitespace.
     joined = text
     index = 0
     while index < len(joined):
@@ -245,10 +247,13 @@ def nft_commands(text: str) -> list[str]:
             # A continued line. Checked after comments are skipped, as nftables reads it.
             current.append(" ")
             index += 2
+            blank = True
             continue
         elif char == "#" and not quoted:
             end = joined.find("\n", index)
-            index = len(joined) if end < 0 else end
+            # nftables drops a comment-only line whole, newline included, so it does not end
+            # a continued command. An inline comment's newline still ends its command.
+            index = len(joined) if end < 0 else end + (1 if blank else 0)
             continue
         elif char in "\n;" and not quoted:
             # Keep only top-level commands: those that start outside any block.
@@ -256,8 +261,11 @@ def nft_commands(text: str) -> list[str]:
                 commands.append(" ".join("".join(current).split()))
             current = []
             start = depth
+            blank = blank if char == ";" else True
             index += 1
             continue
+        if not char.isspace():
+            blank = False
         current.append(char)
         index += 1
     if start == 0:
@@ -389,12 +397,17 @@ def disable() -> None:
     # On a host where the units were never installed, there is nothing to stop.
     if (SYSTEMD / CONTROLLER_UNIT).exists():
         command("systemctl", "disable", "--now", CONTROLLER_UNIT, sudo=True)
-    elif controller_active():
-        # The unit file is gone but the controller still runs: stop it anyway.
-        command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+    else:
+        if controller_active():
+            # The unit file is gone but the controller still runs: stop it anyway.
+            command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+        # Remove any boot link left behind, so restoring the file cannot start the pool.
+        command("rm", "-f", "--", str(SYSTEMD / WANTS / CONTROLLER_UNIT), sudo=True)
     require_slots_stopped()
     if (SYSTEMD / NETWORK_UNIT).exists():
         command("systemctl", "disable", "--now", NETWORK_UNIT, sudo=True)
+    else:
+        command("rm", "-f", "--", str(SYSTEMD / WANTS / NETWORK_UNIT), sudo=True)
     # Unload again directly: the unit may already be stopped with the network left behind.
     # This refuses while a VM's tap remains, so the installer cannot report a false success.
     if PROGRAM.exists():

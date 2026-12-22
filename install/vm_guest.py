@@ -32,6 +32,7 @@ SYSTEMCTL = "/usr/bin/systemctl"
 RUNUSER = "/usr/sbin/runuser"
 CONTAINER_UNITS = ("containerd.service", "docker.service")
 TIMEOUT = "/usr/bin/timeout"
+UDEVADM = "/usr/bin/udevadm"
 ENGINE_START_SEC = 300
 DEVICE_WAIT_SEC = 60
 NAME = re.compile(r"engsys-vm-[a-z0-9-]{1,12}_[0-9]{1,2}-[0-9a-f]{1,32}")
@@ -144,6 +145,8 @@ def main(
     status = 1
     try:
         seed = cast(Seed, wait(lambda: read_seed(seed_path), sleep))
+        # Let udev finish naming devices, so the interface keeps the name found here.
+        run((UDEVADM, "settle", f"--timeout={DEVICE_WAIT_SEC}"))
         device = cast(str, wait(lambda: interface(seed.mac, net), sleep))
         grow(run)
         configure(seed, run, device, resolv)

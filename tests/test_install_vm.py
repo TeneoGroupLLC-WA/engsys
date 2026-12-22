@@ -351,8 +351,14 @@ def test_disable_stops_both_units_and_unloads_the_network(monkeypatch, commands,
     active = []
     monkeypatch.setattr(installer, "controller_active", lambda: bool(active))
     installer.disable()
-    # A host without the units only checks that no VM runs.
-    assert [call[1] for call in commands] == ["list-units"]
+    # A host without the units checks that no VM runs and removes any stale boot links.
+    wants = tmp_path / "multi-user.target.wants"
+    assert commands == [
+        ("rm", "-f", "--", str(wants / "engsys-vm.service")),
+        commands[1],
+        ("rm", "-f", "--", str(wants / "engsys-vm-network.service")),
+    ]
+    assert commands[1][1] == "list-units"
     commands.clear()
     # A controller still running without its unit file is stopped anyway.
     active.append(True)
@@ -693,6 +699,19 @@ def test_nft_commands_skip_lines_inside_blocks():
         installer.check_include(text.replace("flush ruleset\n", ""))
 
 
+def test_nft_commands_drop_comment_only_lines_inside_a_continuation():
+    text = f"{vm_network.HOST_INCLUDE}\nflush \\\n  # a note\nruleset\n"
+    assert installer.nft_commands(text) == [vm_network.HOST_INCLUDE, "flush ruleset"]
+    with pytest.raises(installer.InstallError, match="after any flush ruleset"):
+        installer.check_include(text)
+    # An inline comment still ends its command, and a semicolon keeps the line non-blank.
+    assert installer.nft_commands('flush ruleset # x\ninclude "a"; # y\nz\n') == [
+        "flush ruleset",
+        'include "a"',
+        "z",
+    ]
+
+
 def test_check_include_ignores_commented_flushes():
     installer.check_include(f"{vm_network.HOST_INCLUDE}\n# flush ruleset\n")
 
@@ -727,6 +746,7 @@ def test_journal_retention_follows_the_deployment_log_settings():
 
 
 def test_publish_journal_bounds_a_namespace_and_applies_it(monkeypatch, tmp_path):
+    from install import install_common as common
     from install import install_job_slots as slots
 
     seen = []
@@ -738,6 +758,20 @@ def test_publish_journal_bounds_a_namespace_and_applies_it(monkeypatch, tmp_path
         lambda source, target: seen.append(("publish", str(target), source.read_text())),
     )
     monkeypatch.setattr(slots, "command", lambda *args, **kw: seen.append(args))
+    config = tmp_path / "journald@engsys-vm.conf.d" / "retention.conf"
+    monkeypatch.setattr(slots, "journal_config", lambda namespace: config)
+    monkeypatch.setattr(slots, "root_text", lambda path: path.read_text())
+    config.parent.mkdir()
+    config.write_text("limits")
+    slots.publish_journal("engsys-vm", "limits", tmp_path)
+    assert [entry[0] for entry in seen] == ["check", "check"]
+    seen.clear()
+    config.write_text("older")
+    slots.publish_journal("engsys-vm", "limits", tmp_path)
+    assert seen[-1] == ("systemctl", "try-restart", "systemd-journald@engsys-vm.service")
+    seen.clear()
+    config.unlink()
+    monkeypatch.setattr(slots, "journal_config", common.journal_config)
     slots.publish_journal("engsys-vm", "limits", tmp_path)
     assert seen == [
         ("check", "/etc/systemd"),

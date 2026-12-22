@@ -21,7 +21,7 @@ from .install_common import (
     require_ubuntu,
     settings,
 )
-from .install_runner import CONTROL, SYSTEMD, check_root, directory, put
+from .install_runner import CONTROL, SYSTEMD, check_root, directory, put, root_text
 
 LIMIT = job_slots.LIMIT
 SOCKET = "engsys-job-slots.socket"
@@ -135,6 +135,9 @@ def publish_journal(namespace: str, retention: str, stage: Path) -> None:
     config = journal_config(namespace)
     check_root(config.parent.parent)
     check_root(config.parent)
+    # Restarting a journal can drop lines in flight, so do nothing when the limits stand.
+    if config.is_file() and root_text(config) == retention:
+        return
     directory(config.parent)
     source = stage / f"{namespace}-retention.conf"
     source.write_text(retention, encoding="utf-8")
