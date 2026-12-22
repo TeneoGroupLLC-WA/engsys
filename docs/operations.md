@@ -32,6 +32,17 @@ The [metric schema](../install/metrics.py) defines the names, help text, and sam
 | `engsys_runner_info` | `1`, with a `version` label holding the installed runner version. |
 | `engsys_runner_registered_timestamp_seconds` | Unix time of the runner's registration marker. |
 
+## Install the pressure governor
+
+The [pressure governor](vm-runners.md#pressure-governor) publishes ladder limits for the VM pool. It can run before VM runners exist. In that observe-only mode it reports the limits it would set and the memory signals behind them, so you can calibrate the thresholds against the host's real workload. Set `ENGSYS_METRICS_TEXTFILE_DIR` and any `ENGSYS_PRESSURE_*` or `ENGSYS_VM_MAX`, `ENGSYS_VM_MEMORY_MIB`, and `ENGSYS_VM_HOST_RESERVE_MIB` values in the operator's `.env`. The installer checks the settings against the host's memory. Then preview and apply the governor.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_pressure --env-file .env
+PYTHONPATH=src python3 -B -m install.install_pressure --env-file .env --apply
+```
+
+The installer copies only the governor's keys to `/etc/engsys/pressure/settings.env` and runs `engsys-pressure.service`. It writes `engsys-pressure.prom` to the textfile directory. When only the settings change, the installer reloads the running governor. When the program changes, it restarts the governor, which resumes from its saved state. If the governor rejects reloaded settings, it keeps its previous settings and logs the error to its journal. Check `engsys_pressure_generated_timestamp_seconds` for freshness, and `engsys_pressure_state` for the ladder's condition.
+
 ## Additional planned observations
 
 | Area | Metrics |
