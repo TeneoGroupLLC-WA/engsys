@@ -496,19 +496,27 @@ class FakeLauncher:
         self.running = set()
         self.started = []
         self.sizes = []
+        self.images = []
+        self.drift = []
         self.stopped = []
         self.resident = {}
         self.disk = {}
         self.fail = set()
 
-    def start(self, slot, name, config, memory_mib=8192, disk_gib=40):
+    def start(self, slot, name, config, memory_mib=8192, disk_gib=40, image=None):
         if "start" in self.fail:
             raise OSError("boot failed")
         saved = json.loads(self.state.read_text())["slots"]
         assert saved[str(slot)]["name"] == name and saved[str(slot)]["runner"] is not None
         self.started.append((slot, name, config))
         self.sizes.append((memory_mib, disk_gib))
+        self.images.append(image)
         self.running.add(slot)
+
+    def network_problems(self):
+        if isinstance(self.drift, Exception):
+            raise self.drift
+        return list(self.drift)
 
     def active(self, slot):
         return slot in self.running
@@ -608,6 +616,7 @@ def test_start_pins_the_current_resources_and_deadlines(make, settings):
     )
     controller.start()
     assert controller.launcher.sizes == [(4096, 20)]
+    assert controller.launcher.images == [settings.image]
     record = controller.slots[0]
     assert (record.memory_mib, record.disk_gib, record.idle_sec, record.lifetime_sec) == (
         4096,
@@ -1464,3 +1473,31 @@ def test_shutdown_finds_and_removes_unconfirmed_registrations(make):
     controller.shutdown()
     assert "Reconciliation failed: list down" in logs
     assert controller.slots == {}
+
+
+def test_guard_stops_every_vm_and_starts_when_the_network_drifts(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6)
+    launcher.drift = ["The VM firewall tables changed."]
+    github.jobs = {1: START}
+    controller.tick(START + 1)
+    assert controller.slots == {} and sorted(github.removed) == [5, 6]
+    assert controller.counters.teardowns == {"network": 2}
+    assert controller.counters.deferrals == {"network": 1}
+    assert logs.count("VM network: The VM firewall tables changed.") == 1
+    controller.tick(START + 2)
+    assert logs.count("VM network: The VM firewall tables changed.") == 1
+    launcher.drift = []
+    controller.tick(START + 3)
+    assert "VM network: restored." in logs and list(controller.slots) == [0]
+
+
+def test_guard_treats_a_failed_check_as_drift_and_skips_stopped_slots(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5, stopped=True)
+    launcher.drift = OSError("nft missing")
+    github.fail = {"remove"}
+    controller.guard()
+    assert controller.drift == ["The VM network could not be checked: nft missing"]
+    assert launcher.stopped == [] and list(controller.slots) == [0]

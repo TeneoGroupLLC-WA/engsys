@@ -431,7 +431,11 @@ class Launcher(Protocol):
     `stop` stops the slot's VM if it runs and deletes the slot's overlay and seed disk.
     """
 
-    def start(self, slot: int, name: str, config: str, memory_mib: int, disk_gib: int) -> None: ...
+    def start(
+        self, slot: int, name: str, config: str, memory_mib: int, disk_gib: int, image: Path
+    ) -> None: ...
+
+    def network_problems(self) -> list[str]: ...
 
     def active(self, slot: int) -> bool: ...
 
@@ -627,6 +631,7 @@ class Controller:
         self.passes = 0
         # Nothing starts until every slot without a record is known to be stopped.
         self.swept = False
+        self.drift: list[str] = []
         self.stopping = False
 
     def save(self) -> None:
@@ -706,6 +711,8 @@ class Controller:
         """Return why another VM cannot start now, or None when it can."""
         if not self.swept:
             return "reconcile"
+        if self.drift:
+            return "network"
         limit = read_limit(self.limits, now, 3 * self.settings.sample_sec)
         if limit is None:
             return "signal"
@@ -787,7 +794,9 @@ class Controller:
             return False
         try:
             record = self.slots[index]
-            self.launcher.start(index, name, config, record.memory_mib, record.disk_gib)
+            self.launcher.start(
+                index, name, config, record.memory_mib, record.disk_gib, self.settings.image
+            )
         except (OSError, subprocess.SubprocessError) as error:
             Counters.bump(self.counters.starts, "boot")
             self.log(f"Slot {index} failed to boot: {error}")
@@ -839,11 +848,27 @@ class Controller:
             if name not in remote.values():
                 self.teardown(index, "unregistered")
 
+    def guard(self) -> None:
+        """Stop every VM when the network isolating them has drifted, for example when a
+        host firewall reload removed the VM tables. Starts wait until it is restored."""
+        try:
+            drift = self.launcher.network_problems()
+        except (OSError, subprocess.SubprocessError) as error:
+            drift = [f"The VM network could not be checked: {error}"]
+        if drift != self.drift:
+            self.log("VM network: " + (" ".join(drift) if drift else "restored."))
+        self.drift = drift
+        if drift:
+            for index in sorted(self.slots):
+                if not self.slots[index].stopped:
+                    self.teardown(index, "network")
+
     def tick(self, now: float) -> None:
         self.passes += 1
         periodic = self.passes % RECONCILE_EVERY == 1
         if periodic or not self.swept:
             self.sweep()
+        self.guard()
         if periodic or any(slot.runner is None for slot in self.slots.values()):
             try:
                 self.reconcile()

@@ -30,11 +30,17 @@ def group(members=(), gid=990):
     return grp.struct_group(("engsys-vm", "x", gid, list(members)))
 
 
-def nobody(uid):
+def slots(uid):
+    if 50000 <= uid < 50016:
+        return user(f"engsys-vm-slot{uid - 50000}")
+    if 1000 <= uid < 1016:
+        return user(f"engsys-vm-slot{uid - 1000}")
+    if 59984 <= uid < 60000:
+        return user(f"engsys-vm-slot{uid - 59984}")
     raise KeyError(uid)
 
 
-def parse(values=VALUES, users=nobody, groups=lambda name: group(), everyone=list):
+def parse(values=VALUES, users=slots, groups=lambda name: group(), everyone=list):
     return vl.parse(values, users=users, groups=groups, everyone=everyone)
 
 
@@ -68,6 +74,11 @@ def test_parse_reads_the_launcher_settings():
         ({"ENGSYS_VM_VCPUS": "65"}, "VCPUS from 1 to 64"),
         ({"ENGSYS_VM_VCPUS": "100"}, "VCPUS from 1 to 64"),
         ({"ENGSYS_VM_SUBNET": "bad"}, "valid VM subnet"),
+        ({"ENGSYS_VM_IMAGE": ""}, "absolute path outside home"),
+        ({"ENGSYS_VM_IMAGE": "images/base.qcow2"}, "absolute path outside home"),
+        ({"ENGSYS_VM_IMAGE": "/home/ci/base.qcow2"}, "absolute path outside home"),
+        ({"ENGSYS_VM_IMAGE": "/root/base.qcow2"}, "absolute path outside home"),
+        ({"ENGSYS_VM_IMAGE": "/run/user/1000/base.qcow2"}, "absolute path outside home"),
     ],
 )
 def test_parse_rejects_invalid_settings(change, message):
@@ -76,7 +87,7 @@ def test_parse_rejects_invalid_settings(change, message):
 
 
 def test_parse_requires_reserved_uids_and_a_dedicated_group():
-    names = {50000: "engsys-vm-slot0", 50015: "engsys-vm-slot15"}
+    names = {50000 + slot: f"engsys-vm-slot{slot}" for slot in range(16)}
 
     def users(uid):
         if uid in names:
@@ -85,10 +96,13 @@ def test_parse_requires_reserved_uids_and_a_dedicated_group():
 
     assert parse(users=users).uid_base == 50000
     names[50004] = "postgres"
-    with pytest.raises(ValueError, match="UID 50004 belongs to postgres, not a VM slot"):
+    with pytest.raises(ValueError, match="UID 50004 belongs to postgres, not engsys-vm-slot4"):
         parse(users=users)
     names[50004] = "engsys-vm-slot5"
     with pytest.raises(ValueError, match="UID 50004 belongs to engsys-vm-slot5"):
+        parse(users=users)
+    del names[50004]
+    with pytest.raises(ValueError, match="Create the account engsys-vm-slot4 with UID 50004"):
         parse(users=users)
     assert parse(groups=lambda name: group(["engsys-vm-slot0", "engsys-vm-slot15"])).gid == 990
     with pytest.raises(
@@ -118,14 +132,18 @@ def device(mode, gid=990, kind=stat.S_IFCHR):
 def test_check_kvm_requires_the_vm_group_only():
     settings = parse()
     vl.check_kvm(settings, device(0o660))
-    vl.check_kvm(settings, device(0o600))
+    vl.check_kvm(settings, device(0o060))
     for bad in (
+        device(0o600),
+        device(0o640),
+        device(0o620),
         device(0o666),
+        device(0o664),
         device(0o661),
         device(0o660, gid=36),
         device(0o660, kind=stat.S_IFREG),
     ):
-        with pytest.raises(ValueError, match="must belong to engsys-vm"):
+        with pytest.raises(ValueError, match="must give engsys-vm read and write"):
             vl.check_kvm(settings, bad)
 
     def gone():
@@ -256,6 +274,7 @@ def make(tmp_path):
         shared = tmp_path / "shared"
         shared.mkdir(exist_ok=True)
         owners = {}
+        readable = {}
         shell = Shell(replies or {})
 
         def create(args):
@@ -272,9 +291,17 @@ def make(tmp_path):
             chown=lambda path, uid, gid: chowned.append((path.name, uid, gid)),
             network_check=lambda network: list(problems),
             owner=lambda path: owners.get(path.name, 0),
+            readable=lambda path, gid: readable.get(path, True),
         )
         return SimpleNamespace(
-            launcher=launcher, shell=shell, chowned=chowned, owners=owners, proc=proc, shared=shared
+            launcher=launcher,
+            shell=shell,
+            chowned=chowned,
+            owners=owners,
+            proc=proc,
+            shared=shared,
+            image=image,
+            readable=readable,
         )
 
     return build
@@ -282,7 +309,7 @@ def make(tmp_path):
 
 def test_start_prepares_private_disks_and_a_tap_then_runs_the_unit(make):
     env = make()
-    env.launcher.start(2, "engsys-vm-host_2-aa", "CONFIG", 4096, 30)
+    env.launcher.start(2, "engsys-vm-host_2-aa", "CONFIG", 4096, 30, env.image)
     directory = env.launcher.directory(2)
     assert oct(directory.stat().st_mode & 0o777) == "0o700"
     assert oct((directory / "disk.qcow2").stat().st_mode & 0o777) == "0o600"
@@ -298,22 +325,33 @@ def test_start_prepares_private_disks_and_a_tap_then_runs_the_unit(make):
         str(directory / "disk.qcow2"),
         "30G",
     )
-    assert calls[1:7] == [
+    assert calls[1:8] == [
         (net.IP, "link", "delete", "dev", "engsys-vmt2"),
         (net.IP, "tuntap", "add", "dev", "engsys-vmt2", "mode", "tap", "user", "50002"),
         (net.IP, "link", "set", "dev", "engsys-vmt2", "master", net.BRIDGE),
-        (vl.BRIDGE_TOOL, "link", "set", "dev", "engsys-vmt2", "isolated", "on", "learning", "off"),
+        (
+            vl.BRIDGE_TOOL,
+            "fdb",
+            "replace",
+            "52:54:00:e5:00:02",
+            "dev",
+            "engsys-vmt2",
+            "master",
+            "static",
+        ),
+        (vl.BRIDGE_TOOL, "link", "set", "dev", "engsys-vmt2", "isolated", "on", "learning", "off")
+        + ("flood", "off", "mcast_flood", "off"),
         (net.IP, "link", "set", "dev", "engsys-vmt2", "up"),
         (vl.SYSTEMCTL, "reset-failed", "engsys-vm-slot2.service"),
     ]
-    run = calls[7]
+    run = calls[8]
     assert run[:4] == (vl.SYSTEMD_RUN, "--unit=engsys-vm-slot2.service", "--collect", "--quiet")
     split = run.index("--")
     assert list(run[4:split]) == [
         f"--property={item}" for item in vl.properties(env.launcher.settings, 2, 4096, directory)
     ]
     assert list(run[split + 1 :]) == vl.qemu(env.launcher.settings, 2, 4096, directory)
-    assert len(calls) == 8
+    assert len(calls) == 9
 
 
 def test_start_replaces_an_old_slot_directory(make):
@@ -321,14 +359,14 @@ def test_start_replaces_an_old_slot_directory(make):
     old = env.launcher.directory(1)
     old.mkdir(parents=True)
     (old / "stale").write_text("x")
-    env.launcher.start(1, "n", "c", 4096, 30)
+    env.launcher.start(1, "n", "c", 4096, 30, env.image)
     assert not (old / "stale").exists()
 
 
 def test_start_refuses_when_the_network_drifted(make):
     env = make(problems=["IPv4 forwarding is off.", "Tables changed."])
     with pytest.raises(net.NetworkError, match="drifted: IPv4 forwarding is off. Tables changed."):
-        env.launcher.start(0, "n", "c", 4096, 30)
+        env.launcher.start(0, "n", "c", 4096, 30, env.image)
     assert env.shell.calls == []
 
 
@@ -341,18 +379,18 @@ def test_start_refuses_while_the_slot_uid_owns_processes_or_files(make):
     (env.proc / "self").mkdir()
     (env.proc / "self" / "status").write_text("Uid:\t50001\n")
     with pytest.raises(OSError, match="Slot 1 UID still owns: process 10"):
-        env.launcher.start(1, "n", "c", 4096, 30)
+        env.launcher.start(1, "n", "c", 4096, 30, env.image)
     assert env.shell.calls == []
     (env.proc / "10" / "status").unlink()
     (env.shared / "nested").mkdir()
     (env.shared / "nested" / "left.sock").write_text("")
     env.owners["left.sock"] = 50001
     with pytest.raises(OSError, match=r"still owns: .*nested/left\.sock"):
-        env.launcher.start(1, "n", "c", 4096, 30)
+        env.launcher.start(1, "n", "c", 4096, 30, env.image)
     env.owners.clear()
     env.owners["nested"] = 50001
     with pytest.raises(OSError, match=r"still owns: .*shared/nested$"):
-        env.launcher.start(1, "n", "c", 4096, 30)
+        env.launcher.start(1, "n", "c", 4096, 30, env.image)
 
 
 def test_leftovers_skip_the_slot_directory_and_unreadable_entries(make, monkeypatch):
@@ -380,7 +418,7 @@ def test_leftovers_skip_the_slot_directory_and_unreadable_entries(make, monkeypa
 def test_start_reports_a_failed_command(make):
     env = make({(vl.QEMU_IMG, "create"): (1, "", "backing file missing")})
     with pytest.raises(OSError, match="create .* failed: backing file missing"):
-        env.launcher.start(0, "n", "c", 4096, 30)
+        env.launcher.start(0, "n", "c", 4096, 30, env.image)
 
 
 def test_active_and_stop_use_the_slot_unit(make):
@@ -446,3 +484,80 @@ def test_build_parses_and_checks_kvm(monkeypatch):
 def test_names_fit_systemd_and_interface_limits():
     assert vl.unit(15) == "engsys-vm-slot15.service"
     assert vl.account(15) == "engsys-vm-slot15"
+
+
+def test_start_uses_the_image_it_is_given_and_requires_group_read(make, tmp_path):
+    env = make()
+    newer = tmp_path / "images" / "newer.qcow2"
+    newer.write_bytes(b"new")
+    env.readable[newer] = False
+    with pytest.raises(OSError, match=f"engsys-vm cannot read {newer}"):
+        env.launcher.start(0, "n", "c", 4096, 30, newer)
+    assert env.shell.calls == []
+    env.readable[newer] = True
+    env.launcher.start(0, "n", "c", 4096, 30, newer)
+    assert env.shell.calls[0][8] == str(newer)
+
+
+def test_start_sets_the_slot_root_mode_despite_the_umask(make):
+    env = make()
+    old = os.umask(0o077)
+    try:
+        env.launcher.start(0, "n", "c", 4096, 30, env.image)
+    finally:
+        os.umask(old)
+    assert oct(env.launcher.settings.root.stat().st_mode & 0o777) == "0o711"
+
+
+def test_network_problems_checks_the_launchers_network(make):
+    env = make(problems=["IPv4 forwarding is off."])
+    assert env.launcher.network_problems() == ["IPv4 forwarding is off."]
+
+
+def test_active_and_stop_report_systemd_errors(make):
+    for code in (0, 3, 4):
+        assert make({(vl.SYSTEMCTL, "is-active"): (code, "")}).launcher.active(0) is (code == 0)
+    env = make({(vl.SYSTEMCTL, "is-active"): (1, "", "bus down")})
+    with pytest.raises(OSError, match="state of engsys-vm-slot0.service is unknown: bus down"):
+        env.launcher.active(0)
+    env = make(
+        {(vl.SYSTEMCTL, "stop"): (1, "", "access denied"), (vl.SYSTEMCTL, "is-active"): (3, "")}
+    )
+    with pytest.raises(OSError, match="engsys-vm-slot0.service did not stop: access denied"):
+        env.launcher.stop(0)
+    assert len(env.shell.calls) == 1
+    env = make(
+        {(vl.SYSTEMCTL, "stop"): (5, "", "not loaded"), (vl.SYSTEMCTL, "is-active"): (4, "")}
+    )
+    env.launcher.stop(0)
+
+
+def test_group_readable_needs_read_on_the_file_and_search_on_each_parent(tmp_path, monkeypatch):
+    modes = {}
+
+    def fake_stat(self, *args, **kwargs):
+        mode, gid = modes.get(str(self), (0o755 | stat.S_IFDIR, 0))
+        return SimpleNamespace(st_mode=mode, st_gid=gid)
+
+    monkeypatch.setattr(vl.Path, "stat", fake_stat)
+    image = vl.Path("/srv/vm/base.qcow2")
+    modes[str(image)] = (0o640 | stat.S_IFREG, 990)
+    assert vl.group_readable(image, 990)
+    assert not vl.group_readable(image, 991)
+    modes[str(image)] = (0o604 | stat.S_IFREG, 0)
+    assert vl.group_readable(image, 991)
+    modes[str(image)] = (0o600 | stat.S_IFREG, 990)
+    assert not vl.group_readable(image, 990)
+    modes[str(image)] = (0o640 | stat.S_IFREG, 990)
+    modes["/srv/vm"] = (0o750 | stat.S_IFDIR, 0)
+    assert not vl.group_readable(image, 990)
+    modes["/srv/vm"] = (0o710 | stat.S_IFDIR, 990)
+    assert vl.group_readable(image, 990)
+    modes["/srv/vm"] = (0o701 | stat.S_IFDIR, 0)
+    assert vl.group_readable(image, 990)
+
+    def missing(self, *args, **kwargs):
+        raise FileNotFoundError(str(self))
+
+    monkeypatch.setattr(vl.Path, "stat", missing)
+    assert not vl.group_readable(image, 990)

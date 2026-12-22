@@ -235,9 +235,13 @@ def check(
     problems = []
     try:
         expected = (state / "network.sha256").read_text(encoding="ascii").strip()
+        loaded = (state / "network.nft").read_text(encoding="ascii")
     except OSError:
+        expected = loaded = ""
+    if not expected:
         problems.append("The VM network has not been loaded.")
-        expected = ""
+    elif loaded != rules(network):
+        problems.append("The loaded VM firewall rules are for other settings.")
     try:
         if expected and table_digest(run) != expected:
             problems.append("The VM firewall tables changed.")
@@ -280,6 +284,11 @@ def load(
     overlapping = routes_overlap(network, run)
     if overlapping:
         raise NetworkError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    text = state / "network.nft"
+    text.write_text(rules(network), encoding="ascii")
+    # Validate the rules before changing anything on the host.
+    require(run, NFT, "--check", "--file", str(text))
     if run((IP, "link", "show", "dev", BRIDGE)).returncode:
         require(run, IP, "link", "add", "name", BRIDGE, "type", "bridge")
     # Remove any address from an earlier subnet before adding the gateway.
@@ -287,10 +296,6 @@ def load(
     gateway = f"{network.gateway}/{network.subnet.prefixlen}"
     require(run, IP, "address", "add", gateway, "dev", BRIDGE)
     require(run, IP, "link", "set", "dev", BRIDGE, "up")
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    text = state / "network.nft"
-    text.write_text(rules(network), encoding="ascii")
-    require(run, NFT, "--check", "--file", str(text))
     require(run, NFT, "--file", str(text))
     (state / "network.sha256").write_text(table_digest(run) + "\n", encoding="ascii")
     forwarding.write_text("1\n", encoding="ascii")
@@ -305,17 +310,20 @@ def unload(run: Runner = execute, state: Path = RUN) -> None:
 
     Refuses while any VM tap exists, so a running guest never loses its filtering.
     """
-    links = run((IP, "-j", "link", "show", "master", BRIDGE))
-    taps = [
-        str(link.get("ifname"))
-        for link in (json.loads(links.stdout or "[]") if not links.returncode else [])
-        if str(link.get("ifname", "")).startswith("engsys-vmt")
-    ]
-    if taps:
-        raise NetworkError(f"Stop the VMs first; taps remain: {', '.join(taps)}.")
+    present = not run((IP, "link", "show", "dev", BRIDGE)).returncode
+    if present:
+        links = require(run, IP, "-j", "link", "show", "master", BRIDGE)
+        taps = [
+            str(link.get("ifname"))
+            for link in json.loads(links or "[]")
+            if str(link.get("ifname", "")).startswith("engsys-vmt")
+        ]
+        if taps:
+            raise NetworkError(f"Stop the VMs first; taps remain: {', '.join(taps)}.")
     for family in ("inet", "bridge"):
-        run((NFT, "destroy", "table", family, TABLE))
-    run((IP, "link", "delete", "dev", BRIDGE))
+        require(run, NFT, "destroy", "table", family, TABLE)
+    if present:
+        require(run, IP, "link", "delete", "dev", BRIDGE)
     if docker_present(run):
         for rule in docker_rules():
             while not run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:

@@ -203,6 +203,7 @@ def healthy(tmp_path, docker=False, digest=None):
     forwarding.write_text("1\n")
     replies = tables()
     (state / "network.sha256").write_text((digest or net.table_digest(Shell(replies))) + "\n")
+    (state / "network.nft").write_text(net.rules(net.parse(VALUES)))
     address = [
         {"flags": ["BROADCAST", "UP"], "addr_info": [{"local": "10.231.0.1", "prefixlen": 24}]}
     ]
@@ -260,6 +261,22 @@ def test_check_reports_a_network_that_was_never_loaded(tmp_path, network):
         "The bridge engsys-vmbr is down or has the wrong addresses.",
     ]
     replies, forwarding, state = healthy(tmp_path)
+    (state / "network.sha256").write_text("\n")
+    assert net.check(network, Shell(replies), forwarding, state) == [
+        "The VM network has not been loaded."
+    ]
+    replies, forwarding, state = healthy(tmp_path)
+    (state / "network.nft").unlink()
+    assert net.check(network, Shell(replies), forwarding, state) == [
+        "The VM network has not been loaded."
+    ]
+    replies, forwarding, state = healthy(tmp_path)
+    other = net.parse(VALUES | {"ENGSYS_VM_DNS_RESOLVERS": "192.0.2.99"})
+    (state / "network.nft").write_text(net.rules(other))
+    assert net.check(network, Shell(replies), forwarding, state) == [
+        "The loaded VM firewall rules are for other settings."
+    ]
+    replies, forwarding, state = healthy(tmp_path)
     replies[(net.NFT, "-j", "-n", "list", "table", "inet")] = (1, "")
     assert net.check(network, Shell(replies), forwarding, state) == [
         "The inet VM table is missing."
@@ -300,11 +317,11 @@ def test_load_creates_the_bridge_loads_tables_and_records_the_digest(tmp_path, n
     assert (state / "network.sha256").read_text() == net.table_digest(Shell(tables())) + "\n"
     calls = shell.calls
     order = [
+        (net.NFT, "--check", "--file", rules),
         (net.IP, "link", "add", "name", net.BRIDGE, "type", "bridge"),
         (net.IP, "address", "flush", "dev", net.BRIDGE),
         (net.IP, "address", "add", "10.231.0.1/24", "dev", net.BRIDGE),
         (net.IP, "link", "set", "dev", net.BRIDGE, "up"),
-        (net.NFT, "--check", "--file", rules),
         (net.NFT, "--file", rules),
         (net.IPTABLES, "-w", "-I", "DOCKER-USER", "-i", net.BRIDGE, "-j", "ACCEPT"),
         (net.IPTABLES, "-w", "-I", "DOCKER-USER", "-o", net.BRIDGE, "-j", "ACCEPT"),
@@ -352,6 +369,7 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
         (net.IPTABLES, "-w", "-n", "-L", "DOCKER-USER"): (0, ""),
         (net.IPTABLES, "-w", "-C"): checked,
         (net.IPTABLES, "-w", "-D"): deleted,
+        (net.IP, "-j", "link", "show", "master", net.BRIDGE): (0, json.dumps([{"ifname": "x"}])),
     }
     shell = Shell(replies)
     net.unload(shell, state)
@@ -360,7 +378,18 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
     assert (net.NFT, "destroy", "table", "bridge", net.TABLE) in shell.calls
     assert (net.IP, "link", "delete", "dev", net.BRIDGE) in shell.calls
     assert not (state / "network.sha256").exists()
-    net.unload(Shell({(net.IPTABLES,): (1, ""), (net.IP, "-j", "link"): (1, "")}), state)
+    absent = Shell({(net.IPTABLES,): (1, ""), (net.IP, "link", "show"): (1, "")})
+    net.unload(absent, state)
+    assert (net.IP, "link", "delete", "dev", net.BRIDGE) not in absent.calls
+    assert not any(call[:3] == (net.IP, "-j", "link") for call in absent.calls)
+    failing = Shell(
+        {(net.NFT, "destroy"): (1, "", "netlink error"), (net.IP, "link", "show"): (1, "")}
+    )
+    with pytest.raises(net.NetworkError, match="netlink error"):
+        net.unload(failing, state)
+    unlisted = Shell({(net.IP, "-j", "link"): (1, "", "bus error")})
+    with pytest.raises(net.NetworkError, match="bus error"):
+        net.unload(unlisted, state)
 
 
 def test_unload_refuses_while_vm_taps_remain(tmp_path):
@@ -368,7 +397,7 @@ def test_unload_refuses_while_vm_taps_remain(tmp_path):
     shell = Shell({(net.IP, "-j", "link", "show", "master", net.BRIDGE): (0, json.dumps(links))})
     with pytest.raises(net.NetworkError, match="taps remain: engsys-vmt2, engsys-vmt5"):
         net.unload(shell, tmp_path)
-    assert len(shell.calls) == 1
+    assert len(shell.calls) == 2
 
 
 def test_read_env_skips_comments_and_blank_lines(tmp_path):
@@ -401,3 +430,10 @@ def test_main_runs_each_action(tmp_path, monkeypatch, capsys):
 def test_execute_runs_a_command_and_captures_text():
     result = net.execute(["/bin/echo", "hi"])
     assert (result.returncode, result.stdout) == (0, "hi\n")
+
+
+def test_load_changes_nothing_when_the_rules_do_not_validate(tmp_path, network):
+    shell = Shell(routes() | {(net.NFT, "--check"): (1, "", "syntax error")})
+    with pytest.raises(net.NetworkError, match="syntax error"):
+        net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
+    assert [call[0] for call in shell.calls] == [net.IP, net.NFT]

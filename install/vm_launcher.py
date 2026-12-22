@@ -80,15 +80,24 @@ def parse(
     if not re.fullmatch(r"[1-9][0-9]?", vcpus_text) or int(vcpus_text) > 64:
         raise ValueError("Set ENGSYS_VM_VCPUS from 1 to 64.")
     uid_base = int(uid_text)
+    image = Path(values.get("ENGSYS_VM_IMAGE", ""))
+    # The VM units set ProtectHome=yes, which hides these trees from QEMU.
+    if not image.is_absolute() or any(
+        image.is_relative_to(hidden) for hidden in (Path("/home"), Path("/root"), Path("/run/user"))
+    ):
+        raise ValueError("Set ENGSYS_VM_IMAGE to an absolute path outside home directories.")
     if uid_base + vm_network.MAX_SLOTS > 60000:
         raise ValueError("ENGSYS_VM_UID_BASE leaves no room for the VM slot UIDs.")
     for slot in range(vm_network.MAX_SLOTS):
+        # systemd needs an account to run a unit under a UID.
         try:
             name = users(uid_base + slot).pw_name
-        except KeyError:
-            continue
+        except KeyError as error:
+            raise ValueError(
+                f"Create the account {account(slot)} with UID {uid_base + slot}."
+            ) from error
         if name != account(slot):
-            raise ValueError(f"UID {uid_base + slot} belongs to {name}, not a VM slot.")
+            raise ValueError(f"UID {uid_base + slot} belongs to {name}, not {account(slot)}.")
     try:
         entry = groups(group)
     except KeyError as error:
@@ -107,7 +116,7 @@ def parse(
         gid=entry.gr_gid,
         group=group,
         vcpus=int(vcpus_text),
-        image=Path(values.get("ENGSYS_VM_IMAGE", "")),
+        image=image,
         network=vm_network.parse(values),
     )
 
@@ -118,8 +127,29 @@ def check_kvm(settings: LaunchSettings, device: Path = KVM) -> None:
         info = device.stat()
     except OSError as error:
         raise ValueError("/dev/kvm is missing: enable hardware virtualization.") from error
-    if not stat.S_ISCHR(info.st_mode) or info.st_gid != settings.gid or info.st_mode & 0o007:
-        raise ValueError(f"/dev/kvm must belong to {settings.group} with no access for others.")
+    if (
+        not stat.S_ISCHR(info.st_mode)
+        or info.st_gid != settings.gid
+        or info.st_mode & 0o060 != 0o060
+        or info.st_mode & 0o007
+    ):
+        raise ValueError(
+            f"/dev/kvm must give {settings.group} read and write, and others no access."
+        )
+
+
+def group_readable(path: Path, gid: int) -> bool:
+    """Whether a member of the group can read the file and reach it."""
+
+    def allows(info: os.stat_result, group_bit: int, other_bit: int) -> bool:
+        return bool(info.st_mode & other_bit or (info.st_gid == gid and info.st_mode & group_bit))
+
+    try:
+        if not allows(path.stat(), stat.S_IRGRP, stat.S_IROTH):
+            return False
+        return all(allows(parent.stat(), stat.S_IXGRP, stat.S_IXOTH) for parent in path.parents)
+    except OSError:
+        return False
 
 
 def seed(name: str, config: str, network: dict[str, object]) -> bytes:
@@ -229,6 +259,7 @@ class QemuLauncher:
         chown: Callable[[Path, int, int], None] = os.chown,
         network_check: Callable[[Network], list[str]] = vm_network.check,
         owner: Callable[[Path], int] = lambda path: path.lstat().st_uid,
+        readable: Callable[[Path, int], bool] = group_readable,
     ) -> None:
         self.settings = settings
         self.run = run
@@ -237,6 +268,7 @@ class QemuLauncher:
         self.chown = chown
         self.network_check = network_check
         self.owner = owner
+        self.readable = readable
 
     def directory(self, slot: int) -> Path:
         return self.settings.root / str(slot)
@@ -273,16 +305,26 @@ class QemuLauncher:
                         continue
         return found
 
-    def start(self, slot: int, name: str, config: str, memory_mib: int, disk_gib: int) -> None:
-        problems = self.network_check(self.settings.network)
+    def network_problems(self) -> list[str]:
+        """Return every way the VM network has drifted from what was loaded."""
+        return self.network_check(self.settings.network)
+
+    def start(
+        self, slot: int, name: str, config: str, memory_mib: int, disk_gib: int, image: Path
+    ) -> None:
+        problems = self.network_problems()
         if problems:
             raise NetworkError("The VM network has drifted: " + " ".join(problems))
+        if not self.readable(image, self.settings.gid):
+            raise OSError(f"The VM group {self.settings.group} cannot read {image}.")
         leftovers = self.leftovers(slot)
         if leftovers:
             raise OSError(f"Slot {slot} UID still owns: {', '.join(leftovers[:5])}")
         uid, gid = self.settings.uid(slot), self.settings.gid
         directory = self.directory(slot)
-        self.settings.root.mkdir(mode=0o711, exist_ok=True)
+        self.settings.root.mkdir(exist_ok=True)
+        # Set the mode explicitly: the controller's umask may be stricter.
+        self.settings.root.chmod(0o711)
         shutil.rmtree(directory, ignore_errors=True)
         directory.mkdir(mode=0o700)
         disk = directory / DISK_NAME
@@ -295,7 +337,7 @@ class QemuLauncher:
             "-F",
             "qcow2",
             "-b",
-            str(self.settings.image),
+            str(image),
             str(disk),
             f"{disk_gib}G",
         )
@@ -310,7 +352,33 @@ class QemuLauncher:
         self.run((vm_network.IP, "link", "delete", "dev", device))
         self.require(vm_network.IP, "tuntap", "add", "dev", device, "mode", "tap", "user", str(uid))
         self.require(vm_network.IP, "link", "set", "dev", device, "master", vm_network.BRIDGE)
-        self.require(BRIDGE_TOOL, "link", "set", "dev", device, "isolated", "on", "learning", "off")
+        # Only frames for this guest's MAC reach its tap: no unknown-unicast or multicast
+        # flooding, so a guest cannot see replies meant for another slot.
+        self.require(
+            BRIDGE_TOOL,
+            "fdb",
+            "replace",
+            vm_network.mac(slot),
+            "dev",
+            device,
+            "master",
+            "static",
+        )
+        self.require(
+            BRIDGE_TOOL,
+            "link",
+            "set",
+            "dev",
+            device,
+            "isolated",
+            "on",
+            "learning",
+            "off",
+            "flood",
+            "off",
+            "mcast_flood",
+            "off",
+        )
         self.require(vm_network.IP, "link", "set", "dev", device, "up")
         self.run((SYSTEMCTL, "reset-failed", unit(slot)))
         arguments = [SYSTEMD_RUN, f"--unit={unit(slot)}", "--collect", "--quiet"]
@@ -321,11 +389,17 @@ class QemuLauncher:
 
     def active(self, slot: int) -> bool:
         result = self.run((SYSTEMCTL, "is-active", "--quiet", unit(slot)))
+        # 3 is inactive or failed and 4 is an unknown unit; anything else is an error.
+        if result.returncode not in (0, 3, 4):
+            raise OSError(f"The state of {unit(slot)} is unknown: {result.stderr.strip()}")
         return result.returncode == 0
 
     def stop(self, slot: int) -> None:
         """Stop the VM and delete its tap device, overlay, and seed. Safe to repeat."""
-        self.run((SYSTEMCTL, "stop", unit(slot)))
+        result = self.run((SYSTEMCTL, "stop", unit(slot)))
+        # 5 means the unit is not loaded, which is already stopped.
+        if result.returncode not in (0, 5):
+            raise OSError(f"{unit(slot)} did not stop: {result.stderr.strip()}")
         if self.active(slot):
             raise OSError(f"{unit(slot)} did not stop.")
         self.run((SYSTEMCTL, "reset-failed", unit(slot)))
