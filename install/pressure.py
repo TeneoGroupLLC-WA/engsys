@@ -33,6 +33,7 @@ NUMBER = re.compile(r"(?:0|[1-9][0-9]{0,8})")
 DECIMAL = re.compile(r"(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,2})?")
 VM_UNITS = "engsys-vm-slot-*.service"
 MAX_MULTIPLIER = 64
+COUNT_TIMEOUT = 10
 
 
 class SettingsError(ValueError):
@@ -157,6 +158,12 @@ def parse(values: dict[str, str], total_mib: int) -> Settings:
     ).split(",")
     if len(set(names)) != len(names) or not all(POOL.fullmatch(name) for name in names):
         raise SettingsError("Set ENGSYS_PRESSURE_POOLS to distinct, comma-separated pool names.")
+    known = {"ENGSYS_PRESSURE_POOLS", "ENGSYS_PRESSURE_SAMPLE_SEC"} | {
+        f"ENGSYS_PRESSURE_{pool.upper()}_{name}" for pool in MAXIMUMS for name in LADDER_DEFAULTS
+    }
+    misspelled = {key for key in values if key.startswith("ENGSYS_PRESSURE_")} - known
+    if misspelled:
+        raise SettingsError(f"Unknown governor settings: {', '.join(sorted(misspelled))}.")
     unknown = set(names) - set(MAXIMUMS)
     if unknown:
         raise SettingsError(f"No governor pool is defined for: {', '.join(sorted(unknown))}.")
@@ -264,12 +271,18 @@ class Signals:
             if len(self.history) == 1:
                 return 0.0
             earliest = self.history[-2]
-        return max(0, latest.swapped_in - earliest.swapped_in) / (latest.at - earliest.at)
+        elapsed = latest.at - earliest.at
+        if elapsed <= 0:
+            return 0.0
+        return max(0, latest.swapped_in - earliest.swapped_in) / elapsed
 
 
 @dataclass(frozen=True)
 class Pool:
-    """One pool's ladder position. Timers hold the time a condition began, or None."""
+    """One pool's ladder position.
+
+    Times come from a monotonic clock. Each timer holds the time a condition began, or None.
+    """
 
     limit: int
     multiplier: int = 1
@@ -280,6 +293,7 @@ class Pool:
     last_down: float | None = None
     last_up: float | None = None
     drained_since: float | None = None
+    quiet_since: float | None = None
     steps_down: int = 0
     steps_up: int = 0
 
@@ -303,8 +317,8 @@ def advance(pool: Pool, rules: Ladder, signals: Signals, running: int, now: floa
     if running <= pool.limit and drained is None:
         drained = now
     pool = replace(pool, drained_since=drained)
-    if pool.multiplier > 1 and held(pool.last_down, now, rules.repeat_window):
-        pool = replace(pool, multiplier=1)
+    if pool.multiplier > 1 and held(pool.quiet_since, now, rules.repeat_window):
+        pool = replace(pool, multiplier=1, quiet_since=None)
 
     if high:
         pool = replace(
@@ -316,7 +330,12 @@ def advance(pool: Pool, rules: Ladder, signals: Signals, running: int, now: floa
         )
         ready = pool.last_down is None or held(pool.drained_since, now, rules.drain_hold)
         if pool.limit > rules.floor and held(pool.high_since, now, rules.down_hold) and ready:
-            repeated = pool.last_up is not None and now - pool.last_up <= rules.repeat_window
+            # Double the climb holds once per oscillation: a step down after a step up.
+            repeated = (
+                pool.last_up is not None
+                and (pool.last_down is None or pool.last_up > pool.last_down)
+                and now - pool.last_up <= rules.repeat_window
+            )
             limit = pool.limit - 1
             pool = replace(
                 pool,
@@ -325,6 +344,7 @@ def advance(pool: Pool, rules: Ladder, signals: Signals, running: int, now: floa
                 if repeated
                 else pool.multiplier,
                 last_down=now,
+                quiet_since=now,
                 drained_since=now if running <= limit else None,
                 steps_down=pool.steps_down + 1,
             )
@@ -347,45 +367,39 @@ def advance(pool: Pool, rules: Ladder, signals: Signals, running: int, now: floa
 
     if pool.limit >= rules.maximum:
         return pool
-    if held(pool.clear_since, now, hold(rules.clear_hold)) or (
-        pool.limit < rules.maximum - 1 and held(pool.resume_since, now, hold(rules.resume_hold))
-    ):
-        return replace(
-            pool,
-            limit=pool.limit + 1,
-            last_up=now,
-            resume_since=now,
-            clear_since=now if clear else None,
-            steps_up=pool.steps_up + 1,
-        )
+    up = replace(pool, limit=pool.limit + 1, last_up=now, steps_up=pool.steps_up + 1)
+    if held(pool.clear_since, now, hold(rules.clear_hold)):
+        return replace(up, resume_since=now, clear_since=now)
+    if pool.limit < rules.maximum - 1 and held(pool.resume_since, now, hold(rules.resume_hold)):
+        # A Resume step leaves an All clear period running.
+        return replace(up, resume_since=now)
     return pool
 
 
-SAVED = ("limit", "multiplier", "last_down", "last_up", "steps_down", "steps_up")
+SAVED = ("limit", "multiplier", "steps_down", "steps_up")
 
 
-def restore(saved: dict[str, object], rules: Ladder) -> Pool:
-    """Resume a saved position, clamped to the pool's current floor and maximum."""
+def restore(saved: dict[str, object], rules: Ladder, now: float) -> Pool:
+    """Resume a saved position, clamped to the pool's current floor and maximum.
+
+    An escalated hold stays escalated for a full repeat window after the restart.
+    """
     if not saved:
         return Pool(rules.maximum)
-    if set(saved) != set(SAVED):
-        raise ValueError("The governor state file is invalid.")
-    limit, multiplier, last_down, last_up, steps_down, steps_up = (saved[key] for key in SAVED)
-    counts = (limit, multiplier, steps_down, steps_up)
-    times = (last_down, last_up)
-    if (
-        not all(type(value) is int and value >= 0 for value in counts)
-        or not all(value is None or type(value) in (int, float) for value in times)
-        or not 1 <= multiplier <= MAX_MULTIPLIER  # type: ignore[operator]
+    if set(saved) != set(SAVED) or not all(
+        type(saved[key]) is int and saved[key] >= 0  # type: ignore[operator]
+        for key in SAVED
     ):
         raise ValueError("The governor state file is invalid.")
+    limit, multiplier, steps_down, steps_up = (int(saved[key]) for key in SAVED)  # type: ignore[call-overload]
+    if not 1 <= multiplier <= MAX_MULTIPLIER:
+        raise ValueError("The governor state file is invalid.")
     return Pool(
-        max(rules.floor, min(rules.maximum, limit)),  # type: ignore[call-overload]
-        multiplier,  # type: ignore[arg-type]
-        last_down=last_down,  # type: ignore[arg-type]
-        last_up=last_up,  # type: ignore[arg-type]
-        steps_down=steps_down,  # type: ignore[arg-type]
-        steps_up=steps_up,  # type: ignore[arg-type]
+        max(rules.floor, min(rules.maximum, limit)),
+        multiplier,
+        quiet_since=now if multiplier > 1 else None,
+        steps_down=steps_down,
+        steps_up=steps_up,
     )
 
 
@@ -414,6 +428,7 @@ def running_vms() -> int:
         check=True,
         capture_output=True,
         text=True,
+        timeout=COUNT_TIMEOUT,
     ).stdout
     return len([line for line in listing.splitlines() if line.strip()])
 
@@ -430,9 +445,15 @@ def write_atomic(path: Path, content: str, mode: int = 0o644) -> None:
             temporary.write(content)
             temporary.flush()
             os.fchmod(temporary.fileno(), mode)
+            os.fsync(temporary.fileno())
             staging.replace(path)
         finally:
             staging.unlink(missing_ok=True)
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 METRICS = {
@@ -442,7 +463,7 @@ METRICS = {
     "engsys_pressure_running": ("gauge", "Units of work running in the pool."),
     "engsys_pressure_state": ("gauge", "1 for the pool's current ladder condition."),
     "engsys_pressure_steps_total": ("counter", "Ladder steps by direction."),
-    "engsys_pressure_signal_error": ("gauge", "1 while a memory signal cannot be read."),
+    "engsys_pressure_signal_error": ("gauge", "1 while a signal or running count is unreadable."),
     "engsys_pressure_memory_some_ratio": ("gauge", "Memory pressure some, as a fraction."),
     "engsys_pressure_swapin_pages_per_second": ("gauge", "Swap-in rate over the window."),
     "engsys_pressure_memory_available_bytes": ("gauge", "MemAvailable at the last sample."),
@@ -453,7 +474,7 @@ CONDITIONS = ("high", "holding", "resume", "clear", "error")
 def metrics(
     pools: dict[str, Pool],
     settings: Settings,
-    running: dict[str, int],
+    running: dict[str, int | None],
     signals: Signals,
     error: bool,
     now: float,
@@ -465,7 +486,9 @@ def metrics(
         label = f'pool="{name}"'
         samples["engsys_pressure_limit"].append(f"{{{label}}} {pool.limit}")
         samples["engsys_pressure_max"].append(f"{{{label}}} {settings.pools[name].maximum}")
-        samples["engsys_pressure_running"].append(f"{{{label}}} {running.get(name, 0)}")
+        count = running.get(name)
+        if count is not None:
+            samples["engsys_pressure_running"].append(f"{{{label}}} {count}")
         for condition in CONDITIONS:
             samples["engsys_pressure_state"].append(
                 f'{{{label},state="{condition}"}} {int(pool.condition == condition)}'
@@ -508,11 +531,19 @@ class Governor:
     signals: Signals = field(default_factory=Signals)
 
     @classmethod
-    def start(cls, settings: Settings, saved: dict[str, dict[str, object]]) -> Governor:
+    def start(cls, settings: Settings, saved: dict[str, dict[str, object]], now: float) -> Governor:
         return cls(
             settings,
-            {name: restore(saved.get(name, {}), rules) for name, rules in settings.pools.items()},
+            {
+                name: restore(saved.get(name, {}), rules, now)
+                for name, rules in settings.pools.items()
+            },
         )
+
+    @classmethod
+    def at_floor(cls, settings: Settings) -> Governor:
+        """Start every pool at its floor, as after an error, when saved state is unusable."""
+        return cls(settings, {name: Pool(rules.floor) for name, rules in settings.pools.items()})
 
     def reload(self, settings: Settings) -> None:
         """Apply new settings to the next decision. A lower maximum clamps the limit."""
@@ -529,7 +560,8 @@ class Governor:
         }
         self.settings = settings
 
-    def tick(self, read: Callable[[], Sample], running: dict[str, int], now: float) -> bool:
+    def tick(self, read: Callable[[], Sample], running: dict[str, int | None], now: float) -> bool:
+        """Advance every pool. A pool whose running count is unknown drops to its floor."""
         try:
             self.signals.add(read())
         except (OSError, ValueError, KeyError, IndexError):
@@ -537,14 +569,26 @@ class Governor:
                 name: errored(pool, self.settings.pools[name]) for name, pool in self.pools.items()
             }
             return False
-        self.pools = {
-            name: advance(pool, self.settings.pools[name], self.signals, running.get(name, 0), now)
-            for name, pool in self.pools.items()
-        }
-        return True
+        pools = {}
+        for name, pool in self.pools.items():
+            count = running.get(name)
+            rules = self.settings.pools[name]
+            pools[name] = (
+                errored(pool, rules)
+                if count is None
+                else advance(pool, rules, self.signals, count, now)
+            )
+        self.pools = pools
+        return None not in (running.get(name) for name in self.pools)
 
-    def limits(self) -> str:
-        return json.dumps({name: pool.limit for name, pool in self.pools.items()}, sort_keys=True)
+    def limits(self, generated: float) -> str:
+        return json.dumps(
+            {
+                "generated": int(generated),
+                "limits": {name: pool.limit for name, pool in self.pools.items()},
+            },
+            sort_keys=True,
+        )
 
 
 def load_state(path: Path) -> dict[str, dict[str, object]]:
@@ -557,23 +601,38 @@ def load_state(path: Path) -> dict[str, dict[str, object]]:
     return saved
 
 
+def count_running(name: str) -> int | None:
+    try:
+        return RUNNING[name]()
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"engsys pressure: cannot count {name} work: {error}", file=sys.stderr)
+        return None
+
+
 def run(
     settings_path: Path,
     metrics_path: Path,
     *,
     proc: Path = PROC,
-    clock: Callable[[], float] = time.time,
+    clock: Callable[[], float] = time.monotonic,
+    wall: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
     cycles: int | None = None,
 ) -> None:
-    total = total_memory_mib(proc)
-    governor = Governor.start(parse(read_env(settings_path), total), load_state(STATE))
     pending = {"reload": False}
 
     def request_reload(_signum: int, _frame: FrameType | None) -> None:
         pending["reload"] = True
 
+    # Install the handler first, so a reload during startup cannot end the process.
     signal.signal(signal.SIGHUP, request_reload)
+    total = total_memory_mib(proc)
+    settings = parse(read_env(settings_path), total)
+    try:
+        governor = Governor.start(settings, load_state(STATE), clock())
+    except (ValueError, UnicodeError) as error:
+        print(f"engsys pressure: starting every pool at its floor: {error}", file=sys.stderr)
+        governor = Governor.at_floor(settings)
     count = 0
     while cycles is None or count < cycles:
         count += 1
@@ -585,18 +644,16 @@ def run(
             except (OSError, ValueError) as error:
                 print(f"engsys pressure: kept previous settings: {error}", file=sys.stderr)
         now = clock()
-        running = {}
-        for name in governor.pools:
-            try:
-                running[name] = RUNNING[name]()
-            except (OSError, subprocess.CalledProcessError):
-                running[name] = governor.settings.pools[name].maximum
+        running = {name: count_running(name) for name in governor.pools}
         healthy = governor.tick(partial(read_sample, proc, now), running, now)
+        stamp = wall()
         write_atomic(STATE, snapshot(governor.pools) + "\n", 0o600)
-        write_atomic(LIMITS, governor.limits() + "\n")
+        write_atomic(LIMITS, governor.limits(stamp) + "\n")
         write_atomic(
             metrics_path,
-            metrics(governor.pools, governor.settings, running, governor.signals, not healthy, now),
+            metrics(
+                governor.pools, governor.settings, running, governor.signals, not healthy, stamp
+            ),
         )
         sleep(governor.settings.sample_sec)
 

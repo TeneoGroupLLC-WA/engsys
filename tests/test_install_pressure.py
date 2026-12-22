@@ -46,6 +46,10 @@ def test_unit_runs_the_installed_governor_with_hardening():
         "StateDirectory=engsys-pressure",
         "RuntimeDirectory=engsys-pressure",
         "RuntimeDirectoryMode=0755",
+        "RuntimeDirectoryPreserve=restart",
+        "Type=exec",
+        "Restart=always",
+        "RestartSec=5s",
         "CapabilityBoundingSet=",
         "ProtectSystem=strict",
         "PrivateNetwork=yes",
@@ -104,6 +108,8 @@ def host(monkeypatch, tmp_path):
         ("same", "active", "reload"),
         ("same", "failed", "restart"),
         ("older", "active", "restart"),
+        ("unit", "active", "restart"),
+        ("no-unit", "active", "restart"),
     ],
 )
 def test_apply_publishes_and_reloads_only_an_unchanged_running_governor(
@@ -112,12 +118,20 @@ def test_apply_publishes_and_reloads_only_an_unchanged_running_governor(
     home, published, checks, made = host
     exporter = tmp_path.resolve()
     current = Path(pressure.__file__).read_text(encoding="utf-8")
+    systemd = tmp_path / "systemd"
     if installed:
         home.mkdir(parents=True)
         (home / "pressure.py").write_text("x")
-    monkeypatch.setattr(
-        installer, "root_text", Mock(return_value=current if installed == "same" else "old")
-    )
+        if installed != "no-unit":
+            systemd.mkdir()
+            (systemd / "engsys-pressure.service").write_text("x")
+    texts = {
+        home / "pressure.py": "old" if installed == "older" else current,
+        systemd / "engsys-pressure.service": "old"
+        if installed == "unit"
+        else installer.unit(exporter),
+    }
+    monkeypatch.setattr(installer, "root_text", lambda path: texts[path])
     runner = Mock(side_effect=lambda *args, **kwargs: f"{state}\n" if "show" in args else "")
     monkeypatch.setattr(installer, "command", runner)
     installer.install({"ENGSYS_VM_MAX": "1"}, exporter, TOTAL, apply=True)
@@ -130,7 +144,7 @@ def test_apply_publishes_and_reloads_only_an_unchanged_running_governor(
     assert published == {
         home / "pressure.py": current,
         home / "settings.env": "ENGSYS_VM_MAX=1\n",
-        tmp_path / "systemd" / "engsys-pressure.service": installer.unit(exporter),
+        systemd / "engsys-pressure.service": installer.unit(exporter),
     }
     assert runner.call_args_list == [
         call(

@@ -92,7 +92,9 @@ A VM's not-yet-used memory is its configured size minus the resident memory of i
 
 ### Publishing limits
 
-The governor runs as `engsys-pressure.service`. After each sample it writes every pool's limit to `/run/engsys-pressure/limits.json`, for example `{"vm": 1}`. The admission code for each pool reads that file and applies its own running count. The governor counts running work itself, so it can tell when a pool has drained. For `vm`, it counts the active `engsys-vm-slot-*` units. A root-only state file under `/var/lib/engsys-pressure` keeps each pool's limit, multiplier, last steps, and step counters. [Install the governor](operations.md#install-the-pressure-governor)
+The governor runs as `engsys-pressure.service`. After each sample it writes every pool's limit and the Unix time to `/run/engsys-pressure/limits.json`, for example `{"generated": 1767000000, "limits": {"vm": 1}}`. The admission code for each pool reads that file and applies its own running count. Admission fails closed: it starts nothing when the file is missing, unreadable, or older than three sample intervals. The governor counts running work itself, so it can tell when a pool has drained. For `vm`, it counts the active `engsys-vm-slot-*` units. If it cannot count a pool's work, it treats that like a signal error and lowers the pool to its floor.
+
+The hold timers use a monotonic clock, so a change to the system time does not move the ladder. A root-only state file under `/var/lib/engsys-pressure` keeps each pool's limit, hold multiplier, and step counters, written with `fsync`. An escalated multiplier stays in force for a full repeat window after a restart. If the state file is unusable, the governor logs the problem and starts every pool at its floor. It rejects unknown `ENGSYS_PRESSURE_*` keys, so a misspelled setting cannot fall back to its default unnoticed. [Install the governor](operations.md#install-the-pressure-governor)
 
 ### Adding host jobs later
 

@@ -347,32 +347,6 @@ def test_a_step_down_soon_after_a_step_up_doubles_the_climb_holds():
     assert late.multiplier == 1
 
 
-def test_the_doubled_hold_is_capped_and_resets_after_a_quiet_window():
-    ladder = rules()
-    pool = pressure.Pool(1, multiplier=pressure.MAX_MULTIPLIER, last_down=0, last_up=0)
-    assert step(pool, ladder, [sample(10, some=5.0, available=1)]).multiplier == 64
-    capped = step(
-        pressure.Pool(0, multiplier=32, last_down=3000, last_up=0),
-        ladder,
-        [sample(t, calm=0.4) for t in (2, 3601)],
-    )
-    assert (capped.limit, capped.multiplier) == (0, 32)
-    capped = step(capped, ladder, [sample(3602, calm=0.4)])
-    assert capped.limit == 1
-    quiet = step(
-        pressure.Pool(1, multiplier=8, last_down=0), ladder, [sample(1799, calm=0.9, available=1)]
-    )
-    assert quiet.multiplier == 8
-    quiet = step(quiet, ladder, [sample(1800, calm=0.9, available=1)])
-    assert quiet.multiplier == 1
-    doubled = step(
-        pressure.Pool(1, multiplier=32, last_up=10, high_since=10),
-        ladder,
-        [sample(100, some=5.0, available=1)],
-    )
-    assert doubled.multiplier == 64
-
-
 def test_the_floor_stops_the_descent():
     pool = step(
         pressure.Pool(1),
@@ -398,22 +372,107 @@ def test_errors_drop_to_the_floor_and_keep_running_work():
 # State
 
 
+# Governor
+
+
+def test_write_atomic_replaces_with_mode(tmp_path):
+    target = tmp_path / "out"
+    pressure.write_atomic(target, "one", 0o600)
+    assert (target.read_text(), target.stat().st_mode & 0o777) == ("one", 0o600)
+    pressure.write_atomic(target, "two")
+    assert (target.read_text(), target.stat().st_mode & 0o777) == ("two", 0o644)
+    assert [path.name for path in tmp_path.iterdir()] == ["out"]
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    monkeypatch.setattr(pressure, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(pressure, "LIMITS", tmp_path / "limits.json")
+    settings = tmp_path / "settings.env"
+    settings.write_text("ENGSYS_PRESSURE_SAMPLE_SEC=7\n", encoding="utf-8")
+    handlers = {}
+    monkeypatch.setattr(
+        pressure.signal, "signal", lambda number, handler: handlers.update({number: handler})
+    )
+    return tmp_path, settings, handlers
+
+
+def test_the_doubled_hold_is_capped_and_resets_after_a_quiet_window():
+    ladder = rules()
+    pool = pressure.Pool(1, multiplier=pressure.MAX_MULTIPLIER, last_up=0, high_since=0)
+    assert step(pool, ladder, [sample(60, some=5.0, available=1)]).multiplier == 64
+    capped = step(
+        pressure.Pool(0, multiplier=32, quiet_since=3000),
+        ladder,
+        [sample(t, calm=0.4) for t in (2, 3601)],
+    )
+    assert (capped.limit, capped.multiplier) == (0, 32)
+    capped = step(capped, ladder, [sample(3602, calm=0.4)])
+    assert capped.limit == 1
+    quiet = step(
+        pressure.Pool(1, multiplier=8, quiet_since=0),
+        ladder,
+        [sample(1799, calm=0.9, available=1)],
+    )
+    assert quiet.multiplier == 8
+    quiet = step(quiet, ladder, [sample(1800, calm=0.9, available=1)])
+    assert (quiet.multiplier, quiet.quiet_since) == (1, None)
+    doubled = step(
+        pressure.Pool(1, multiplier=32, last_up=10, high_since=10),
+        ladder,
+        [sample(100, some=5.0, available=1)],
+    )
+    assert (doubled.multiplier, doubled.quiet_since, doubled.last_down) == (64, 100, 100)
+
+
+def test_one_oscillation_doubles_the_holds_once():
+    ladder = rules()
+    pool = pressure.Pool(2, last_up=0, high_since=0)
+    pool = step(pool, ladder, [sample(60, some=5.0, available=1)])
+    assert (pool.limit, pool.multiplier) == (1, 2)
+    pool = step(pool, ladder, [sample(360, some=5.0, available=1)])
+    assert (pool.limit, pool.multiplier) == (0, 2)
+    again = pressure.Pool(1, last_up=350, last_down=340, high_since=0, drained_since=0)
+    assert step(again, ladder, [sample(400, some=5.0, available=1)]).multiplier == 2
+    stale = pressure.Pool(1, last_up=340, last_down=350, high_since=0, drained_since=0)
+    assert step(stale, ladder, [sample(400, some=5.0, available=1)]).multiplier == 1
+
+
+def test_a_resume_step_leaves_all_clear_running():
+    ladder = rules()
+    pool = step(pressure.Pool(0), ladder, [sample(t, calm=0.0) for t in (0, 300)])
+    assert (pool.limit, pool.clear_since, pool.resume_since) == (1, 0, 300)
+    pool = step(pool, ladder, [sample(600, calm=0.0)])
+    assert (pool.limit, pool.clear_since, pool.resume_since, pool.last_up) == (2, 600, 600, 600)
+
+
+def test_backward_or_repeated_timestamps_give_no_swap_rate():
+    signals = signals_with(sample(10, swapped=0), sample(10, swapped=500))
+    assert signals.swapin_rate(10) == 0.0
+    signals = signals_with(sample(10, swapped=0), sample(5, swapped=500))
+    assert signals.swapin_rate(300) == 0.0
+
+
+def test_errors_keep_the_multiplier_and_last_steps():
+    pool = pressure.Pool(2, multiplier=4, last_down=7, last_up=6, steps_down=3)
+    after = pressure.errored(pool, rules())
+    assert (after.multiplier, after.last_down, after.last_up, after.steps_down) == (4, 7, 6, 3)
+
+
+# State
+
+
 def test_restore_resumes_and_clamps_the_saved_position():
     ladder = rules(floor=1)
-    assert pressure.restore({}, ladder) == pressure.Pool(2)
-    saved = {
-        "limit": 9,
-        "multiplier": 4,
-        "last_down": 3.5,
-        "last_up": None,
-        "steps_down": 6,
-        "steps_up": 5,
-    }
-    assert pressure.restore(saved, ladder) == pressure.Pool(
-        2, 4, last_down=3.5, last_up=None, steps_down=6, steps_up=5
+    assert pressure.restore({}, ladder, 5.0) == pressure.Pool(2)
+    saved = {"limit": 9, "multiplier": 4, "steps_down": 6, "steps_up": 5}
+    assert pressure.restore(saved, ladder, 5.0) == pressure.Pool(
+        2, 4, quiet_since=5.0, steps_down=6, steps_up=5
     )
-    assert pressure.restore({**saved, "limit": 0}, ladder).limit == 1
-    assert pressure.restore({**saved, "multiplier": 64, "last_up": 2}, ladder).multiplier == 64
+    assert pressure.restore({**saved, "limit": 0}, ladder, 5.0).limit == 1
+    plain = pressure.restore({**saved, "multiplier": 1}, ladder, 5.0)
+    assert (plain.multiplier, plain.quiet_since) == (1, None)
+    assert pressure.restore({**saved, "multiplier": 64}, ladder, 5.0).multiplier == 64
 
 
 @pytest.mark.parametrize(
@@ -422,57 +481,50 @@ def test_restore_resumes_and_clamps_the_saved_position():
         {"limit": -1},
         {"limit": True},
         {"limit": 1.0},
+        {"limit": None},
         {"multiplier": 0},
         {"multiplier": 65},
         {"steps_up": "1"},
         {"steps_down": -1},
-        {"last_down": "0"},
-        {"last_up": True},
         {"extra": 1},
     ],
 )
 def test_restore_rejects_invalid_state(change):
-    saved = {"limit": 1, "multiplier": 1, "last_down": None, "last_up": 1, "steps_down": 0}
-    saved["steps_up"] = 0
+    saved = {"limit": 1, "multiplier": 1, "steps_down": 0, "steps_up": 0}
     with pytest.raises(ValueError):
-        pressure.restore({**saved, **change}, rules())
+        pressure.restore({**saved, **change}, rules(), 0.0)
 
 
 def test_restore_rejects_missing_keys():
     with pytest.raises(ValueError):
-        pressure.restore({"limit": 1}, rules())
+        pressure.restore({"limit": 1}, rules(), 0.0)
 
 
 def test_state_round_trip_and_load(tmp_path):
     pools = {"vm": pressure.Pool(1, 2, last_down=3, last_up=4, steps_down=5, steps_up=6)}
     text = pressure.snapshot(pools)
-    assert json.loads(text) == {
-        "vm": {
-            "last_down": 3,
-            "last_up": 4,
-            "limit": 1,
-            "multiplier": 2,
-            "steps_down": 5,
-            "steps_up": 6,
-        }
-    }
+    assert json.loads(text) == {"vm": {"limit": 1, "multiplier": 2, "steps_down": 5, "steps_up": 6}}
     path = tmp_path / "state.json"
     assert pressure.load_state(path) == {}
     path.write_text(text, encoding="utf-8")
-    assert pressure.Governor.start(pressure.parse({}, TOTAL), pressure.load_state(path)).pools == {
-        "vm": pressure.Pool(1, 2, last_down=3, last_up=4, steps_down=5, steps_up=6)
-    }
+    started = pressure.Governor.start(pressure.parse({}, TOTAL), pressure.load_state(path), 9.0)
+    assert started.pools == {"vm": pressure.Pool(1, 2, quiet_since=9.0, steps_down=5, steps_up=6)}
     for bad in ("[]", '{"vm": 1}'):
         path.write_text(bad, encoding="utf-8")
         with pytest.raises(ValueError):
             pressure.load_state(path)
 
 
+def test_at_floor_starts_every_pool_at_its_floor():
+    settings = pressure.parse({"ENGSYS_PRESSURE_VM_FLOOR": "1"}, TOTAL)
+    assert pressure.Governor.at_floor(settings).pools == {"vm": pressure.Pool(1)}
+
+
 # Governor
 
 
 def test_reload_clamps_to_a_lower_maximum_and_adds_new_pools():
-    governor = pressure.Governor.start(pressure.parse({}, TOTAL), {})
+    governor = pressure.Governor.start(pressure.parse({}, TOTAL), {}, 0.0)
     governor.pools["vm"] = replace(governor.pools["vm"], multiplier=4)
     governor.reload(pressure.parse({"ENGSYS_VM_MAX": "1"}, TOTAL))
     assert governor.pools == {"vm": pressure.Pool(1, 4)}
@@ -488,14 +540,22 @@ def test_reload_clamps_to_a_lower_maximum_and_adds_new_pools():
 
 
 def test_tick_advances_or_falls_back_on_unreadable_signals():
-    governor = pressure.Governor.start(pressure.parse({}, TOTAL), {})
+    governor = pressure.Governor.start(pressure.parse({}, TOTAL), {}, 0.0)
     assert governor.tick(lambda: sample(0, some=5.0, available=1), {"vm": 2}, 0)
-    assert governor.pools["vm"].condition == "high"
+    assert (governor.pools["vm"].condition, governor.pools["vm"].drained_since) == ("high", 0)
     for failure in (OSError, ValueError, KeyError, IndexError):
         governor.pools["vm"] = pressure.Pool(2)
-        assert not governor.tick(Mock(side_effect=failure), {}, 1)
+        assert not governor.tick(Mock(side_effect=failure), {"vm": 0}, 1)
         assert (governor.pools["vm"].limit, governor.pools["vm"].condition) == (0, "error")
-    assert governor.limits() == '{"vm": 0}'
+    assert json.loads(governor.limits(12.9)) == {"generated": 12, "limits": {"vm": 0}}
+
+
+def test_tick_treats_an_unknown_running_count_as_an_error():
+    governor = pressure.Governor.start(pressure.parse({}, TOTAL), {}, 0.0)
+    assert not governor.tick(lambda: sample(0), {"vm": None}, 0)
+    assert (governor.pools["vm"].limit, governor.pools["vm"].condition) == (0, "error")
+    assert len(governor.signals.history) == 1
+    assert not governor.tick(lambda: sample(5), {}, 5)
 
 
 def test_metrics_report_pools_and_signals():
@@ -525,13 +585,12 @@ def test_metrics_report_pools_and_signals():
         "# HELP engsys_pressure_limit Current ladder limit for the pool.",
     } <= lines
     assert sum(line.startswith("engsys_pressure_state{") for line in lines) == 5
-    errored = pressure.metrics(pools, settings, {}, signals, True, 0)
+    errored = pressure.metrics(pools, settings, {"vm": None}, signals, True, 0)
     assert "engsys_pressure_signal_error 1" in errored
-    assert 'engsys_pressure_running{pool="vm"} 0' in errored
+    assert "engsys_pressure_running" not in errored
     assert "memory_some_ratio" not in errored
-    assert "memory_available" not in pressure.metrics(
-        pools, settings, {}, pressure.Signals(), False, 0
-    )
+    empty = pressure.metrics(pools, settings, {}, pressure.Signals(), False, 0)
+    assert "memory_available" not in empty
 
 
 def test_running_vms_counts_listed_units(monkeypatch):
@@ -547,40 +606,32 @@ def test_running_vms_counts_listed_units(monkeypatch):
         "--state=active,activating,deactivating",
         "engsys-vm-slot-*.service",
     )
-    assert runner.call_args.kwargs == {"check": True, "capture_output": True, "text": True}
+    assert runner.call_args.kwargs == {
+        "check": True,
+        "capture_output": True,
+        "text": True,
+        "timeout": 10,
+    }
 
 
-def test_write_atomic_replaces_with_mode(tmp_path):
-    target = tmp_path / "out"
-    pressure.write_atomic(target, "one", 0o600)
-    assert (target.read_text(), target.stat().st_mode & 0o777) == ("one", 0o600)
-    pressure.write_atomic(target, "two")
-    assert (target.read_text(), target.stat().st_mode & 0o777) == ("two", 0o644)
-    assert [path.name for path in tmp_path.iterdir()] == ["out"]
-
-
-@pytest.fixture
-def host(tmp_path, monkeypatch):
-    monkeypatch.setattr(pressure, "STATE", tmp_path / "state.json")
-    monkeypatch.setattr(pressure, "LIMITS", tmp_path / "limits.json")
-    settings = tmp_path / "settings.env"
-    settings.write_text("ENGSYS_PRESSURE_SAMPLE_SEC=7\n", encoding="utf-8")
-    handlers = {}
-    monkeypatch.setattr(
-        pressure.signal, "signal", lambda number, handler: handlers.update({number: handler})
-    )
-    return tmp_path, settings, handlers
+@pytest.mark.parametrize(
+    "failure",
+    [OSError("x"), subprocess.CalledProcessError(1, "x"), subprocess.TimeoutExpired("x", 10)],
+)
+def test_count_running_reports_failures_as_unknown(monkeypatch, capsys, failure):
+    monkeypatch.setitem(pressure.RUNNING, "vm", Mock(side_effect=failure))
+    assert pressure.count_running("vm") is None
+    assert capsys.readouterr().err.startswith("engsys pressure: cannot count vm work: ")
+    monkeypatch.setitem(pressure.RUNNING, "vm", Mock(return_value=3))
+    assert pressure.count_running("vm") == 3
 
 
 def test_run_samples_publishes_and_reloads(host, monkeypatch):
     folder, settings, handlers = host
     root = proc_tree(folder, some=(9.0, 9.0, 9.0), available_kib=1024)
-    monkeypatch.setitem(
-        pressure.RUNNING,
-        "vm",
-        Mock(side_effect=[1, OSError(), subprocess.CalledProcessError(1, "x")]),
-    )
-    clock = iter((100.0, 200.0, 300.0))
+    counts = Mock(side_effect=[1, 1, OSError()])
+    monkeypatch.setitem(pressure.RUNNING, "vm", counts)
+    clock = iter((0.0, 100.0, 200.0, 300.0))
     sleeps = []
 
     def sleep(seconds):
@@ -593,15 +644,40 @@ def test_run_samples_publishes_and_reloads(host, monkeypatch):
             handlers[signal.SIGHUP](signal.SIGHUP, None)
 
     metrics = folder / "pressure.prom"
-    pressure.run(settings, metrics, proc=root, clock=lambda: next(clock), sleep=sleep, cycles=3)
-    assert sleeps == [7, 5, 5]
-    assert json.loads((folder / "limits.json").read_text()) == {"vm": 0}
+    pressure.run(
+        settings,
+        metrics,
+        proc=root,
+        clock=lambda: next(clock),
+        wall=lambda: 5000.0,
+        sleep=sleep,
+        cycles=2,
+    )
+    assert sleeps == [7, 5]
+    assert json.loads((folder / "limits.json").read_text()) == {
+        "generated": 5000,
+        "limits": {"vm": 0},
+    }
     saved = json.loads((folder / "state.json").read_text())
-    assert saved["vm"]["limit"] == 0 and saved["vm"]["steps_down"] == 1
+    assert saved == {"vm": {"limit": 0, "multiplier": 1, "steps_down": 1, "steps_up": 0}}
     assert (folder / "state.json").stat().st_mode & 0o777 == 0o600
+    assert (folder / "limits.json").stat().st_mode & 0o777 == 0o644
     text = metrics.read_text()
     assert 'engsys_pressure_running{pool="vm"} 1' in text
     assert 'engsys_pressure_max{pool="vm"} 1' in text
+    assert "engsys_pressure_generated_timestamp_seconds 5000" in text
+    settings.write_text("ENGSYS_PRESSURE_SAMPLE_SEC=7\n", encoding="utf-8")
+    clock = iter((400.0, 500.0))
+    pressure.run(
+        settings,
+        metrics,
+        proc=root,
+        clock=lambda: next(clock),
+        wall=lambda: 1.0,
+        sleep=Mock(),
+        cycles=1,
+    )
+    assert "engsys_pressure_signal_error 1" in metrics.read_text()
 
 
 def test_run_records_signal_errors(host):
@@ -613,11 +689,45 @@ def test_run_records_signal_errors(host):
     assert "engsys_pressure_signal_error 1" in metrics.read_text()
 
 
+@pytest.mark.parametrize("bad", ["", "{", '{"vm": {"limit": "x"}}', "[]", "\xff"])
+def test_run_starts_at_the_floor_with_unusable_state(host, monkeypatch, capsys, bad):
+    folder, settings, _ = host
+    (folder / "state.json").write_bytes(bad.encode("latin-1"))
+    settings.write_text("ENGSYS_PRESSURE_VM_FLOOR=1\n", encoding="utf-8")
+    monkeypatch.setitem(pressure.RUNNING, "vm", Mock(return_value=0))
+    root = proc_tree(folder, some=(0.0, 0.9, 0.9))
+    pressure.run(settings, folder / "m.prom", proc=root, clock=lambda: 1.0, sleep=Mock(), cycles=1)
+    assert json.loads((folder / "limits.json").read_text())["limits"] == {"vm": 1}
+    assert "starting every pool at its floor" in capsys.readouterr().err
+
+
+def test_run_installs_the_reload_handler_before_reading_settings(host):
+    folder, settings, handlers = host
+    with pytest.raises(FileNotFoundError):
+        pressure.run(folder / "missing", folder / "m.prom", proc=proc_tree(folder), cycles=0)
+    assert signal.SIGHUP in handlers
+
+
 def test_main_reports_startup_errors(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(pressure, "PROC", proc_tree(tmp_path))
-    assert pressure.main(["--settings", str(tmp_path / "missing"), str(tmp_path / "m")]) == 1
-    assert "engsys pressure:" in capsys.readouterr().err
+    monkeypatch.setattr(pressure, "run", Mock(side_effect=ValueError("bad")))
+    assert pressure.main(["--settings", str(tmp_path / "s"), str(tmp_path / "m")]) == 1
+    assert capsys.readouterr().err == "engsys pressure: bad\n"
     run = Mock()
     monkeypatch.setattr(pressure, "run", run)
     assert pressure.main([str(tmp_path / "m")]) == 0
     assert run.call_args.args == (pressure.SETTINGS, Path(tmp_path / "m"))
+
+
+def test_unknown_governor_keys_are_rejected():
+    with pytest.raises(pressure.SettingsError, match="ENGSYS_PRESSURE_VM_HIHG_PCT"):
+        pressure.parse({"ENGSYS_PRESSURE_VM_HIHG_PCT": "2"}, TOTAL)
+    with pytest.raises(pressure.SettingsError):
+        pressure.parse({"ENGSYS_PRESSURE_HOST_FLOOR": "1"}, TOTAL)
+
+
+def test_write_atomic_syncs_file_and_directory(tmp_path, monkeypatch):
+    synced = []
+    real = pressure.os.fsync
+    monkeypatch.setattr(pressure.os, "fsync", lambda fd: synced.append(fd) or real(fd))
+    pressure.write_atomic(tmp_path / "f", "x")
+    assert len(synced) == 2

@@ -39,12 +39,13 @@ Description=engsys host pressure governor
 Type=exec
 ExecStart=/usr/bin/python3 -I {PROGRAM} --settings {pressure.SETTINGS} {output}
 ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
+Restart=always
 RestartSec=5s
 StateDirectory=engsys-pressure
 StateDirectoryMode=0700
 RuntimeDirectory=engsys-pressure
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
 UMask=0022
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -81,7 +82,13 @@ def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bo
         check_root(path)
     directory(HOME)
     program = Path(pressure.__file__).resolve()
-    current = PROGRAM.is_file() and root_text(PROGRAM) == program.read_text(encoding="utf-8")
+    installed = SYSTEMD / SERVICE
+    current = (
+        PROGRAM.is_file()
+        and installed.is_file()
+        and root_text(PROGRAM) == program.read_text(encoding="utf-8")
+        and root_text(installed) == unit(exporter)
+    )
     active = (
         command("systemctl", "show", "-p", "ActiveState", "--value", SERVICE, capture=True).strip()
         == "active"
@@ -96,7 +103,7 @@ def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bo
         publish(stage / SERVICE, SYSTEMD / SERVICE)
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "enable", SERVICE, sudo=True)
-    # A settings-only change keeps the running governor; its state survives a restart too.
+    # A settings-only change keeps the running governor. Its state survives a restart too.
     command("systemctl", "reload" if current and active else "restart", SERVICE, sudo=True)
 
 
