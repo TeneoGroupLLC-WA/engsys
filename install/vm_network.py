@@ -28,6 +28,9 @@ NFT = "/usr/sbin/nft"
 IP = "/usr/sbin/ip"
 IPTABLES = "/usr/sbin/iptables"
 RUN = Path("/run/engsys-vm")
+# The host firewall includes this file, so reloading it restores the VM tables.
+PERSIST = Path("/etc/engsys/vm/network.nft")
+HOST_INCLUDE = 'include "/etc/engsys/vm/*.nft"'
 FORWARDING = Path("/proc/sys/net/ipv4/ip_forward")
 # Keep equal to the host runner policy's set; a test compares them.
 NON_PUBLIC_V4 = (
@@ -310,7 +313,11 @@ def locked(state: Path, mode: int = fcntl.LOCK_EX) -> Iterator[None]:
 
 
 def load(
-    network: Network, run: Runner = execute, forwarding: Path = FORWARDING, state: Path = RUN
+    network: Network,
+    run: Runner = execute,
+    forwarding: Path = FORWARDING,
+    state: Path = RUN,
+    persist: Path | None = None,
 ) -> None:
     """Create the bridge and load the tables. Safe to repeat.
 
@@ -318,10 +325,12 @@ def load(
     failed load leaves the previous pair, which still describes the live tables.
     """
     with locked(state):
-        load_unlocked(network, run, forwarding, state)
+        load_unlocked(network, run, forwarding, state, persist)
 
 
-def load_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) -> None:
+def load_unlocked(
+    network: Network, run: Runner, forwarding: Path, state: Path, persist: Path | None
+) -> None:
     overlapping = routes_overlap(network, run)
     if overlapping:
         raise NetworkError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
@@ -348,17 +357,21 @@ def load_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) 
     digest = table_digest(run)
     staged = state / "network.sha256.new"
     staged.write_text(digest + "\n", encoding="ascii")
+    if persist is not None:
+        copy = persist.with_name(persist.name + ".new")
+        copy.write_text(rules(network), encoding="ascii")
+        copy.replace(persist)
     pending.replace(text)
     staged.replace(state / "network.sha256")
 
 
-def unload(run: Runner = execute, state: Path = RUN) -> None:
+def unload(run: Runner = execute, state: Path = RUN, persist: Path | None = None) -> None:
     """Remove the VM network under the lock."""
     with locked(state):
-        unload_unlocked(run, state)
+        unload_unlocked(run, state, persist)
 
 
-def unload_unlocked(run: Runner, state: Path) -> None:
+def unload_unlocked(run: Runner, state: Path, persist: Path | None) -> None:
     """Remove the tables, the bridge, and the Docker accepts. Safe to repeat.
 
     Refuses while any VM tap exists, so a running guest never loses its filtering.
@@ -373,6 +386,9 @@ def unload_unlocked(run: Runner, state: Path) -> None:
         ]
         if taps:
             raise NetworkError(f"Stop the VMs first; taps remain: {', '.join(taps)}.")
+    # Remove the persistent copy first, so a firewall reload cannot restore the tables.
+    if persist is not None:
+        persist.unlink(missing_ok=True)
     for family in ("inet", "bridge"):
         require(run, NFT, "destroy", "table", family, TABLE)
     if present:
@@ -406,11 +422,11 @@ def main(argv: list[str] | None = None, run: Runner = execute) -> int:
     arguments = parser.parse_args(argv)
     try:
         if arguments.action == "unload":
-            unload(run)
+            unload(run, persist=PERSIST)
             return 0
         network = parse(read_env(arguments.settings))
         if arguments.action == "load":
-            load(network, run)
+            load(network, run, persist=PERSIST)
             return 0
         problems = check(network, run)
     except (OSError, ValueError) as error:

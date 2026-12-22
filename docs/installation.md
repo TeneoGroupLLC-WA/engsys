@@ -75,6 +75,12 @@ Before the first `--apply`, use `sudoedit /etc/nftables.conf` to add this final 
 include "/etc/engsys/runners/*/egress.nft"
 ```
 
+On a host that runs [single-use VM runners](vm-runners.md), also add this line before the runner include, so that a firewall reload restores the VM tables:
+
+```nftables
+include "/etc/engsys/vm/*.nft"
+```
+
 Keep this include after all host rules and any `flush ruleset`. The Ubuntu service already uses one atomic transaction for start and reload. The installer checks the effective load commands and adds a drop-in for the stop transaction so it also preserves the runner tables. The installer checks syntax and reloads systemd's unit definitions. It leaves the host firewall service's enabled and active states under operator control. Do not start an inactive host firewall service just to test parsing. The host ruleset may be shared with other services. [Ubuntu nftables service](https://documentation.ubuntu.com/security/security-features/network/firewall/nftables/)
 
 If the watch stops the runner, inspect its systemd watch journal, then restore the expected mount, identity or firewall configuration before starting the listener. Starting the listener reloads its policy. Drain all runners before any manual full-ruleset operation outside the configured host service.
@@ -200,6 +206,28 @@ GitHub may assign a job while the host is full. The listener holds that assignme
 Edit `ENGSYS_RUNNER_SLOTS` and rerun the apply command to tune the limit. It takes effect for later admissions while active jobs run to completion.
 
 To upgrade installed admission code and units after updating the checkout, drain and stop the listeners, rerun the apply command with `--refresh`, and start the listeners again.
+
+## Install the VM runner pool
+
+Run untrusted jobs in [single-use VMs](vm-runners.md) on a host with `/dev/kvm`. Install `qemu-system-x86` and `qemu-utils`, add the VM include to the host firewall as described in [Prepare the host firewall](#prepare-the-host-firewall), and put the [VM settings](configuration.md#vm-runners-and-pressure) in the host operator's private `.env`. Install the [pressure governor](operations.md) first: the controller starts no VM without its limit. Preview the installer from the engsys checkout.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_vm --env-file .env
+```
+
+The apply step creates `ENGSYS_VM_GROUP` and the 16 accounts `engsys-vm-slot0` to `engsys-vm-slot15` from `ENGSYS_VM_UID_BASE`. It adds a udev rule that gives the group sole access to `/dev/kvm`, writes `/etc/engsys/vm/settings.env`, installs the controller, launcher, and network modules as `/usr/local/lib/engsys/vm/engsys-vm.pyz`, and starts `engsys-vm-network.service`. It starts `engsys-vm.service` only when `ENGSYS_VM_ENABLED=true`.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_vm --env-file .env --apply
+```
+
+Rerun the apply command after changing settings. It reloads the network and the controller. Running VMs keep their settings. A restart tears down every VM, so after an upgrade, or after changing `ENGSYS_VM_UID_BASE`, `ENGSYS_VM_GROUP`, `ENGSYS_VM_VCPUS`, or the network, restart the controller yourself when no VM job is running:
+
+```bash
+sudo systemctl restart engsys-vm.service
+```
+
+Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/engsys-vm.pyz network check`.
 
 ## Propose a repository's gate installation
 

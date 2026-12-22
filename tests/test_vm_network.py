@@ -414,13 +414,18 @@ def test_main_runs_each_action(tmp_path, monkeypatch, capsys):
     path = tmp_path / "settings.env"
     path.write_text("".join(f"{k}={v}\n" for k, v in VALUES.items()))
     seen = []
-    monkeypatch.setattr(net, "load", lambda network, run: seen.append(("load", network.subnet)))
-    monkeypatch.setattr(net, "unload", lambda run: seen.append(("unload",)))
+    monkeypatch.setattr(
+        net, "load", lambda network, run, persist: seen.append(("load", network.subnet, persist))
+    )
+    monkeypatch.setattr(net, "unload", lambda run, persist: seen.append(("unload", persist)))
     monkeypatch.setattr(net, "check", lambda network, run: [])
     assert net.main(["load", "--settings", str(path)]) == 0
     assert net.main(["unload", "--settings", str(path)]) == 0
     assert net.main(["check", "--settings", str(path)]) == 0
-    assert seen == [("load", ipaddress.IPv4Network("10.231.0.0/24")), ("unload",)]
+    assert seen == [
+        ("load", ipaddress.IPv4Network("10.231.0.0/24"), net.PERSIST),
+        ("unload", net.PERSIST),
+    ]
     monkeypatch.setattr(net, "check", lambda network, run: ["IPv4 forwarding is off.", "x"])
     assert net.main(["check", "--settings", str(path)]) == 1
     assert capsys.readouterr().err == "IPv4 forwarding is off.\nx\n"
@@ -527,3 +532,23 @@ def test_a_failed_digest_capture_publishes_nothing(tmp_path, network):
     with pytest.raises(net.NetworkError, match="table is missing"):
         net.load(other, shell, forwarding, state)
     assert ((state / "network.nft").read_text(), (state / "network.sha256").read_text()) == before
+
+
+def test_load_and_unload_keep_a_persistent_copy_for_the_host_firewall(tmp_path, network):
+    persist = tmp_path / "etc" / "network.nft"
+    persist.parent.mkdir()
+    replies = tables() | routes() | {(net.IPTABLES,): (1, "")}
+    net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state", persist)
+    assert persist.read_text() == net.rules(network)
+    assert not persist.with_name("network.nft.new").exists()
+    order = []
+    shell = Shell(
+        {
+            (net.IP, "link", "show"): (1, "", "does not exist"),
+            (net.IPTABLES,): (1, ""),
+            (net.NFT, "destroy"): lambda args: order.append(persist.exists()) or (0, ""),
+        }
+    )
+    net.unload(shell, tmp_path / "state", persist)
+    assert not persist.exists() and order == [False, False]
+    assert net.HOST_INCLUDE == 'include "/etc/engsys/vm/*.nft"'
