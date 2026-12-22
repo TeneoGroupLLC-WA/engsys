@@ -354,9 +354,10 @@ class QemuLauncher:
         problems = self.network_problems()
         if problems:
             raise NetworkError("The VM network has drifted: " + " ".join(problems))
-        if hidden(image) or not self.readable(image, self.settings.gid):
+        # QEMU opens the resolved path, so check that path: no symlink on the way can lead
+        # through a hidden tree or a directory the group cannot reach.
+        if hidden(image) or not self.readable(image.resolve(), self.settings.gid):
             raise OSError(f"The VM group {self.settings.group} cannot read {image} outside home.")
-        # QEMU opens the resolved path, so no symlink on the way can lead through a hidden tree.
         image = image.resolve()
         leftovers = self.leftovers(slot)
         if leftovers:

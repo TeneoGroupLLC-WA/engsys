@@ -31,7 +31,7 @@ def test_build_settings_merge_packages_and_validate():
         ({"ENGSYS_VM_BUILD_PACKAGES": "ok bad;pkg"}, "invalid package name: bad;pkg"),
         ({"ENGSYS_VM_VCPUS": "0"}, "ENGSYS_VM_VCPUS"),
         ({"ENGSYS_VM_MAX": "0"}, "ENGSYS_VM_MAX"),
-        ({"ENGSYS_VM_DISK_GIB": "15"}, "at least the base image's 16"),
+        ({"ENGSYS_VM_DISK_GIB": "15"}, "ENGSYS_VM_DISK_GIB to a whole number from 16"),
     ],
 )
 def test_build_settings_reject_bad_values(change, message):
@@ -53,9 +53,10 @@ def test_build_keys_pass_the_controller_and_stay_out_of_runtime_settings():
 def test_guest_unit_runs_the_guest_program_once_after_docker():
     unit = builder.guest_unit()
     for line in (
-        "Type=oneshot",
-        "Wants=docker.service",
-        "After=local-fs.target docker.service",
+        "Type=exec",
+        "After=local-fs.target",
+        "SuccessAction=poweroff",
+        "FailureAction=poweroff",
         "ExecStart=/usr/bin/python3 -I /usr/local/lib/engsys/vm_guest.py",
         "StandardOutput=journal+console",
         "WantedBy=multi-user.target",
@@ -80,6 +81,11 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     assert ("--upload", f"{tmp_path / 'vm_guest.py'}:/usr/local/lib/engsys/vm_guest.py") in pairs
     assert ("--run-command", "systemctl enable engsys-vm-guest.service") in pairs
     assert ("--run-command", "systemctl mask " + " ".join(builder.MASKED)) in pairs
+    assert (
+        "--run-command",
+        "systemctl disable docker.service docker.socket containerd.service",
+    ) in pairs
+    assert "docker" not in builder.guest_unit()
     assert "ssh.service" in builder.MASKED and "systemd-resolved.service" in builder.MASKED
     assert args.index("--update") < args.index("--install")
     upload = args.index(f"{tmp_path / 'actions-runner.tar.gz'}:/tmp/actions-runner.tar.gz")
@@ -106,6 +112,8 @@ def host(monkeypatch, tmp_path):
 
     def command(*args, sudo=False, capture=False):
         calls.append((args, sudo))
+        if args[:2] == ("test", "!") and Path(args[-1]).exists():
+            raise builder.subprocess.CalledProcessError(1, args)
         if args[:2] == (str(tools / "qemu-img"), "convert"):
             Path(args[-1]).write_bytes(b"image")
         return ""
@@ -134,6 +142,8 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
     ]
     assert downloads[1][0].endswith(f"actions-runner-linux-x64-{builder.RUNNER_VERSION}.tar.gz")
     qemu = str(tools / "qemu-img")
+    assert calls[0] == (("test", "!", "-e", str(target)), True)
+    del calls[0]
     assert [call[0][:2] for call in calls] == [
         (qemu, "convert"),
         (qemu, "resize"),
@@ -155,6 +165,8 @@ def test_build_refuses_missing_tools_or_an_existing_target(host):
     (image.parent / "base-202612220905.qcow2").write_text("")
     with pytest.raises(builder.InstallError, match="already exists"):
         builder.build(values, apply=True, source=SOURCE, now=NOW)
+    assert [call[0][0] for call in calls] == ["test"]
+    calls.clear()
     (tools / "virt-customize").unlink()
     with pytest.raises(builder.InstallError, match="virt-customize is missing"):
         builder.build(values, apply=True, source=SOURCE, now=NOW)

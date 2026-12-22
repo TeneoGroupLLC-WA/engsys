@@ -122,7 +122,7 @@ def test_parse_rejects_invalid_values(change, message):
     [
         ("ENGSYS_VM_MAX", 1, 16, "maximum", 1),
         ("ENGSYS_VM_MEMORY_MIB", 1024, 262144, "memory_mib", 1),
-        ("ENGSYS_VM_DISK_GIB", 8, 2048, "disk_gib", 1),
+        ("ENGSYS_VM_DISK_GIB", 16, 2048, "disk_gib", 1),
         ("ENGSYS_VM_HOST_RESERVE_MIB", 0, 262144, "reserve_mib", 1),
         ("ENGSYS_VM_POLL_SEC", 5, 300, "poll_sec", 1),
         ("ENGSYS_VM_IDLE_MIN", 1, 120, "idle_sec", 60),

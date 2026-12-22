@@ -136,6 +136,10 @@ class Settings:
         return f"{RUNNER_PREFIX}{self.host_id}_"
 
 
+# The image builder's base disk size. An overlay cannot be smaller than its base.
+MIN_DISK_GIB = 16
+
+
 def default_host_id() -> str:
     name = re.sub(r"[^a-z0-9-]+", "-", socket.gethostname().split(".")[0].lower())
     return name.strip("-")[:12].strip("-")
@@ -209,7 +213,7 @@ def parse(values: dict[str, str]) -> Settings:
         app_key=paths["ENGSYS_GITHUB_APP_KEY_FILE"],
         maximum=bounded(values, "ENGSYS_VM_MAX", 1, MAX_SLOTS),
         memory_mib=bounded(values, "ENGSYS_VM_MEMORY_MIB", 1024, 262144),
-        disk_gib=bounded(values, "ENGSYS_VM_DISK_GIB", 8, 2048),
+        disk_gib=bounded(values, "ENGSYS_VM_DISK_GIB", MIN_DISK_GIB, 2048),
         reserve_mib=bounded(values, "ENGSYS_VM_HOST_RESERVE_MIB", 0, 262144),
         poll_sec=bounded(values, "ENGSYS_VM_POLL_SEC", 5, 300),
         idle_sec=idle * 60,
@@ -755,7 +759,10 @@ class Controller:
             Counters.bump(self.counters.deferrals, "limit")
             return False
         index = min(free)
-        if not self.image_check(self.settings.image, self.settings.image_sha256):
+        # Resolve the image once: the checksum and the boot must cover the same file, even if
+        # an operator retargets a link while the runner registers.
+        image = self.settings.image.resolve()
+        if not self.image_check(image, self.settings.image_sha256):
             Counters.bump(self.counters.starts, "image")
             self.log("The VM base image does not match ENGSYS_VM_IMAGE_SHA256.")
             return False
@@ -803,9 +810,7 @@ class Controller:
             return False
         try:
             record = self.slots[index]
-            self.launcher.start(
-                index, name, config, record.memory_mib, record.disk_gib, self.settings.image
-            )
+            self.launcher.start(index, name, config, record.memory_mib, record.disk_gib, image)
         except (OSError, subprocess.SubprocessError) as error:
             Counters.bump(self.counters.starts, "boot")
             self.log(f"Slot {index} failed to boot: {error}")

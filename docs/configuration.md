@@ -51,7 +51,7 @@ These host settings apply when `ENGSYS_VM_ENABLED=true`, which is off by default
 | `ENGSYS_VM_ORGANIZATION`, `ENGSYS_VM_REPOSITORIES` | none | Organization that registers the VM runners, and the comma-separated enrolled repositories in it whose queued VM jobs the controller serves. |
 | `ENGSYS_VM_HOST_ID` | short host name | 1–12 lowercase letters, digits, and hyphens that start this host's VM runner names. Set it explicitly, and differently on each host that runs a VM controller in the same organization: if the host is renamed while it is unset, the controller no longer recognizes its earlier registrations. |
 | `ENGSYS_VM_MAX` | `2` | Most VMs running at once. This is also the `vm` pool's ladder maximum. |
-| `ENGSYS_VM_MEMORY_MIB`, `ENGSYS_VM_VCPUS`, `ENGSYS_VM_DISK_GIB` | `8192`, `4`, `40` | Fixed memory, virtual CPUs, and largest overlay for each VM. |
+| `ENGSYS_VM_MEMORY_MIB`, `ENGSYS_VM_VCPUS`, `ENGSYS_VM_DISK_GIB` | `8192`, `4`, `40` | Fixed memory, virtual CPUs, and largest overlay for each VM. The overlay is at least 16 GiB, the size of the built base image. |
 | `ENGSYS_VM_HOST_RESERVE_MIB` | `6144` | Memory that must stay available to the host after a VM's full size is counted. |
 | `ENGSYS_VM_IMAGE`, `ENGSYS_VM_IMAGE_SHA256` | none | Base image path on the data mount, outside home directories and readable by `ENGSYS_VM_GROUP`, and its expected checksum. |
 | `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL`, `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` | none | HTTPS URL of the Ubuntu cloud image the image builder starts from, and its SHA-256 digest from the release's checksum file. Only the builder reads `ENGSYS_VM_BUILD_` settings. |

@@ -345,6 +345,13 @@ def test_create_identities_adds_the_group_and_missing_accounts(accounts, monkeyp
 
 def test_disable_stops_both_units_and_unloads_the_network(monkeypatch, commands, tmp_path):
     monkeypatch.setattr(installer, "PROGRAM", tmp_path / "engsys-vm.pyz")
+    monkeypatch.setattr(installer, "SYSTEMD", tmp_path)
+    installer.disable()
+    # A host without the units only checks that no VM runs.
+    assert [call[1] for call in commands] == ["list-units"]
+    commands.clear()
+    (tmp_path / "engsys-vm.service").write_text("")
+    (tmp_path / "engsys-vm-network.service").write_text("")
     installer.disable()
     assert commands == [
         ("systemctl", "disable", "--now", "engsys-vm.service"),
@@ -658,6 +665,13 @@ def test_nft_commands_split_like_nftables():
 def test_check_include_finds_hidden_flushes(text):
     with pytest.raises(installer.InstallError, match="after any flush ruleset"):
         installer.check_include(text.format(include=vm_network.HOST_INCLUDE))
+
+
+def test_nft_commands_skip_lines_inside_blocks():
+    text = 'table inet t {\n  include "/etc/engsys/vm/*.nft"\n  chain c { }\n}\nflush ruleset\n'
+    assert installer.nft_commands(text) == ["table inet t {", "flush ruleset"]
+    with pytest.raises(installer.InstallError, match="Add this top-level line"):
+        installer.check_include(text.replace("flush ruleset\n", ""))
 
 
 def test_check_include_ignores_commented_flushes():

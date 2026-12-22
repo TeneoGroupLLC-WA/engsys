@@ -165,6 +165,9 @@ def test_main_runs_the_runner_once_then_powers_off(tmp_path, capsys):
         "Q09ORklH",
     ) in run.calls
     assert run.calls[-1] == (guest.SYSTEMCTL, "poweroff", "--no-block")
+    engine = run.calls.index((guest.SYSTEMCTL, "start", "containerd.service", "docker.service"))
+    route = next(i for i, call in enumerate(run.calls) if call[1:3] == ("route", "replace"))
+    assert route < engine < next(i for i, c in enumerate(run.calls) if c[0] == guest.RUNUSER)
     out = capsys.readouterr().out
     assert f"Starting runner {NAME}." in out and "Runner exited with status 7." in out
     assert "Q09ORklH" not in out
@@ -179,3 +182,11 @@ def test_main_powers_off_when_setup_fails(tmp_path, capsys):
     run = Calls()
     assert guest.main([], run, tmp_path / "junk", tmp_path, tmp_path / "resolv") == 1
     assert run.calls == [(guest.SYSTEMCTL, "poweroff", "--no-block")]
+
+
+def test_main_powers_off_when_the_container_engine_fails(tmp_path):
+    net = make_net(tmp_path, {"ens3": "52:54:00:e5:00:03"})
+    run = Calls({(guest.SYSTEMCTL, "start"): 1})
+    assert guest.main([], run, write_seed(tmp_path), net, tmp_path / "resolv.conf") == 1
+    assert not [call for call in run.calls if call[0] == guest.RUNUSER]
+    assert run.calls[-1] == (guest.SYSTEMCTL, "poweroff", "--no-block")

@@ -28,6 +28,7 @@ GROWPART = "/usr/bin/growpart"
 RESIZE2FS = "/usr/sbin/resize2fs"
 SYSTEMCTL = "/usr/bin/systemctl"
 RUNUSER = "/usr/sbin/runuser"
+CONTAINER_UNITS = ("containerd.service", "docker.service")
 NAME = re.compile(r"engsys-vm-[a-z0-9-]{1,12}_[0-9]{1,2}-[0-9a-f]{1,32}")
 MAC = re.compile(r"52:54:00:e5:00:[0-9a-f]{2}")
 LIMIT = 1 << 20
@@ -130,6 +131,8 @@ def main(
         seed = read_seed(seed_path)
         grow(run)
         configure(seed, run, net, resolv)
+        # Start the container engine only now, so it sees the guest's address and resolvers.
+        require(run, SYSTEMCTL, "start", *CONTAINER_UNITS)
         print(f"Starting runner {seed.name}.", flush=True)
         status = run(
             (

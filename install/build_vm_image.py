@@ -29,7 +29,7 @@ from .install_common import (
 from .install_runner import RUNNER_SHA256, RUNNER_VERSION
 
 VIRT_CUSTOMIZE = "/usr/bin/virt-customize"
-BASE_GIB = 16
+BASE_GIB = vm_controller.MIN_DISK_GIB
 GUEST_UNIT = "engsys-vm-guest.service"
 GUEST_PROGRAM = "/usr/local/lib/engsys/vm_guest.py"
 PACKAGES = (
@@ -64,11 +64,14 @@ PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,63}")
 def guest_unit() -> str:
     return f"""[Unit]
 Description=engsys single-use runner
-Wants=docker.service
-After=local-fs.target docker.service
+After=local-fs.target
+# Power off however the program ends, even if it is killed before its own power-off.
+SuccessAction=poweroff
+FailureAction=poweroff
 
 [Service]
-Type=oneshot
+# exec, not oneshot: boot reaches its target while the job runs.
+Type=exec
 ExecStart=/usr/bin/python3 -I {GUEST_PROGRAM}
 StandardOutput=journal+console
 StandardError=journal+console
@@ -93,11 +96,9 @@ def build_settings(values: dict[str, str]) -> tuple[str, str, tuple[str, ...], P
     try:
         _, group, _, image = vm_launcher.check_values(values)
         # The builder runs before the image exists, so check the rest with a placeholder digest.
-        disk = vm_controller.parse(values | {"ENGSYS_VM_IMAGE_SHA256": "0" * 64}).disk_gib
+        vm_controller.parse(values | {"ENGSYS_VM_IMAGE_SHA256": "0" * 64})
     except ValueError as error:
         raise InstallError(str(error)) from error
-    if disk < BASE_GIB:
-        raise InstallError(f"Set ENGSYS_VM_DISK_GIB to at least the base image's {BASE_GIB}.")
     return url, digest, tuple(sorted(set(PACKAGES + extra))), image, group
 
 
@@ -139,6 +140,10 @@ def customize(stage: Path, packages: tuple[str, ...]) -> list[str]:
         f"systemctl enable {GUEST_UNIT}",
         "--run-command",
         "systemctl mask " + " ".join(MASKED),
+        # The guest program starts Docker after it configures the network, so Docker never
+        # picks an address range that overlaps the guest's uplink.
+        "--run-command",
+        "systemctl disable docker.service docker.socket containerd.service",
         "--touch",
         "/etc/cloud/cloud-init.disabled",
         "--root-password",
@@ -165,8 +170,11 @@ def build(values: dict[str, str], *, apply: bool, source: Path, now: datetime) -
     for tool in (VIRT_CUSTOMIZE, vm_launcher.QEMU_IMG):
         if not Path(tool).is_file():
             raise InstallError(f"{tool} is missing: install libguestfs-tools and qemu-utils.")
-    if target.exists():
-        raise InstallError(f"{target} already exists.")
+    # The image directory is closed to the operator, so look as root.
+    try:
+        command("test", "!", "-e", str(target), sudo=True)
+    except subprocess.CalledProcessError:
+        raise InstallError(f"{target} already exists.") from None
     with TemporaryDirectory(prefix="engsys-vm-image-") as folder:
         stage = Path(folder)
         download(url, stage / "cloud.img", digest)

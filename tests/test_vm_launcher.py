@@ -572,6 +572,19 @@ def test_start_uses_the_image_it_is_given_and_requires_group_read(make, tmp_path
     assert env.shell.calls[0][8] == str(newer)
 
 
+def test_start_checks_readability_of_the_resolved_image(make, tmp_path):
+    env = make()
+    target = tmp_path / "private" / "real.qcow2"
+    target.parent.mkdir()
+    target.write_bytes(b"x")
+    link = tmp_path / "images" / "current.qcow2"
+    link.symlink_to(target)
+    env.readable[target.resolve()] = False
+    with pytest.raises(OSError, match="cannot read"):
+        env.launcher.start(0, "n", "c", 4096, 30, link)
+    assert env.shell.calls == []
+
+
 def test_start_sets_the_slot_root_mode_despite_the_umask(make):
     env = make()
     old = os.umask(0o077)

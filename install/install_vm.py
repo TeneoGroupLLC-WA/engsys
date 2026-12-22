@@ -217,29 +217,37 @@ WantedBy=multi-user.target
 
 
 def nft_commands(text: str) -> list[str]:
-    """Split an nftables file into its commands: join continued lines, drop comments, and
-    split on newlines and semicolons outside quotes. Whitespace inside a command is collapsed."""
+    """Split an nftables file into its top-level commands: join continued lines, drop
+    comments, split on newlines and semicolons outside quotes, and skip lines inside blocks.
+    Whitespace inside a command is collapsed."""
     commands: list[str] = []
     current: list[str] = []
     quoted = False
+    depth = start = 0
     joined = re.sub(r"\\\n", " ", text)
     index = 0
     while index < len(joined):
         char = joined[index]
         if char == '"':
             quoted = not quoted
+        elif char in "{}" and not quoted:
+            depth += 1 if char == "{" else -1
         elif char == "#" and not quoted:
             end = joined.find("\n", index)
             index = len(joined) if end < 0 else end
             continue
         elif char in "\n;" and not quoted:
-            commands.append(" ".join("".join(current).split()))
+            # Keep only top-level commands: those that start outside any block.
+            if start == 0:
+                commands.append(" ".join("".join(current).split()))
             current = []
+            start = depth
             index += 1
             continue
         current.append(char)
         index += 1
-    commands.append(" ".join("".join(current).split()))
+    if start == 0:
+        commands.append(" ".join("".join(current).split()))
     return [item for item in commands if item]
 
 
@@ -364,9 +372,12 @@ def create_identities(uid_base: int, group: str, missing: list[int]) -> int:
 def disable() -> None:
     """Stop the controller, which stops every VM, then remove the network and its rules."""
     # Stop the controller and check that every VM stopped before the network goes away.
-    command("systemctl", "disable", "--now", CONTROLLER_UNIT, sudo=True)
+    # On a host where the units were never installed, there is nothing to stop.
+    if (SYSTEMD / CONTROLLER_UNIT).exists():
+        command("systemctl", "disable", "--now", CONTROLLER_UNIT, sudo=True)
     require_slots_stopped()
-    command("systemctl", "disable", "--now", NETWORK_UNIT, sudo=True)
+    if (SYSTEMD / NETWORK_UNIT).exists():
+        command("systemctl", "disable", "--now", NETWORK_UNIT, sudo=True)
     # Unload again directly: the unit may already be stopped with the network left behind.
     # This refuses while a VM's tap remains, so the installer cannot report a false success.
     if PROGRAM.exists():
