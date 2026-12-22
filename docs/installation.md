@@ -215,7 +215,7 @@ Run untrusted jobs in [single-use VMs](vm-runners.md) on a host with `/dev/kvm`.
 PYTHONPATH=src python3 -B -m install.install_vm --env-file .env
 ```
 
-The apply step creates `ENGSYS_VM_GROUP` and the 16 accounts `engsys-vm-slot0` to `engsys-vm-slot15` from `ENGSYS_VM_UID_BASE`. It adds a udev rule that gives the group sole access to `/dev/kvm`, writes `/etc/engsys/vm/settings.env`, installs the controller, launcher, and network modules as `/usr/local/lib/engsys/vm/engsys-vm.pyz`, and starts `engsys-vm-network.service`. It starts `engsys-vm.service` only when `ENGSYS_VM_ENABLED=true`.
+The apply step creates `ENGSYS_VM_GROUP` and the 16 accounts `engsys-vm-slot0` to `engsys-vm-slot15` from `ENGSYS_VM_UID_BASE`. It adds a udev rule that gives the group sole access to `/dev/kvm`, writes `/etc/engsys/vm/settings.env`, installs the controller, launcher, and network modules as `/usr/local/lib/engsys/vm/engsys-vm.pyz`, and, when `ENGSYS_VM_ENABLED=true`, starts `engsys-vm-network.service` and `engsys-vm.service`. With `ENGSYS_VM_ENABLED=false` it stops and disables both, controller first, so the host keeps no VM bridge or rules.
 
 ```bash
 PYTHONPATH=src python3 -B -m install.install_vm --env-file .env --apply

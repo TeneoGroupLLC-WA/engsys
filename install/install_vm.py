@@ -160,6 +160,19 @@ def verify_kvm(gid: int, device: Path = vm_launcher.KVM) -> None:
         raise InstallError("/dev/kvm did not take the VM group's rule. Check other udev rules.")
 
 
+def check_kvm_owner(group: str, device: Path = vm_launcher.KVM) -> None:
+    """Refuse to take /dev/kvm from a group other than Ubuntu's default or the VM group."""
+    try:
+        current = grp.getgrgid(device.stat().st_gid).gr_name
+    except KeyError:
+        current = ""
+    if current not in ("kvm", group):
+        raise InstallError(
+            f"/dev/kvm belongs to {current or 'an unknown group'}. Remove the rule that sets it "
+            f"before giving /dev/kvm to {group}."
+        )
+
+
 def ensure_group(name: str) -> int:
     try:
         return grp.getgrnam(name).gr_gid
@@ -220,11 +233,12 @@ def install(values: dict[str, str], *, apply: bool, source: Path) -> None:
         return
     check_tools()
     check_include(root_text(NFT_CONFIG))
+    check_kvm_owner(group)
     check_root(exporter, must_exist=True)
-    gid = ensure_group(group)
-    ensure_accounts(uid_base, group, gid)
     for path in (HOME.parent, HOME, LIBRARY.parent, LIBRARY):
         check_root(path)
+    gid = ensure_group(group)
+    ensure_accounts(uid_base, group, gid)
     directory(HOME, mode="0700")
     directory(LIBRARY.parent)
     directory(LIBRARY)
@@ -249,25 +263,27 @@ def install(values: dict[str, str], *, apply: bool, source: Path) -> None:
     command("udevadm", "trigger", "--sysname-match=kvm", "--settle", sudo=True)
     verify_kvm(gid)
     command("systemctl", "daemon-reload", sudo=True)
+    if not run:
+        print("ENGSYS_VM_ENABLED=false: stopping the VM pool, which ends any running VM job.")
+        # Stop the controller first: it stops every VM, so the network can then unload.
+        command("systemctl", "disable", "--now", CONTROLLER_UNIT, NETWORK_UNIT, sudo=True)
+        return
     command("systemctl", "enable", "--now", NETWORK_UNIT, sudo=True)
     # Reload applies changed network settings; a restart would refuse while VMs run.
     command("systemctl", "reload", NETWORK_UNIT, sudo=True)
-    if run:
-        command("systemctl", "enable", CONTROLLER_UNIT, sudo=True)
-        state = command(
-            "systemctl", "show", "-p", "ActiveState", "--value", CONTROLLER_UNIT, capture=True
-        ).strip()
-        if state == "active":
-            command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
-            # A restart tears down every VM, so leave it to the operator.
-            print(
-                f"Settings reloaded. To use new code or launcher settings, run "
-                f"`sudo systemctl restart {CONTROLLER_UNIT}` when no VM job is running."
-            )
-        else:
-            command("systemctl", "start", CONTROLLER_UNIT, sudo=True)
+    command("systemctl", "enable", CONTROLLER_UNIT, sudo=True)
+    state = command(
+        "systemctl", "show", "-p", "ActiveState", "--value", CONTROLLER_UNIT, capture=True
+    ).strip()
+    if state == "active":
+        command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
+        # A restart tears down every VM, so leave it to the operator.
+        print(
+            f"Settings reloaded. To use new code or launcher settings, run "
+            f"`sudo systemctl restart {CONTROLLER_UNIT}` when no VM job is running."
+        )
     else:
-        command("systemctl", "disable", "--now", CONTROLLER_UNIT, sudo=True)
+        command("systemctl", "start", CONTROLLER_UNIT, sudo=True)
 
 
 def main(argv: list[str] | None = None) -> int:

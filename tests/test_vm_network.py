@@ -552,3 +552,20 @@ def test_load_and_unload_keep_a_persistent_copy_for_the_host_firewall(tmp_path, 
     net.unload(shell, tmp_path / "state", persist)
     assert not persist.exists() and order == [False, False]
     assert net.HOST_INCLUDE == 'include "/etc/engsys/vm/*.nft"'
+
+
+def test_load_keeps_a_matching_bridge_address_so_guests_keep_their_gateway(tmp_path, network):
+    replies = tables() | routes() | {(net.IPTABLES,): (1, "")}
+    present = [{"flags": ["DOWN"], "addr_info": [{"local": "10.231.0.1", "prefixlen": 24}]}]
+    replies[(net.IP, "-j", "-4", "address", "show", "dev", net.BRIDGE)] = (0, json.dumps(present))
+    shell = Shell(replies)
+    net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
+    assert not [
+        call for call in shell.calls if call[1:3] in (("address", "flush"), ("address", "add"))
+    ]
+    assert (net.IP, "link", "set", "dev", net.BRIDGE, "up") in shell.calls
+    extra = [*present, {"flags": [], "addr_info": [{"local": "10.9.0.1", "prefixlen": 24}]}]
+    replies[(net.IP, "-j", "-4", "address", "show", "dev", net.BRIDGE)] = (0, json.dumps(extra))
+    shell = Shell(replies)
+    net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
+    assert (net.IP, "address", "flush", "dev", net.BRIDGE) in shell.calls

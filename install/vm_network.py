@@ -267,15 +267,7 @@ def check_unlocked(network: Network, run: Runner, forwarding: Path, state: Path)
             problems.append("IPv4 forwarding is off.")
     except OSError:
         problems.append("IPv4 forwarding could not be read.")
-    shown = run((IP, "-j", "-4", "address", "show", "dev", BRIDGE))
-    addresses = json.loads(shown.stdout or "[]") if not shown.returncode else []
-    present = {
-        (item.get("local"), item.get("prefixlen"))
-        for link in addresses
-        if "UP" in link.get("flags", [])
-        for item in link.get("addr_info", [])
-    }
-    if present != {(str(network.gateway), network.subnet.prefixlen)}:
+    if bridge_addresses(run, up=True) != {(str(network.gateway), network.subnet.prefixlen)}:
         problems.append(f"The bridge {BRIDGE} is down or has the wrong addresses.")
     if docker_present(run):
         for rule in docker_rules():
@@ -283,6 +275,18 @@ def check_unlocked(network: Network, run: Runner, forwarding: Path, state: Path)
                 problems.append("The DOCKER-USER chain does not accept VM bridge traffic.")
                 break
     return problems
+
+
+def bridge_addresses(run: Runner, *, up: bool = False) -> set[tuple[object, object]]:
+    """The bridge's IPv4 addresses, empty when it is missing or, with `up`, down."""
+    shown = run((IP, "-j", "-4", "address", "show", "dev", BRIDGE))
+    links = json.loads(shown.stdout or "[]") if not shown.returncode else []
+    return {
+        (item.get("local"), item.get("prefixlen"))
+        for link in links
+        if not up or "UP" in link.get("flags", [])
+        for item in link.get("addr_info", [])
+    }
 
 
 def link_exists(run: Runner, name: str) -> bool:
@@ -342,10 +346,12 @@ def load_unlocked(
     require(run, NFT, "--check", "--file", str(pending))
     if not link_exists(run, BRIDGE):
         require(run, IP, "link", "add", "name", BRIDGE, "type", "bridge")
-    # Remove any address from an earlier subnet before adding the gateway.
-    require(run, IP, "address", "flush", "dev", BRIDGE)
-    gateway = f"{network.gateway}/{network.subnet.prefixlen}"
-    require(run, IP, "address", "add", gateway, "dev", BRIDGE)
+    # Replace the addresses only when they differ, so a reload with the same subnet keeps
+    # running guests' gateway in place.
+    if bridge_addresses(run) != {(str(network.gateway), network.subnet.prefixlen)}:
+        require(run, IP, "address", "flush", "dev", BRIDGE)
+        gateway = f"{network.gateway}/{network.subnet.prefixlen}"
+        require(run, IP, "address", "add", gateway, "dev", BRIDGE)
     require(run, IP, "link", "set", "dev", BRIDGE, "up")
     require(run, NFT, "--file", str(pending))
     forwarding.write_text("1\n", encoding="ascii")

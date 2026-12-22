@@ -163,6 +163,23 @@ def test_check_tools_refuses_a_host_without_kvm_or_qemu(tmp_path, monkeypatch):
     installer.check_tools((tmp_path / "kvm",))
 
 
+def test_check_kvm_owner_refuses_a_device_held_by_another_group(monkeypatch):
+    names = {36: "kvm", 990: "engsys-vm", 108: "libvirt"}
+
+    def lookup(gid):
+        if gid in names:
+            return grp.struct_group((names[gid], "x", gid, []))
+        raise KeyError(gid)
+
+    monkeypatch.setattr(installer.grp, "getgrgid", lookup)
+    installer.check_kvm_owner("engsys-vm", device(0o660, 36))
+    installer.check_kvm_owner("engsys-vm", device(0o660, 990))
+    with pytest.raises(installer.InstallError, match="belongs to libvirt"):
+        installer.check_kvm_owner("engsys-vm", device(0o660, 108))
+    with pytest.raises(installer.InstallError, match="belongs to an unknown group"):
+        installer.check_kvm_owner("engsys-vm", device(0o660, 7))
+
+
 def device(mode, gid):
     return SimpleNamespace(stat=lambda: SimpleNamespace(st_mode=0o20000 | mode, st_gid=gid))
 
@@ -271,6 +288,7 @@ def host(monkeypatch, tmp_path, commands):
         ),
     )
     monkeypatch.setattr(installer, "check_tools", lambda: None)
+    monkeypatch.setattr(installer, "check_kvm_owner", lambda group: None)
     monkeypatch.setattr(installer, "ensure_group", lambda name: 990)
     monkeypatch.setattr(installer, "ensure_accounts", lambda base, group, gid: None)
     monkeypatch.setattr(installer, "verify_kvm", lambda gid: None)
@@ -336,10 +354,17 @@ def test_install_reloads_a_running_controller_and_says_how_to_restart(host, caps
     )
 
 
-def test_install_disables_the_controller_when_vms_are_off(host):
+def test_install_disables_the_controller_when_vms_are_off(host, capsys):
     installer.install(VALUES | {"ENGSYS_VM_ENABLED": "false"}, apply=True, source=SOURCE)
-    assert host.commands[-1] == ("systemctl", "disable", "--now", "engsys-vm.service")
-    assert ("systemctl", "enable", "--now", "engsys-vm-network.service") in host.commands
+    assert host.commands[-1] == (
+        "systemctl",
+        "disable",
+        "--now",
+        "engsys-vm.service",
+        "engsys-vm-network.service",
+    )
+    assert ("systemctl", "enable", "--now", "engsys-vm-network.service") not in host.commands
+    assert "ends any running VM job" in capsys.readouterr().out
 
 
 def test_install_requires_the_host_firewall_include(host, monkeypatch):
