@@ -1501,3 +1501,39 @@ def test_guard_treats_a_failed_check_as_drift_and_skips_stopped_slots(make):
     controller.guard()
     assert controller.drift == ["The VM network could not be checked: nft missing"]
     assert launcher.stopped == [] and list(controller.slots) == [0]
+
+
+def test_guard_ignores_a_single_transient_failure(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    answers = [["The inet VM table is missing."], []]
+    launcher.network_problems = lambda: answers.pop(0)
+    controller.guard()
+    assert controller.drift == [] and list(controller.slots) == [0] and logs == []
+
+
+def test_guard_stops_every_vm_before_any_api_call(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6)
+    launcher.drift = ["The inet VM table is missing."]
+    order = []
+    original = launcher.stop
+
+    def stop(index):
+        order.append(("stop", index))
+        if index == 1:
+            raise OSError("stuck")
+        original(index)
+
+    launcher.stop = stop
+    github.remove = lambda runner: order.append(("remove", runner))
+    controller.guard()
+    assert order == [("stop", 0), ("stop", 1), ("remove", 5)]
+    assert "Slot 1 did not stop: stuck" in logs and list(controller.slots) == [1]
+
+
+def test_parse_refuses_an_image_in_a_home_directory():
+    for path in ("/home/ci/base.qcow2", "/root/base.qcow2", "/run/user/1000/base.qcow2"):
+        with pytest.raises(vm.SettingsError, match="outside home directories"):
+            vm.parse(VALUES | {"ENGSYS_VM_IMAGE": path})

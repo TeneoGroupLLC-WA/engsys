@@ -37,6 +37,12 @@ SEED_NAME = "seed.tar"
 DISK_NAME = "disk.qcow2"
 
 
+def hidden(path: Path) -> bool:
+    """Whether the VM units' ProtectHome=yes hides the path, following symlinks."""
+    trees = (Path("/home"), Path("/root"), Path("/run/user"))
+    return any(item.is_relative_to(tree) for item in (path, path.resolve()) for tree in trees)
+
+
 def unit(slot: int) -> str:
     return f"engsys-vm-slot{slot}.service"
 
@@ -81,10 +87,7 @@ def parse(
         raise ValueError("Set ENGSYS_VM_VCPUS from 1 to 64.")
     uid_base = int(uid_text)
     image = Path(values.get("ENGSYS_VM_IMAGE", ""))
-    # The VM units set ProtectHome=yes, which hides these trees from QEMU.
-    if not image.is_absolute() or any(
-        image.is_relative_to(hidden) for hidden in (Path("/home"), Path("/root"), Path("/run/user"))
-    ):
+    if not image.is_absolute() or hidden(image):
         raise ValueError("Set ENGSYS_VM_IMAGE to an absolute path outside home directories.")
     if uid_base + vm_network.MAX_SLOTS > 60000:
         raise ValueError("ENGSYS_VM_UID_BASE leaves no room for the VM slot UIDs.")
@@ -315,8 +318,8 @@ class QemuLauncher:
         problems = self.network_problems()
         if problems:
             raise NetworkError("The VM network has drifted: " + " ".join(problems))
-        if not self.readable(image, self.settings.gid):
-            raise OSError(f"The VM group {self.settings.group} cannot read {image}.")
+        if hidden(image) or not self.readable(image, self.settings.gid):
+            raise OSError(f"The VM group {self.settings.group} cannot read {image} outside home.")
         leftovers = self.leftovers(slot)
         if leftovers:
             raise OSError(f"Slot {slot} UID still owns: {', '.join(leftovers[:5])}")
@@ -404,7 +407,7 @@ class QemuLauncher:
             raise OSError(f"{unit(slot)} did not stop.")
         self.run((SYSTEMCTL, "reset-failed", unit(slot)))
         device = vm_network.tap(slot)
-        if not self.run((vm_network.IP, "link", "show", "dev", device)).returncode:
+        if vm_network.link_exists(self.run, device):
             self.require(vm_network.IP, "link", "delete", "dev", device)
         directory = self.directory(slot)
         if directory.exists():

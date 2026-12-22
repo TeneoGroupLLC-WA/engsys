@@ -194,7 +194,11 @@ def table_digest(run: Runner) -> str:
         result = run((NFT, "-j", "-n", "list", "table", family, TABLE))
         if result.returncode:
             raise NetworkError(f"The {family} VM table is missing.")
-        for entry in json.loads(result.stdout)["nftables"]:
+        try:
+            listed = json.loads(result.stdout)["nftables"]
+        except (ValueError, KeyError, TypeError) as error:
+            raise NetworkError(f"The {family} VM table could not be read: {error}") from error
+        for entry in listed:
             for kind, properties in entry.items():
                 if kind != "metainfo":
                     entries.append({kind: {k: v for k, v in properties.items() if k != "handle"}})
@@ -270,6 +274,16 @@ def check(
     return problems
 
 
+def link_exists(run: Runner, name: str) -> bool:
+    """Whether a network link exists. An error other than absence is raised."""
+    result = run((IP, "link", "show", "dev", name))
+    if not result.returncode:
+        return True
+    if "does not exist" in result.stderr:
+        return False
+    raise NetworkError(f"The link {name} could not be read: {result.stderr.strip()}")
+
+
 def require(run: Runner, *args: str) -> str:
     result = run(args)
     if result.returncode:
@@ -285,24 +299,28 @@ def load(
     if overlapping:
         raise NetworkError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Until this load succeeds, the network counts as not loaded.
+    (state / "network.sha256").unlink(missing_ok=True)
     text = state / "network.nft"
-    text.write_text(rules(network), encoding="ascii")
+    pending = state / "network.nft.new"
+    pending.write_text(rules(network), encoding="ascii")
     # Validate the rules before changing anything on the host.
-    require(run, NFT, "--check", "--file", str(text))
-    if run((IP, "link", "show", "dev", BRIDGE)).returncode:
+    require(run, NFT, "--check", "--file", str(pending))
+    if not link_exists(run, BRIDGE):
         require(run, IP, "link", "add", "name", BRIDGE, "type", "bridge")
     # Remove any address from an earlier subnet before adding the gateway.
     require(run, IP, "address", "flush", "dev", BRIDGE)
     gateway = f"{network.gateway}/{network.subnet.prefixlen}"
     require(run, IP, "address", "add", gateway, "dev", BRIDGE)
     require(run, IP, "link", "set", "dev", BRIDGE, "up")
-    require(run, NFT, "--file", str(text))
-    (state / "network.sha256").write_text(table_digest(run) + "\n", encoding="ascii")
+    require(run, NFT, "--file", str(pending))
     forwarding.write_text("1\n", encoding="ascii")
     if docker_present(run):
         for rule in docker_rules():
             if run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:
                 require(run, IPTABLES, "-w", "-I", "DOCKER-USER", *rule)
+    pending.replace(text)
+    (state / "network.sha256").write_text(table_digest(run) + "\n", encoding="ascii")
 
 
 def unload(run: Runner = execute, state: Path = RUN) -> None:
@@ -310,7 +328,7 @@ def unload(run: Runner = execute, state: Path = RUN) -> None:
 
     Refuses while any VM tap exists, so a running guest never loses its filtering.
     """
-    present = not run((IP, "link", "show", "dev", BRIDGE)).returncode
+    present = link_exists(run, BRIDGE)
     if present:
         links = require(run, IP, "-j", "link", "show", "master", BRIDGE)
         taps = [

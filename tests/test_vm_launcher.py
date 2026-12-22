@@ -436,7 +436,9 @@ def test_active_and_stop_use_the_slot_unit(make):
         (net.IP, "link", "show", "dev", "engsys-vmt4"),
         (net.IP, "link", "delete", "dev", "engsys-vmt4"),
     ]
-    env = make({(vl.SYSTEMCTL, "is-active"): (3, ""), (net.IP, "link", "show"): (1, "")})
+    env = make(
+        {(vl.SYSTEMCTL, "is-active"): (3, ""), (net.IP, "link", "show"): (1, "", "does not exist")}
+    )
     env.launcher.stop(4)
     env.launcher.stop(4)
     assert not any(call[2] == "delete" for call in env.shell.calls if len(call) > 2)
@@ -561,3 +563,22 @@ def test_group_readable_needs_read_on_the_file_and_search_on_each_parent(tmp_pat
 
     monkeypatch.setattr(vl.Path, "stat", missing)
     assert not vl.group_readable(image, 990)
+
+
+def test_image_paths_hidden_by_protect_home_are_refused(make, tmp_path, monkeypatch):
+    assert vl.hidden(vl.Path("/home/ci/base.qcow2"))
+    assert vl.hidden(vl.Path("/run/user/1000/x"))
+    assert not vl.hidden(vl.Path("/srv/vm/base.qcow2"))
+    link = tmp_path / "linked.qcow2"
+    monkeypatch.setattr(vl.Path, "resolve", lambda self: vl.Path("/home/ci/base.qcow2"))
+    assert vl.hidden(link)
+    env = make()
+    with pytest.raises(OSError, match="cannot read .* outside home"):
+        env.launcher.start(0, "n", "c", 4096, 30, link)
+    assert env.shell.calls == []
+
+
+def test_stop_raises_when_the_tap_cannot_be_read(make):
+    env = make({(vl.SYSTEMCTL, "is-active"): (3, ""), (net.IP, "link", "show"): (1, "", "busy")})
+    with pytest.raises(net.NetworkError, match="could not be read: busy"):
+        env.launcher.stop(0)

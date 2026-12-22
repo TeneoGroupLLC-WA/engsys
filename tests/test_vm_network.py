@@ -310,8 +310,9 @@ def test_load_creates_the_bridge_loads_tables_and_records_the_digest(tmp_path, n
     replies[(net.IPTABLES, "-w", "-C")] = (1, "")
     shell = Shell(replies)
     net.load(network, shell, forwarding, state)
-    rules = str(state / "network.nft")
+    rules = str(state / "network.nft.new")
     assert (state / "network.nft").read_text() == net.rules(network)
+    assert not (state / "network.nft.new").exists()
     assert oct(state.stat().st_mode & 0o777) == "0o700"
     assert forwarding.read_text() == "1\n"
     assert (state / "network.sha256").read_text() == net.table_digest(Shell(tables())) + "\n"
@@ -378,12 +379,15 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
     assert (net.NFT, "destroy", "table", "bridge", net.TABLE) in shell.calls
     assert (net.IP, "link", "delete", "dev", net.BRIDGE) in shell.calls
     assert not (state / "network.sha256").exists()
-    absent = Shell({(net.IPTABLES,): (1, ""), (net.IP, "link", "show"): (1, "")})
+    absent = Shell({(net.IPTABLES,): (1, ""), (net.IP, "link", "show"): (1, "", "does not exist")})
     net.unload(absent, state)
     assert (net.IP, "link", "delete", "dev", net.BRIDGE) not in absent.calls
     assert not any(call[:3] == (net.IP, "-j", "link") for call in absent.calls)
     failing = Shell(
-        {(net.NFT, "destroy"): (1, "", "netlink error"), (net.IP, "link", "show"): (1, "")}
+        {
+            (net.NFT, "destroy"): (1, "", "netlink error"),
+            (net.IP, "link", "show"): (1, "", "does not exist"),
+        }
     )
     with pytest.raises(net.NetworkError, match="netlink error"):
         net.unload(failing, state)
@@ -437,3 +441,29 @@ def test_load_changes_nothing_when_the_rules_do_not_validate(tmp_path, network):
     with pytest.raises(net.NetworkError, match="syntax error"):
         net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
     assert [call[0] for call in shell.calls] == [net.IP, net.NFT]
+
+
+def test_a_failed_load_leaves_the_network_not_loaded(tmp_path, network):
+    replies, forwarding, state = healthy(tmp_path)
+    shell = Shell(routes() | {(net.NFT, "--file"): (1, "", "apply failed")})
+    with pytest.raises(net.NetworkError, match="apply failed"):
+        net.load(network, shell, forwarding, state)
+    assert not (state / "network.sha256").exists()
+    assert (state / "network.nft").read_text() == net.rules(network)
+    assert net.check(network, Shell(replies), forwarding, state)[0] == (
+        "The VM network has not been loaded."
+    )
+
+
+def test_link_exists_raises_on_errors_other_than_absence():
+    assert net.link_exists(Shell(), "x") is True
+    assert net.link_exists(Shell({(net.IP,): (1, "", 'Device "x" does not exist.')}), "x") is False
+    with pytest.raises(net.NetworkError, match="link x could not be read: netlink busy"):
+        net.link_exists(Shell({(net.IP,): (1, "", "netlink busy")}), "x")
+
+
+def test_table_digest_reports_unreadable_output():
+    for out in ("not json", "{}", "[]"):
+        replies = tables() | {(net.NFT, "-j", "-n", "list", "table", "inet"): (0, out)}
+        with pytest.raises(net.NetworkError, match="inet VM table could not be read"):
+            net.table_digest(Shell(replies))

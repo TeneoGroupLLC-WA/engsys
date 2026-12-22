@@ -181,6 +181,10 @@ def parse(values: dict[str, str]) -> Settings:
         path = Path(values[key])
         if not path.is_absolute() or ".." in path.parts:
             raise SettingsError(f"Set {key} to an absolute path.")
+        # The VM units hide home directories, so QEMU could not read an image there.
+        hidden = (Path("/home"), Path("/root"), Path("/run/user"))
+        if key == "ENGSYS_VM_IMAGE" and any(path.is_relative_to(tree) for tree in hidden):
+            raise SettingsError("Set ENGSYS_VM_IMAGE outside home directories.")
         paths[key] = path
     host_id = values.get("ENGSYS_VM_HOST_ID") or default_host_id()
     if not HOST_ID.fullmatch(host_id):
@@ -848,19 +852,29 @@ class Controller:
             if name not in remote.values():
                 self.teardown(index, "unregistered")
 
+    def probe(self) -> list[str]:
+        try:
+            return self.launcher.network_problems()
+        except (OSError, subprocess.SubprocessError) as error:
+            return [f"The VM network could not be checked: {error}"]
+
     def guard(self) -> None:
         """Stop every VM when the network isolating them has drifted, for example when a
         host firewall reload removed the VM tables. Starts wait until it is restored."""
-        try:
-            drift = self.launcher.network_problems()
-        except (OSError, subprocess.SubprocessError) as error:
-            drift = [f"The VM network could not be checked: {error}"]
+        # Check twice, so one transient failure does not cancel every job.
+        drift = self.probe() and self.probe()
         if drift != self.drift:
             self.log("VM network: " + (" ".join(drift) if drift else "restored."))
         self.drift = drift
         if drift:
+            # Stop every VM before any API call, so a slow GitHub cannot keep one running.
             for index in sorted(self.slots):
-                if not self.slots[index].stopped:
+                try:
+                    self.halt(index)
+                except (OSError, subprocess.SubprocessError) as error:
+                    self.log(f"Slot {index} did not stop: {error}")
+            for index in sorted(self.slots):
+                if self.slots[index].stopped:
                     self.teardown(index, "network")
 
     def tick(self, now: float) -> None:
