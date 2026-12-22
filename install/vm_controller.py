@@ -181,6 +181,10 @@ def parse(values: dict[str, str]) -> Settings:
         path = Path(values[key])
         if not path.is_absolute() or ".." in path.parts:
             raise SettingsError(f"Set {key} to an absolute path.")
+        # The VM units hide home directories, so QEMU could not read an image there.
+        hidden = (Path("/home"), Path("/root"), Path("/run/user"))
+        if key == "ENGSYS_VM_IMAGE" and any(path.is_relative_to(tree) for tree in hidden):
+            raise SettingsError("Set ENGSYS_VM_IMAGE outside home directories.")
         paths[key] = path
     host_id = values.get("ENGSYS_VM_HOST_ID") or default_host_id()
     if not HOST_ID.fullmatch(host_id):
@@ -431,7 +435,11 @@ class Launcher(Protocol):
     `stop` stops the slot's VM if it runs and deletes the slot's overlay and seed disk.
     """
 
-    def start(self, slot: int, name: str, config: str) -> None: ...
+    def start(
+        self, slot: int, name: str, config: str, memory_mib: int, disk_gib: int, image: Path
+    ) -> None: ...
+
+    def network_problems(self) -> list[str]: ...
 
     def active(self, slot: int) -> bool: ...
 
@@ -627,6 +635,7 @@ class Controller:
         self.passes = 0
         # Nothing starts until every slot without a record is known to be stopped.
         self.swept = False
+        self.drift: list[str] = []
         self.stopping = False
 
     def save(self) -> None:
@@ -706,6 +715,8 @@ class Controller:
         """Return why another VM cannot start now, or None when it can."""
         if not self.swept:
             return "reconcile"
+        if self.drift:
+            return "network"
         limit = read_limit(self.limits, now, 3 * self.settings.sample_sec)
         if limit is None:
             return "signal"
@@ -786,7 +797,10 @@ class Controller:
             self.teardown(index, "cancelled")
             return False
         try:
-            self.launcher.start(index, name, config)
+            record = self.slots[index]
+            self.launcher.start(
+                index, name, config, record.memory_mib, record.disk_gib, self.settings.image
+            )
         except (OSError, subprocess.SubprocessError) as error:
             Counters.bump(self.counters.starts, "boot")
             self.log(f"Slot {index} failed to boot: {error}")
@@ -838,11 +852,37 @@ class Controller:
             if name not in remote.values():
                 self.teardown(index, "unregistered")
 
+    def probe(self) -> list[str]:
+        try:
+            return self.launcher.network_problems()
+        except (OSError, subprocess.SubprocessError) as error:
+            return [f"The VM network could not be checked: {error}"]
+
+    def guard(self) -> None:
+        """Stop every VM when the network isolating them has drifted, for example when a
+        host firewall reload removed the VM tables. Starts wait until it is restored."""
+        # Check twice, so one transient failure does not cancel every job.
+        drift = self.probe() and self.probe()
+        if drift != self.drift:
+            self.log("VM network: " + (" ".join(drift) if drift else "restored."))
+        self.drift = drift
+        if drift:
+            # Stop every VM before any API call, so a slow GitHub cannot keep one running.
+            for index in sorted(self.slots):
+                try:
+                    self.halt(index)
+                except (OSError, subprocess.SubprocessError) as error:
+                    self.log(f"Slot {index} did not stop: {error}")
+            for index in sorted(self.slots):
+                if self.slots[index].stopped:
+                    self.teardown(index, "network")
+
     def tick(self, now: float) -> None:
         self.passes += 1
         periodic = self.passes % RECONCILE_EVERY == 1
         if periodic or not self.swept:
             self.sweep()
+        self.guard()
         if periodic or any(slot.runner is None for slot in self.slots.values()):
             try:
                 self.reconcile()
@@ -1010,15 +1050,29 @@ def run(
         controller.shutdown()
 
 
-def main(argv: list[str] | None = None, launcher: Launcher | None = None) -> int:
+def default_launcher(values: dict[str, str]) -> Launcher:
+    from install import vm_launcher
+
+    return vm_launcher.build(values)
+
+
+def main(
+    argv: list[str] | None = None,
+    launcher: Launcher | None = None,
+    build: Callable[[dict[str, str]], Launcher] = default_launcher,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--settings", type=Path, default=SETTINGS)
     parser.add_argument("output", type=Path)
     arguments = parser.parse_args(argv)
-    if launcher is None:
-        print("The VM launcher is not installed yet.", file=sys.stderr)
-        return 2
     try:
+        if launcher is None:
+            values = read_env(arguments.settings)
+            if values.get("ENGSYS_VM_ENABLED") != "true":
+                print("VM runners are not enabled: set ENGSYS_VM_ENABLED=true.", file=sys.stderr)
+                return 2
+            # Launcher settings take effect when the controller starts, not on reload.
+            launcher = build(values)
         run(arguments.settings, arguments.output, launcher)
     except (OSError, SettingsError, ValueError) as error:
         print(f"VM controller stopped: {error}", file=sys.stderr)

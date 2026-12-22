@@ -495,18 +495,28 @@ class FakeLauncher:
         self.state = state
         self.running = set()
         self.started = []
+        self.sizes = []
+        self.images = []
+        self.drift = []
         self.stopped = []
         self.resident = {}
         self.disk = {}
         self.fail = set()
 
-    def start(self, slot, name, config):
+    def start(self, slot, name, config, memory_mib=8192, disk_gib=40, image=None):
         if "start" in self.fail:
             raise OSError("boot failed")
         saved = json.loads(self.state.read_text())["slots"]
         assert saved[str(slot)]["name"] == name and saved[str(slot)]["runner"] is not None
         self.started.append((slot, name, config))
+        self.sizes.append((memory_mib, disk_gib))
+        self.images.append(image)
         self.running.add(slot)
+
+    def network_problems(self):
+        if isinstance(self.drift, Exception):
+            raise self.drift
+        return list(self.drift)
 
     def active(self, slot):
         return slot in self.running
@@ -605,6 +615,8 @@ def test_start_pins_the_current_resources_and_deadlines(make, settings):
         settings, memory_mib=4096, disk_gib=20, idle_sec=60, lifetime_sec=120
     )
     controller.start()
+    assert controller.launcher.sizes == [(4096, 20)]
+    assert controller.launcher.images == [settings.image]
     record = controller.slots[0]
     assert (record.memory_mib, record.disk_gib, record.idle_sec, record.lifetime_sec) == (
         4096,
@@ -1308,9 +1320,38 @@ def test_run_survives_a_metrics_write_failure(loop):
     assert not output.exists()
 
 
-def test_main_needs_a_launcher_and_reports_bad_settings(tmp_path, monkeypatch, capsys):
-    assert vm.main([str(tmp_path / "out.prom")]) == 2
-    assert "launcher is not installed" in capsys.readouterr().err
+def test_main_builds_the_launcher_only_when_vms_are_enabled(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "settings.env"
+    write_settings(path)
+    output = str(tmp_path / "out.prom")
+    assert vm.main(["--settings", str(path), output]) == 2
+    assert "set ENGSYS_VM_ENABLED=true" in capsys.readouterr().err
+    write_settings(path, VALUES | {"ENGSYS_VM_ENABLED": "true"})
+    built, calls = [], []
+    launcher = FakeLauncher(tmp_path / "state.json")
+    monkeypatch.setattr(vm, "run", lambda *args: calls.append(args))
+    assert (
+        vm.main(["--settings", str(path), output], build=lambda v: built.append(v) or launcher) == 0
+    )
+    assert built[0]["ENGSYS_VM_ENABLED"] == "true"
+    assert calls == [(path, tmp_path / "out.prom", launcher)]
+
+    def refuse(values):
+        raise ValueError("ENGSYS_VM_GROUP is wrong")
+
+    assert vm.main(["--settings", str(path), output], build=refuse) == 1
+    assert "VM controller stopped: ENGSYS_VM_GROUP is wrong" in capsys.readouterr().err
+    assert vm.main(["--settings", str(tmp_path / "missing.env"), output]) == 1
+
+
+def test_default_launcher_uses_the_qemu_launcher(monkeypatch):
+    from install import vm_launcher
+
+    monkeypatch.setattr(vm_launcher, "build", lambda values: ("built", values))
+    assert vm.default_launcher({"a": "1"}) == ("built", {"a": "1"})
+
+
+def test_main_reports_bad_settings(tmp_path, monkeypatch, capsys):
     path = tmp_path / "settings.env"
     write_settings(path, VALUES | {"ENGSYS_VM_MAX": "0"})
     launcher = FakeLauncher(tmp_path / "state.json")
@@ -1432,3 +1473,67 @@ def test_shutdown_finds_and_removes_unconfirmed_registrations(make):
     controller.shutdown()
     assert "Reconciliation failed: list down" in logs
     assert controller.slots == {}
+
+
+def test_guard_stops_every_vm_and_starts_when_the_network_drifts(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6)
+    launcher.drift = ["The VM firewall tables changed."]
+    github.jobs = {1: START}
+    controller.tick(START + 1)
+    assert controller.slots == {} and sorted(github.removed) == [5, 6]
+    assert controller.counters.teardowns == {"network": 2}
+    assert controller.counters.deferrals == {"network": 1}
+    assert logs.count("VM network: The VM firewall tables changed.") == 1
+    controller.tick(START + 2)
+    assert logs.count("VM network: The VM firewall tables changed.") == 1
+    launcher.drift = []
+    controller.tick(START + 3)
+    assert "VM network: restored." in logs and list(controller.slots) == [0]
+
+
+def test_guard_treats_a_failed_check_as_drift_and_skips_stopped_slots(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5, stopped=True)
+    launcher.drift = OSError("nft missing")
+    github.fail = {"remove"}
+    controller.guard()
+    assert controller.drift == ["The VM network could not be checked: nft missing"]
+    assert launcher.stopped == [] and list(controller.slots) == [0]
+
+
+def test_guard_ignores_a_single_transient_failure(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    answers = [["The inet VM table is missing."], []]
+    launcher.network_problems = lambda: answers.pop(0)
+    controller.guard()
+    assert controller.drift == [] and list(controller.slots) == [0] and logs == []
+
+
+def test_guard_stops_every_vm_before_any_api_call(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6)
+    launcher.drift = ["The inet VM table is missing."]
+    order = []
+    original = launcher.stop
+
+    def stop(index):
+        order.append(("stop", index))
+        if index == 1:
+            raise OSError("stuck")
+        original(index)
+
+    launcher.stop = stop
+    github.remove = lambda runner: order.append(("remove", runner))
+    controller.guard()
+    assert order == [("stop", 0), ("stop", 1), ("remove", 5)]
+    assert "Slot 1 did not stop: stuck" in logs and list(controller.slots) == [1]
+
+
+def test_parse_refuses_an_image_in_a_home_directory():
+    for path in ("/home/ci/base.qcow2", "/root/base.qcow2", "/run/user/1000/base.qcow2"):
+        with pytest.raises(vm.SettingsError, match="outside home directories"):
+            vm.parse(VALUES | {"ENGSYS_VM_IMAGE": path})
