@@ -130,8 +130,9 @@ class Settings:
 
     @property
     def prefix(self) -> str:
-        """Runner names this host owns. Another host's controller uses another prefix."""
-        return f"{RUNNER_PREFIX}{self.host_id}-"
+        """Runner names this host owns. A host ID cannot contain "_", so one host's prefix
+        never matches another host's names."""
+        return f"{RUNNER_PREFIX}{self.host_id}_"
 
 
 def default_host_id() -> str:
@@ -237,13 +238,16 @@ def encode(data: bytes) -> str:
 
 def sign_rs256(key: Path, data: bytes) -> bytes:
     """Sign with the App's RSA key. The standard library has no RSA, so use openssl."""
-    result = subprocess.run(  # nosec B603
-        ["/usr/bin/openssl", "dgst", "-sha256", "-sign", str(key)],
-        input=data,
-        capture_output=True,
-        timeout=API_TIMEOUT,
-        check=False,
-    )
+    try:
+        result = subprocess.run(  # nosec B603
+            ["/usr/bin/openssl", "dgst", "-sha256", "-sign", str(key)],
+            input=data,
+            capture_output=True,
+            timeout=API_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ApiError(f"The GitHub App key could not sign a token: {error}") from error
     if result.returncode or not result.stdout:
         raise ApiError("The GitHub App key could not sign a token.")
     return result.stdout
@@ -488,7 +492,10 @@ def load_state(path: Path) -> dict[int, Slot]:
         raise ValueError("The VM state file has no slot table.")
 
     def moment(value: object) -> bool:
-        return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+        try:
+            return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+        except OverflowError:
+            return False
 
     def count(value: object) -> bool:
         return type(value) is int and value > 0  # type: ignore[operator,unused-ignore]
@@ -651,6 +658,9 @@ class Controller:
     def observe(self, now: float) -> None:
         changed = False
         for index, slot in sorted(self.slots.items()):
+            if slot.runner is None and not slot.stopped:
+                # Reconciliation decides whether a pending registration exists.
+                continue
             known = False
             busy: bool | None = False
             if slot.runner is not None and not slot.stopped:
@@ -682,14 +692,18 @@ class Controller:
         if changed:
             self.save()
 
-    def admit(self, now: float) -> str | None:
+    def admit(self, now: float, exclude: int | None = None) -> str | None:
         """Return why another VM cannot start now, or None when it can."""
         if not self.swept:
             return "reconcile"
         limit = read_limit(self.limits, now, 3 * self.settings.sample_sec)
         if limit is None:
             return "signal"
-        live = {index: slot for index, slot in self.slots.items() if not slot.stopped}
+        live = {
+            index: slot
+            for index, slot in self.slots.items()
+            if not slot.stopped and index != exclude
+        }
         if len(live) >= min(limit, self.settings.maximum):
             return "limit"
         size = self.settings.memory_mib << 20
@@ -741,13 +755,24 @@ class Controller:
         try:
             runner, config = self.github.register(name)
         except ApiError as error:
-            del self.slots[index]
-            self.save()
             Counters.bump(self.counters.starts, "register")
-            self.log(f"Runner registration failed: {error}")
+            if error.status is None:
+                # GitHub may have created the runner. Keep the record so reconciliation
+                # can find and remove it.
+                self.log(f"Runner registration outcome is unknown: {error}")
+            else:
+                del self.slots[index]
+                self.save()
+                self.log(f"Runner registration failed: {error}")
             return False
         self.slots[index].runner = runner
         self.save()
+        # Registration can be slow: check the stop request and a fresh limit before booting.
+        reason = "stopping" if self.stopping else self.admit(self.clock(), exclude=index)
+        if reason:
+            Counters.bump(self.counters.deferrals, reason)
+            self.teardown(index, "cancelled")
+            return False
         try:
             self.launcher.start(index, name, config)
         except (OSError, subprocess.SubprocessError) as error:
@@ -755,31 +780,40 @@ class Controller:
             self.log(f"Slot {index} failed to boot: {error}")
             self.teardown(index, "boot")
             return False
+        # The lifetime cap counts from boot.
+        self.slots[index].started = self.clock()
+        self.save()
         Counters.bump(self.counters.starts, "started")
         self.log(f"Slot {index} started {name}.")
         return True
 
     def sweep(self) -> None:
         """Stop VMs and delete disks in every slot that has no record."""
-        try:
-            for index in range(MAX_SLOTS):
-                if index not in self.slots:
-                    self.launcher.stop(index)
-        except (OSError, subprocess.SubprocessError) as error:
-            self.swept = False
-            self.log(f"Slot cleanup failed; starts wait for it: {error}")
-            return
-        self.swept = True
+        failed = False
+        for index in range(MAX_SLOTS):
+            if index in self.slots:
+                continue
+            try:
+                self.launcher.stop(index)
+            except (OSError, subprocess.SubprocessError) as error:
+                failed = True
+                self.log(f"Slot {index} cleanup failed; starts wait for it: {error}")
+        self.swept = not failed
 
     def reconcile(self) -> None:
-        """Adopt or remove this host's registrations that no slot knows by ID."""
-        pending = {slot.name: slot for slot in self.slots.values() if slot.runner is None}
+        """Adopt or remove this host's registrations that no slot knows by ID.
+
+        A registration without a record is removed only after the sweep has stopped every
+        unrecorded VM, so no running VM loses its registration.
+        """
+        pending = {slot.name: index for index, slot in self.slots.items() if slot.runner is None}
         tracked = {slot.name for slot in self.slots.values()}
+        remote = self.github.runners()
         changed = False
-        for runner, name in self.github.runners().items():
+        for runner, name in remote.items():
             if name in pending:
-                pending[name].runner, changed = runner, True
-            elif name not in tracked:
+                self.slots[pending[name]].runner, changed = runner, True
+            elif name not in tracked and self.swept:
                 try:
                     self.github.remove(runner)
                 except ApiError as error:
@@ -788,12 +822,16 @@ class Controller:
                     self.log(f"Removed stray runner registration {name}.")
         if changed:
             self.save()
+        for name, index in pending.items():
+            if name not in remote.values():
+                self.teardown(index, "unregistered")
 
     def tick(self, now: float) -> None:
         self.passes += 1
-        if self.passes % RECONCILE_EVERY == 1 or not self.swept:
+        periodic = self.passes % RECONCILE_EVERY == 1
+        if periodic or not self.swept:
             self.sweep()
-        if self.passes % RECONCILE_EVERY == 1:
+        if periodic or any(slot.runner is None for slot in self.slots.values()):
             try:
                 self.reconcile()
             except ApiError as error:
@@ -812,6 +850,7 @@ class Controller:
     def shutdown(self) -> None:
         """Tear down every VM when the operator stops the pool: local VMs first, so a
         stop timeout cannot leave a VM running while registrations are removed."""
+        self.sweep()
         for index in sorted(self.slots):
             try:
                 self.halt(index)
@@ -905,8 +944,11 @@ def run(
         reload = True
 
     def request_stop(*_: object) -> None:
+        nonlocal sleeping
         controller.stopping = True
         if sleeping:
+            # Clear the flag first, so a second request cannot interrupt the shutdown.
+            sleeping = False
             raise Stopping
 
     signal.signal(signal.SIGHUP, request_reload)

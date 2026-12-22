@@ -56,7 +56,8 @@ def test_parse_reads_required_values_and_defaults(settings):
         sample_sec=5,
         host_id="host-a",
     )
-    assert settings.prefix == "engsys-vm-host-a-"
+    assert settings.prefix == "engsys-vm-host-a_"
+    assert not "engsys-vm-host-a-west_0-aa".startswith(settings.prefix)
 
 
 def test_host_id_defaults_to_the_short_host_name(monkeypatch):
@@ -397,12 +398,12 @@ def test_busy_and_remove_raise_other_errors(settings):
 def test_runners_lists_only_vm_registrations(settings):
     url = "https://api.github.com/orgs/example-org/actions/runners?per_page=100&page=1"
     runners = [
-        {"id": 1, "name": "engsys-vm-host-a-0-aa"},
-        {"id": 2, "name": "engsys-vm-host-b-0-aa"},
+        {"id": 1, "name": "engsys-vm-host-a_0-aa"},
+        {"id": 2, "name": "engsys-vm-host-b_0-aa"},
         {"id": 3, "name": "engsys-ci"},
     ]
     github, _, _, _ = client(settings, {("GET", url): {"runners": runners}})
-    assert github.runners() == {1: "engsys-vm-host-a-0-aa"}
+    assert github.runners() == {1: "engsys-vm-host-a_0-aa"}
 
 
 @pytest.mark.parametrize("method", ["busy", "remove"])
@@ -466,7 +467,9 @@ class FakeGitHub:
 
     def register(self, name):
         if "register" in self.fail:
-            raise vm.ApiError("no")
+            raise vm.ApiError("no", 422)
+        if "register-lost" in self.fail:
+            raise vm.ApiError("timed out")
         self.next_id += 1
         self.registered.append(name)
         return self.next_id, f"config-{name}"
@@ -554,7 +557,7 @@ def make(settings, tmp_path):
 def slot(runner=5, index=0, started=START, **changes):
     values = {
         "runner": runner,
-        "name": f"engsys-vm-host-a-{index}-aa",
+        "name": f"engsys-vm-host-a_{index}-aa",
         "started": started,
         "memory_mib": 8192,
         "disk_gib": 40,
@@ -581,7 +584,7 @@ def test_start_records_the_name_registers_and_boots(make, monkeypatch):
     github.register = register
     monkeypatch.setattr(vm.secrets, "token_hex", lambda size: "a1b2c3d4")
     assert controller.start() is True
-    name = "engsys-vm-host-a-0-a1b2c3d4"
+    name = "engsys-vm-host-a_0-a1b2c3d4"
     assert saved[0]["name"] == name and saved[0]["runner"] is None
     assert github.registered == [name]
     assert launcher.started == [(0, name, f"config-{name}")]
@@ -791,13 +794,88 @@ def test_observe_stops_a_vm_after_its_registration_is_removed(make):
     assert controller.counters.teardowns == {"finished": 1}
 
 
-def test_observe_tears_down_a_slot_left_pending_by_a_crash(make):
+def test_observe_leaves_a_pending_slot_to_reconciliation(make):
     controller, github, launcher, _ = make()
     controller.slots[0] = slot(None)
+    controller.observe(START + 100000)
+    assert list(controller.slots) == [0] and launcher.stopped == []
+    controller.slots[0].stopped = True
     controller.observe(START + 1)
     assert controller.slots == {} and github.removed == []
-    assert launcher.stopped == [0]
-    assert controller.counters.teardowns == {"exited": 1}
+    assert controller.counters.teardowns == {"retry": 1}
+
+
+def test_reconcile_tears_down_a_pending_slot_github_never_registered(make):
+    controller, github, launcher, _ = make()
+    controller.slots[0] = slot(None)
+    controller.reconcile()
+    assert controller.slots == {} and launcher.stopped == [0] and github.removed == []
+    assert controller.counters.teardowns == {"unregistered": 1}
+
+
+def test_start_keeps_a_pending_slot_when_registration_outcome_is_unknown(make):
+    controller, github, launcher, logs = make()
+    github.fail = {"register-lost"}
+    assert controller.start() is False
+    assert controller.slots[0].runner is None and launcher.started == []
+    assert vm.load_state(controller.state)[0].runner is None
+    assert controller.counters.starts == {"register": 1}
+    assert logs == ["Runner registration outcome is unknown: timed out"]
+    github.fail = set()
+    github.jobs = {1: START}
+    controller.passes = 5
+    controller.tick(START + 1)
+    assert controller.counters.teardowns == {"unregistered": 1}
+    assert controller.slots[0].runner == 101
+
+
+def test_start_cancels_when_the_limit_expires_or_a_stop_arrives_during_registration(make):
+    times = [START]
+    controller, github, launcher, logs = make(clock=lambda: times[0])
+    original = github.register
+
+    def slow(name):
+        times[0] = START + 16
+        return original(name)
+
+    github.register = slow
+    assert controller.start() is False
+    assert launcher.started == [] and github.removed == [101] and controller.slots == {}
+    assert controller.counters.deferrals == {"signal": 1}
+    assert controller.counters.teardowns == {"cancelled": 1}
+    times[0] = START
+
+    def stopped(name):
+        controller.stopping = True
+        return original(name)
+
+    github.register = stopped
+    assert controller.start() is False
+    assert launcher.started == [] and controller.slots == {}
+    assert controller.counters.deferrals == {"signal": 1, "stopping": 1}
+
+
+def test_start_counts_lifetime_from_boot(make):
+    times = [START]
+    controller, github, launcher, _ = make(clock=lambda: times[0])
+    original = launcher.start
+
+    def slow(*args):
+        times[0] = START + 10
+        original(*args)
+
+    launcher.start = slow
+    assert controller.start() is True
+    assert controller.slots[0].started == START + 10
+    assert vm.load_state(controller.state)[0].started == START + 10
+
+
+def test_admission_with_exclude_ignores_the_slot_being_started(make):
+    controller, _, launcher, _ = make()
+    publish(controller.limits, 1, START)
+    running(controller, launcher, 0, 5)
+    assert controller.admit(START) == "limit"
+    assert controller.admit(START, exclude=0) is None
 
 
 def test_teardown_retries_only_what_failed(make):
@@ -870,7 +948,8 @@ def test_sweep_stops_unrecorded_slots_and_gates_admission(make):
     launcher.fail = {"stop"}
     controller.sweep()
     assert not controller.swept
-    assert logs[-1].startswith("Slot cleanup failed; starts wait for it: ")
+    assert len(logs) == 15
+    assert logs[0].startswith("Slot 0 cleanup failed; starts wait for it: ")
     launcher.fail = set()
     controller.sweep()
     assert controller.swept
@@ -882,10 +961,10 @@ def test_reconcile_adopts_pending_and_removes_untracked_registrations(make):
     controller.slots[0] = slot(None)
     running(controller, launcher, 1, 6)
     github.remote = {
-        41: "engsys-vm-host-a-0-aa",
-        6: "engsys-vm-host-a-1-aa",
-        9: "engsys-vm-host-a-2-old",
-        10: "engsys-vm-host-a-3-old",
+        41: "engsys-vm-host-a_0-aa",
+        6: "engsys-vm-host-a_1-aa",
+        9: "engsys-vm-host-a_2-old",
+        10: "engsys-vm-host-a_3-old",
     }
     original = github.remove
 
@@ -900,8 +979,8 @@ def test_reconcile_adopts_pending_and_removes_untracked_registrations(make):
     assert vm.load_state(controller.state)[0].runner == 41
     assert github.removed == [9]
     assert logs == [
-        "Removed stray runner registration engsys-vm-host-a-2-old.",
-        "Stray runner registration engsys-vm-host-a-3-old remains: busy runner",
+        "Removed stray runner registration engsys-vm-host-a_2-old.",
+        "Stray runner registration engsys-vm-host-a_3-old remains: busy runner",
     ]
 
 
@@ -909,7 +988,7 @@ def test_tick_sweeps_and_reconciles_periodically_and_survives_failures(make):
     controller, github, launcher, logs = make()
     controller.passes = 0
     controller.swept = False
-    github.remote = {9: "engsys-vm-host-a-1-old"}
+    github.remote = {9: "engsys-vm-host-a_1-old"}
     github.fail = {"runners"}
     github.jobs = {1: START}
     controller.tick(START)
@@ -939,7 +1018,8 @@ def test_shutdown_stops_every_vm_before_removing_registrations(make):
     launcher.stop = lambda index: order.append(("stop", index))
     github.remove = lambda runner: order.append(("remove", runner))
     controller.shutdown()
-    assert order == [("stop", 0), ("stop", 2), ("remove", 5), ("remove", 6)]
+    assert order[-4:] == [("stop", 0), ("stop", 2), ("remove", 5), ("remove", 6)]
+    assert sorted(i for _, i in order[:-4]) == [i for i in range(16) if i not in (0, 2)]
     assert controller.slots == {}
     assert controller.counters.teardowns == {"stopped": 2}
 
@@ -989,6 +1069,7 @@ def test_load_state_reads_saved_slots(tmp_path):
         ("2", {"started": "1797897600"}),
         ("2", {"started": float("nan")}),
         ("2", {"started": float("inf")}),
+        ("2", {"started": 10**400}),
         ("2", {"assigned": 1}),
         ("2", {"stopped": None}),
         ("2", {"removed_at": "1"}),
@@ -1235,3 +1316,41 @@ def test_main_needs_a_launcher_and_reports_bad_settings(tmp_path, monkeypatch, c
     monkeypatch.setattr(vm, "run", lambda *args: calls.append(args))
     assert vm.main(["--settings", str(path), str(tmp_path / "out.prom")], launcher) == 0
     assert calls == [(path, tmp_path / "out.prom", launcher)]
+
+
+def test_sign_rs256_reports_a_timeout(monkeypatch):
+    def hang(*args, **kwargs):
+        raise subprocess.TimeoutExpired("openssl", 30)
+
+    monkeypatch.setattr(vm.subprocess, "run", hang)
+    with pytest.raises(vm.ApiError, match="could not sign a token: "):
+        vm.sign_rs256(Path("/k.pem"), b"data")
+
+
+def test_reconcile_keeps_stray_registrations_until_the_sweep_succeeds(make):
+    controller, github, _, _ = make()
+    controller.swept = False
+    github.remote = {9: "engsys-vm-host-a_2-old"}
+    controller.reconcile()
+    assert github.removed == []
+    controller.swept = True
+    controller.reconcile()
+    assert github.removed == [9]
+
+
+def test_a_second_sigterm_does_not_interrupt_shutdown(loop):
+    (loop.tmp / "state.json").write_text(json.dumps({"slots": {"1": slot(7, 1).__dict__}}))
+    loop.launcher.running.add(1)
+    original = loop.launcher.stop
+
+    def stop(index):
+        loop.handlers[signal.SIGTERM]()
+        original(index)
+
+    loop.launcher.stop = stop
+
+    def sleep(seconds):
+        loop.handlers[signal.SIGTERM]()
+
+    loop.go(sleep)
+    assert loop.clients[0].removed == [7]
