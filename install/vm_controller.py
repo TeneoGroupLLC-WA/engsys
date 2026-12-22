@@ -13,12 +13,15 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
+import math
 import os
 import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -26,7 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -45,11 +48,14 @@ API_TIMEOUT = 20
 FINISH_GRACE_SEC = 120
 RECONCILE_EVERY = 20
 MAX_SLOTS = 16
+PAGE = 100
+MAX_PAGES = 10
 OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 REPOSITORY = re.compile(r"[A-Za-z0-9._-]{1,100}")
 LABEL = re.compile(r"engsys-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?")
 GROUP = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+HOST_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,18}[a-z0-9])?")
 NUMBER = re.compile(r"(?:0|[1-9][0-9]{0,12})")
 DEFAULTS = {
     "ENGSYS_VM_MAX": "2",
@@ -82,10 +88,15 @@ LAUNCHER_KEYS = (
     "ENGSYS_VM_SUBNET",
     "ENGSYS_VM_DNS_RESOLVERS",
 )
+OPTIONAL = ("ENGSYS_VM_HOST_ID",)
 
 
 class SettingsError(ValueError):
     """The controller settings are invalid."""
+
+
+class Stopping(Exception):
+    """The operator stopped the controller while it was waiting."""
 
 
 class ApiError(RuntimeError):
@@ -115,6 +126,17 @@ class Settings:
     lifetime_sec: int
     free_bytes: int
     sample_sec: int
+    host_id: str
+
+    @property
+    def prefix(self) -> str:
+        """Runner names this host owns. Another host's controller uses another prefix."""
+        return f"{RUNNER_PREFIX}{self.host_id}-"
+
+
+def default_host_id() -> str:
+    name = re.sub(r"[^a-z0-9-]+", "-", socket.gethostname().split(".")[0].lower())
+    return name.strip("-")[:20].strip("-")
 
 
 def bounded(values: dict[str, str], key: str, low: int, high: int) -> int:
@@ -125,7 +147,7 @@ def bounded(values: dict[str, str], key: str, low: int, high: int) -> int:
 
 
 def parse(values: dict[str, str]) -> Settings:
-    known = set(DEFAULTS) | set(REQUIRED) | set(LAUNCHER_KEYS)
+    known = set(DEFAULTS) | set(REQUIRED) | set(LAUNCHER_KEYS) | set(OPTIONAL)
     for key in values:
         if key.startswith("ENGSYS_VM_") and key not in known:
             raise SettingsError(f"Unknown VM setting {key}.")
@@ -158,6 +180,9 @@ def parse(values: dict[str, str]) -> Settings:
         if not path.is_absolute() or ".." in path.parts:
             raise SettingsError(f"Set {key} to an absolute path.")
         paths[key] = path
+    host_id = values.get("ENGSYS_VM_HOST_ID") or default_host_id()
+    if not HOST_ID.fullmatch(host_id):
+        raise SettingsError("Set ENGSYS_VM_HOST_ID to 1-20 lowercase letters, digits, or hyphens.")
     idle = bounded(values, "ENGSYS_VM_IDLE_MIN", 1, 120)
     lifetime = bounded(values, "ENGSYS_VM_MAX_LIFETIME_MIN", 2, 1440)
     if lifetime <= idle:
@@ -180,7 +205,17 @@ def parse(values: dict[str, str]) -> Settings:
         lifetime_sec=lifetime * 60,
         free_bytes=bounded(values, "ENGSYS_FREE_BYTES", 1, 10**12),
         sample_sec=bounded(values, "ENGSYS_PRESSURE_SAMPLE_SEC", 1, 60),
+        host_id=host_id,
     )
+
+
+def check_host(settings: Settings, total: int) -> None:
+    """Require the full VM pool plus the host reserve to fit in the host's memory."""
+    needed = (settings.maximum * settings.memory_mib + settings.reserve_mib) << 20
+    if needed > total:
+        raise SettingsError(
+            "ENGSYS_VM_MAX x ENGSYS_VM_MEMORY_MIB + ENGSYS_VM_HOST_RESERVE_MIB exceeds memory."
+        )
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -268,7 +303,7 @@ class GitHub:
         except urllib.error.HTTPError as error:
             message = f"GitHub returned {error.code} for {method} {path}."
             raise ApiError(message, error.code) from error
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise ApiError(f"GitHub could not be reached for {method} {path}: {error}") from error
         try:
             return json.loads(payload) if payload else None
@@ -281,8 +316,16 @@ class GitHub:
         app = self.jwt()
         organization = urllib.parse.quote(self.settings.organization)
         installation = self.send("GET", f"/orgs/{organization}/installation", app)
+        # Ask only for what the controller uses: job status in the enrolled repositories
+        # and the organization's self-hosted runners.
         granted = self.send(
-            "POST", f"/app/installations/{int(installation['id'])}/access_tokens", app
+            "POST",
+            f"/app/installations/{int(installation['id'])}/access_tokens",
+            app,
+            {
+                "repositories": list(self.settings.repositories),
+                "permissions": {"actions": "read", "organization_self_hosted_runners": "write"},
+            },
         )
         self.token = str(granted["token"])
         self.expires = parse_time(str(granted["expires_at"]))
@@ -291,28 +334,38 @@ class GitHub:
     def call(self, method: str, path: str, body: object = None) -> Any:
         return self.send(method, path, self.authorize(), body)
 
-    def queued(self) -> list[float]:
-        """Return the queue times of queued jobs that request the VM label, oldest first."""
-        times: list[float] = []
+    def pages(self, path: str, key: str) -> list[Any]:
+        """Read every page of a list, up to MAX_PAGES pages of PAGE items."""
+        items: list[Any] = []
+        for page in range(1, MAX_PAGES + 1):
+            joiner = "&" if "?" in path else "?"
+            batch = self.call("GET", f"{path}{joiner}per_page={PAGE}&page={page}")[key]
+            items.extend(batch)
+            if len(batch) < PAGE:
+                break
+        return items
+
+    def queued(self) -> dict[int, float | None]:
+        """Return queued jobs that request the VM label, by job ID, with their queue time.
+
+        A run can change status between the two scans, so jobs are keyed by ID.
+        """
+        found: dict[int, float | None] = {}
         for repository in self.settings.repositories:
             base = f"/repos/{self.settings.organization}/{repository}/actions"
             for status in ("queued", "in_progress"):
-                runs = self.call("GET", f"{base}/runs?status={status}&per_page=100")
-                for run in runs["workflow_runs"]:
-                    jobs = self.call(
-                        "GET", f"{base}/runs/{int(run['id'])}/jobs?filter=latest&per_page=100"
-                    )
-                    times.extend(
-                        parse_time(str(job["created_at"]))
-                        for job in jobs["jobs"]
-                        if job["status"] == "queued" and self.settings.label in job["labels"]
-                    )
-        return sorted(times)
+                for run in self.pages(f"{base}/runs?status={status}", "workflow_runs"):
+                    jobs = self.pages(f"{base}/runs/{int(run['id'])}/jobs?filter=latest", "jobs")
+                    for job in jobs:
+                        if job["status"] == "queued" and self.settings.label in job["labels"]:
+                            created = job.get("created_at")
+                            found[int(job["id"])] = parse_time(str(created)) if created else None
+        return found
 
     def runner_group(self) -> int:
         if self.group_id is None:
-            path = f"/orgs/{self.settings.organization}/actions/runner-groups?per_page=100"
-            for group in self.call("GET", path)["runner_groups"]:
+            path = f"/orgs/{self.settings.organization}/actions/runner-groups"
+            for group in self.pages(path, "runner_groups"):
                 if group["name"] == self.settings.runner_group:
                     self.group_id = int(group["id"])
                     break
@@ -336,8 +389,12 @@ class GitHub:
 
     def busy(self, runner: int) -> bool | None:
         """Return whether the runner has a job, or None once GitHub has removed it."""
+        # Authorize first, so a missing installation is not mistaken for a removed runner.
+        token = self.authorize()
         try:
-            found = self.call("GET", f"/orgs/{self.settings.organization}/actions/runners/{runner}")
+            found = self.send(
+                "GET", f"/orgs/{self.settings.organization}/actions/runners/{runner}", token
+            )
         except ApiError as error:
             if error.status == 404:
                 return None
@@ -345,23 +402,29 @@ class GitHub:
         return bool(found["busy"])
 
     def runners(self) -> dict[int, str]:
-        path = f"/orgs/{self.settings.organization}/actions/runners?per_page=100"
+        path = f"/orgs/{self.settings.organization}/actions/runners"
         return {
             int(runner["id"]): str(runner["name"])
-            for runner in self.call("GET", path)["runners"]
-            if str(runner["name"]).startswith(RUNNER_PREFIX)
+            for runner in self.pages(path, "runners")
+            if str(runner["name"]).startswith(self.settings.prefix)
         }
 
     def remove(self, runner: int) -> None:
+        token = self.authorize()
         try:
-            self.call("DELETE", f"/orgs/{self.settings.organization}/actions/runners/{runner}")
+            self.send(
+                "DELETE", f"/orgs/{self.settings.organization}/actions/runners/{runner}", token
+            )
         except ApiError as error:
             if error.status != 404:
                 raise
 
 
 class Launcher(Protocol):
-    """Boots and removes the VM in one slot. Every method is safe to repeat."""
+    """Boots and removes the VM in one slot. Every method is safe to repeat.
+
+    `stop` stops the slot's VM if it runs and deletes the slot's overlay and seed disk.
+    """
 
     def start(self, slot: int, name: str, config: str) -> None: ...
 
@@ -376,11 +439,24 @@ class Launcher(Protocol):
 
 @dataclass
 class Slot:
-    runner: int
+    """One VM. Its resources and deadlines are fixed when it starts, so a reload cannot
+    change them for a running job."""
+
+    runner: int | None
     name: str
     started: float
+    memory_mib: int
+    disk_gib: int
+    idle_sec: int
+    lifetime_sec: int
     assigned: bool = False
     removed_at: float | None = None
+    stopped: bool = False
+
+    @property
+    def waiting(self) -> bool:
+        """The VM can still take a queued job."""
+        return not (self.assigned or self.stopped or self.removed_at is not None)
 
 
 def write_atomic(path: Path, content: str, mode: int = 0o600) -> None:
@@ -408,10 +484,35 @@ def load_state(path: Path) -> dict[int, Slot]:
     if not path.exists():
         return {}
     saved = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(saved, dict) or not isinstance(saved.get("slots"), dict):
+        raise ValueError("The VM state file has no slot table.")
+
+    def moment(value: object) -> bool:
+        return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+
+    def count(value: object) -> bool:
+        return type(value) is int and value > 0  # type: ignore[operator,unused-ignore]
+
     slots = {}
     for index, record in saved["slots"].items():
+        if not isinstance(record, dict) or set(record) != {item.name for item in fields(Slot)}:
+            raise ValueError("The VM state file has an invalid slot.")
         slot = Slot(**record)
-        if not isinstance(slot.runner, int) or not slot.name.startswith(RUNNER_PREFIX):
+        if (
+            not (slot.runner is None or count(slot.runner))
+            or not isinstance(slot.name, str)
+            or not slot.name.startswith(RUNNER_PREFIX)
+            or not moment(slot.started)
+            or not all(
+                count(value)
+                for value in (slot.memory_mib, slot.disk_gib, slot.idle_sec, slot.lifetime_sec)
+            )
+            or type(slot.assigned) is not bool
+            or type(slot.stopped) is not bool
+            or not (slot.removed_at is None or moment(slot.removed_at))
+            or not re.fullmatch(r"[0-9]{1,2}", index)
+            or not int(index) < MAX_SLOTS
+        ):
             raise ValueError("The VM state file has an invalid slot.")
         slots[int(index)] = slot
     return slots
@@ -425,17 +526,21 @@ def read_limit(path: Path, now: float, stale_after: float) -> int | None:
         limit = published["limits"][POOL]
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if not isinstance(limit, int) or limit < 0 or not 0 <= now - generated <= stale_after:
+    if type(limit) is not int or limit < 0 or not 0 <= now - generated <= stale_after:
         return None
     return limit
 
 
-def available_bytes(proc: Path = PROC) -> int:
+def meminfo(field_name: str, proc: Path = PROC) -> int:
     for line in (proc / "meminfo").read_text(encoding="ascii").splitlines():
         name, _, value = line.partition(":")
-        if name == "MemAvailable":
+        if name == field_name:
             return int(value.split()[0]) * 1024
-    raise ValueError("MemAvailable is missing.")
+    raise ValueError(f"{field_name} is missing.")
+
+
+def available_bytes(proc: Path = PROC) -> int:
+    return meminfo("MemAvailable", proc)
 
 
 def image_matches(path: Path, expected: str) -> bool:
@@ -452,7 +557,7 @@ def image_matches(path: Path, expected: str) -> bool:
 METRICS = {
     "engsys_vm_generated_timestamp_seconds": ("gauge", "Unix time of the last controller pass."),
     "engsys_vm_running": ("gauge", "VMs the controller is tracking."),
-    "engsys_vm_demand": ("gauge", "Queued VM jobs that no booting or idle VM can take."),
+    "engsys_vm_demand": ("gauge", "Queued jobs that request the VM label."),
     "engsys_vm_oldest_demand_timestamp_seconds": (
         "gauge",
         "Queue time of the oldest queued VM job.",
@@ -486,6 +591,7 @@ class Controller:
         *,
         state: Path = STATE,
         limits: Path = LIMITS,
+        clock: Callable[[], float] = time.time,
         memory: Callable[[], int] = available_bytes,
         free_disk: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free,
         image_check: Callable[[Path, str], bool] = image_matches,
@@ -496,6 +602,7 @@ class Controller:
         self.launcher = launcher
         self.state = state
         self.limits = limits
+        self.clock = clock
         self.memory = memory
         self.free_disk = free_disk
         self.image_check = image_check
@@ -510,17 +617,29 @@ class Controller:
         self.demand = 0
         self.oldest: float | None = None
         self.passes = 0
+        # Nothing starts until every slot without a record is known to be stopped.
+        self.swept = False
+        self.stopping = False
 
     def save(self) -> None:
         records = {str(index): asdict(slot) for index, slot in sorted(self.slots.items())}
         write_atomic(self.state, json.dumps({"slots": records}, sort_keys=True))
 
+    def halt(self, index: int) -> None:
+        """Stop the slot's VM and delete its disks, and record that it is stopped."""
+        slot = self.slots[index]
+        if not slot.stopped:
+            self.launcher.stop(index)
+            slot.stopped = True
+            self.save()
+
     def teardown(self, index: int, reason: str) -> None:
         """Stop the VM, delete its disks, and remove its registration; retry on failure."""
         slot = self.slots[index]
         try:
-            self.launcher.stop(index)
-            self.github.remove(slot.runner)
+            self.halt(index)
+            if slot.runner is not None:
+                self.github.remove(slot.runner)
         except (OSError, subprocess.SubprocessError, ApiError) as error:
             self.log(f"Teardown of slot {index} ({reason}) will be retried: {error}")
             return
@@ -532,23 +651,29 @@ class Controller:
     def observe(self, now: float) -> None:
         changed = False
         for index, slot in sorted(self.slots.items()):
-            try:
-                busy: bool | None = self.github.busy(slot.runner)
-            except ApiError as error:
-                # Without GitHub's view, still enforce the exit and the lifetime cap.
-                self.log(f"Runner status for slot {index} is unavailable: {error}")
-                busy = False
+            known = False
+            busy: bool | None = False
+            if slot.runner is not None and not slot.stopped:
+                try:
+                    busy = self.github.busy(slot.runner)
+                    known = True
+                except ApiError as error:
+                    # Without GitHub's view, enforce only the exit and the lifetime cap: an
+                    # unknown status must not make a VM with a job look idle.
+                    self.log(f"Runner status for slot {index} is unavailable: {error}")
             if busy and not slot.assigned:
                 slot.assigned = changed = True
-            if busy is None and slot.removed_at is None:
+            if known and busy is None and slot.removed_at is None:
                 slot.removed_at, changed = now, True
             age = now - slot.started
             reason = None
-            if not self.launcher.active(index):
+            if slot.stopped:
+                reason = "retry"
+            elif not self.launcher.active(index):
                 reason = "exited"
-            elif age >= self.settings.lifetime_sec:
+            elif age >= slot.lifetime_sec:
                 reason = "lifetime"
-            elif not slot.assigned and age >= self.settings.idle_sec:
+            elif known and not slot.assigned and age >= slot.idle_sec:
                 reason = "idle"
             elif slot.removed_at is not None and now - slot.removed_at >= FINISH_GRACE_SEC:
                 reason = "finished"
@@ -559,37 +684,69 @@ class Controller:
 
     def admit(self, now: float) -> str | None:
         """Return why another VM cannot start now, or None when it can."""
+        if not self.swept:
+            return "reconcile"
         limit = read_limit(self.limits, now, 3 * self.settings.sample_sec)
         if limit is None:
             return "signal"
-        if len(self.slots) >= min(limit, self.settings.maximum):
+        live = {index: slot for index, slot in self.slots.items() if not slot.stopped}
+        if len(live) >= min(limit, self.settings.maximum):
             return "limit"
         size = self.settings.memory_mib << 20
-        reserve = self.settings.reserve_mib << 20
-        growth = sum(max(0, size - self.launcher.resident_bytes(i)) for i in self.slots)
-        if self.memory() < size + growth + reserve:
+        growth = sum(
+            max(0, (slot.memory_mib << 20) - self.launcher.resident_bytes(index))
+            for index, slot in live.items()
+        )
+        if self.memory() < size + growth + (self.settings.reserve_mib << 20):
             return "memory"
         disk = self.settings.disk_gib << 30
-        growth = sum(max(0, disk - self.launcher.disk_bytes(i)) for i in self.slots)
+        growth = sum(
+            max(0, (slot.disk_gib << 30) - self.launcher.disk_bytes(index))
+            for index, slot in live.items()
+        )
         if self.free_disk(self.settings.image.parent) < disk + growth + self.settings.free_bytes:
             return "disk"
         return None
 
-    def start(self, now: float) -> bool:
-        index = min(set(range(self.settings.maximum)) - set(self.slots))
+    def start(self) -> bool:
+        """Start one VM if admission still allows it. Return whether to try another."""
+        free = set(range(self.settings.maximum)) - set(self.slots)
+        if not free:
+            Counters.bump(self.counters.deferrals, "limit")
+            return False
+        index = min(free)
         if not self.image_check(self.settings.image, self.settings.image_sha256):
             Counters.bump(self.counters.starts, "image")
             self.log("The VM base image does not match ENGSYS_VM_IMAGE_SHA256.")
             return False
-        name = f"{RUNNER_PREFIX}{index}-{secrets.token_hex(4)}"
+        # Check admission after the slow image check, against a fresh limit.
+        now = self.clock()
+        reason = self.admit(now)
+        if reason:
+            Counters.bump(self.counters.deferrals, reason)
+            return False
+        name = f"{self.settings.prefix}{index}-{secrets.token_hex(4)}"
+        # Record the name before registering, so reconciliation can recognize the runner
+        # if the controller stops before it learns the runner's ID.
+        self.slots[index] = Slot(
+            runner=None,
+            name=name,
+            started=now,
+            memory_mib=self.settings.memory_mib,
+            disk_gib=self.settings.disk_gib,
+            idle_sec=self.settings.idle_sec,
+            lifetime_sec=self.settings.lifetime_sec,
+        )
+        self.save()
         try:
             runner, config = self.github.register(name)
         except ApiError as error:
+            del self.slots[index]
+            self.save()
             Counters.bump(self.counters.starts, "register")
             self.log(f"Runner registration failed: {error}")
             return False
-        # Record the slot before booting, so a crash leaves something to reconcile.
-        self.slots[index] = Slot(runner=runner, name=name, started=now)
+        self.slots[index].runner = runner
         self.save()
         try:
             self.launcher.start(index, name, config)
@@ -602,36 +759,66 @@ class Controller:
         self.log(f"Slot {index} started {name}.")
         return True
 
+    def sweep(self) -> None:
+        """Stop VMs and delete disks in every slot that has no record."""
+        try:
+            for index in range(MAX_SLOTS):
+                if index not in self.slots:
+                    self.launcher.stop(index)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.swept = False
+            self.log(f"Slot cleanup failed; starts wait for it: {error}")
+            return
+        self.swept = True
+
     def reconcile(self) -> None:
-        """Remove registrations, VMs, and disks that no slot record owns."""
-        owned = {slot.runner for slot in self.slots.values()}
+        """Adopt or remove this host's registrations that no slot knows by ID."""
+        pending = {slot.name: slot for slot in self.slots.values() if slot.runner is None}
+        tracked = {slot.name for slot in self.slots.values()}
+        changed = False
         for runner, name in self.github.runners().items():
-            if runner not in owned:
-                self.github.remove(runner)
-                self.log(f"Removed stray runner registration {name}.")
-        for index in range(MAX_SLOTS):
-            if index not in self.slots:
-                self.launcher.stop(index)
+            if name in pending:
+                pending[name].runner, changed = runner, True
+            elif name not in tracked:
+                try:
+                    self.github.remove(runner)
+                except ApiError as error:
+                    self.log(f"Stray runner registration {name} remains: {error}")
+                else:
+                    self.log(f"Removed stray runner registration {name}.")
+        if changed:
+            self.save()
 
     def tick(self, now: float) -> None:
-        if self.passes % RECONCILE_EVERY == 0:
-            self.reconcile()
         self.passes += 1
+        if self.passes % RECONCILE_EVERY == 1 or not self.swept:
+            self.sweep()
+        if self.passes % RECONCILE_EVERY == 1:
+            try:
+                self.reconcile()
+            except ApiError as error:
+                # Teardown and admission still run; the next reconciliation retries.
+                self.log(f"Reconciliation failed: {error}")
         self.observe(now)
         queued = self.github.queued()
-        waiting = sum(1 for slot in self.slots.values() if not slot.assigned)
-        self.demand = max(0, len(queued) - waiting)
-        self.oldest = queued[0] if queued else None
-        for _ in range(self.demand):
-            if self.settings.maximum <= len(self.slots):
-                Counters.bump(self.counters.deferrals, "limit")
+        times = [moment for moment in queued.values() if moment is not None]
+        self.oldest = min(times) if times else None
+        self.demand = len(queued)
+        waiting = sum(1 for slot in self.slots.values() if slot.waiting)
+        for _ in range(max(0, len(queued) - waiting)):
+            if self.stopping or not self.start():
                 break
-            reason = self.admit(now)
-            if reason:
-                Counters.bump(self.counters.deferrals, reason)
-                break
-            if not self.start(now):
-                break
+
+    def shutdown(self) -> None:
+        """Tear down every VM when the operator stops the pool: local VMs first, so a
+        stop timeout cannot leave a VM running while registrations are removed."""
+        for index in sorted(self.slots):
+            try:
+                self.halt(index)
+            except (OSError, subprocess.SubprocessError) as error:
+                self.log(f"Slot {index} did not stop: {error}")
+        for index in sorted(self.slots):
+            self.teardown(index, "stopped")
 
     def metrics(self, now: float) -> str:
         lines = []
@@ -668,6 +855,34 @@ class Controller:
         return "\n".join(lines) + "\n"
 
 
+def load_settings(path: Path, total: Callable[[], int]) -> Settings:
+    settings = parse(read_env(path))
+    check_host(settings, total())
+    return settings
+
+
+def reload_settings(
+    controller: Controller,
+    path: Path,
+    total: Callable[[], int],
+    client: Callable[[Settings], GitHub],
+) -> None:
+    """Apply changed settings to new starts. Running VMs keep the values they started with."""
+    try:
+        fresh = load_settings(path, total)
+    except (OSError, ValueError) as error:
+        controller.log(f"Kept the previous settings: {error}")
+        return
+    current = controller.settings
+    owner = (fresh.organization, fresh.host_id) != (current.organization, current.host_id)
+    if owner and controller.slots:
+        controller.log("Kept the previous settings: drain the VMs before changing the owner.")
+        return
+    if fresh != current:
+        controller.github = client(fresh)
+    controller.settings = fresh
+
+
 def run(
     settings_path: Path,
     output: Path,
@@ -677,45 +892,62 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     passes: int | None = None,
     client: Callable[[Settings], GitHub] = GitHub,
+    total: Callable[[], int] = lambda: meminfo("MemTotal"),
 ) -> None:
-    reload = False
+    settings = load_settings(settings_path, total)
+    controller = Controller(
+        settings, client(settings), launcher, state=STATE, limits=LIMITS, clock=clock
+    )
+    reload = sleeping = False
 
     def request_reload(*_: object) -> None:
         nonlocal reload
         reload = True
 
+    def request_stop(*_: object) -> None:
+        controller.stopping = True
+        if sleeping:
+            raise Stopping
+
     signal.signal(signal.SIGHUP, request_reload)
-    settings = parse(read_env(settings_path))
-    controller = Controller(settings, client(settings), launcher, state=STATE, limits=LIMITS)
-    while passes is None or passes > 0:
-        if reload:
-            reload = False
+    signal.signal(signal.SIGTERM, request_stop)
+    try:
+        while not controller.stopping and (passes is None or passes > 0):
+            if reload:
+                reload = False
+                reload_settings(controller, settings_path, total, client)
+            now = clock()
             try:
-                fresh = parse(read_env(settings_path))
-            except (OSError, SettingsError) as error:
-                controller.log(f"Kept the previous settings: {error}")
-            else:
-                controller.settings = fresh
-                if fresh != settings:
-                    controller.github = client(fresh)
-                settings = fresh
-        now = clock()
-        try:
-            controller.tick(now)
-        except (
-            ApiError,
-            OSError,
-            subprocess.SubprocessError,
-            KeyError,
-            TypeError,
-            ValueError,
-        ) as error:
-            controller.counters.poll_errors += 1
-            controller.log(f"Controller pass failed: {error}")
-        write_atomic(output, controller.metrics(now), 0o644)
-        if passes is not None:
-            passes -= 1
-        sleep(controller.settings.poll_sec)
+                controller.tick(now)
+            except (
+                ApiError,
+                OSError,
+                subprocess.SubprocessError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as error:
+                controller.counters.poll_errors += 1
+                controller.log(f"Controller pass failed: {error}")
+            try:
+                write_atomic(output, controller.metrics(now), 0o644)
+            except OSError as error:
+                controller.log(f"Metrics were not written: {error}")
+            if passes is not None:
+                passes -= 1
+            # Mark the wait before checking the flag, so a stop request in between
+            # interrupts the wait instead of being missed until it ends.
+            sleeping = True
+            if controller.stopping:
+                break
+            sleep(controller.settings.poll_sec)
+            sleeping = False
+    except Stopping:
+        pass
+    finally:
+        sleeping = False
+    if controller.stopping:
+        controller.shutdown()
 
 
 def main(argv: list[str] | None = None, launcher: Launcher | None = None) -> int:

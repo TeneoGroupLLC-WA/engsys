@@ -49,6 +49,7 @@ These host settings apply when `ENGSYS_VM_ENABLED=true`, which is off by default
 | `ENGSYS_VM_UID_BASE`, `ENGSYS_VM_GROUP` | none | First of the `ENGSYS_VM_MAX` reserved UIDs, one per VM slot, that run QEMU, and the group of those UIDs that alone can open `/dev/kvm`. |
 | `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | none | Label and runner group for single-use VM runners. Use a pool label starting with `engsys-`, separate from the host pool's. |
 | `ENGSYS_VM_ORGANIZATION`, `ENGSYS_VM_REPOSITORIES` | none | Organization that registers the VM runners, and the comma-separated enrolled repositories in it whose queued VM jobs the controller serves. |
+| `ENGSYS_VM_HOST_ID` | short host name | 1–20 lowercase letters, digits, and hyphens that start this host's VM runner names. Use a different value on each host that runs a VM controller in the same organization. |
 | `ENGSYS_VM_MAX` | `2` | Most VMs running at once. This is also the `vm` pool's ladder maximum. |
 | `ENGSYS_VM_MEMORY_MIB`, `ENGSYS_VM_VCPUS`, `ENGSYS_VM_DISK_GIB` | `8192`, `4`, `40` | Fixed memory, virtual CPUs, and largest overlay for each VM. |
 | `ENGSYS_VM_HOST_RESERVE_MIB` | `6144` | Memory that must stay available to the host after a VM's full size is counted. |
