@@ -11,9 +11,13 @@ PYTHONPATH=src python3 -B -m install.install_metrics --env-file .env
 PYTHONPATH=src python3 -B -m install.install_metrics --env-file .env --apply
 ```
 
-The installer writes a bounded systemd oneshot and a 30-second timer. It publishes a separate file for each runner and uses the runner's journal namespace. Check the existing exporter endpoint and the central Prometheus query for `engsys_metrics_generated_timestamp_seconds`. Confirm that `node_textfile_scrape_error` stays at zero. No additional scrape target is required.
+The installer writes a bounded systemd oneshot and a 30-second timer. It publishes a separate file for each runner and uses the runner's journal namespace. When `ENGSYS_METRICS_TEXTFILE_DIR` is set, `install.install_runner --register` installs the collector for the new listener, so every listener reports its health. For a listener registered before this change, run the metrics installer with `--apply` to add the new labels and series. Check the existing exporter endpoint and the central Prometheus query for `engsys_metrics_generated_timestamp_seconds`. Confirm that `node_textfile_scrape_error` stays at zero. No additional scrape target is required.
 
-The [metric schema](../install/metrics.py) defines the names, help text, and gauge samples below. Each series has a `runner` label containing the configured unit name.
+The [metric schema](../install/metrics.py) defines the names, help text, and samples below. Each series has these labels:
+
+- `runner`: the configured unit name;
+- `pool`: the runner's scheduling label;
+- `repository` for a repository registration, or `owner` for an organization registration.
 
 | Gauge | Meaning |
 | --- | --- |
@@ -23,6 +27,10 @@ The [metric schema](../install/metrics.py) defines the names, help text, and gau
 | `engsys_data_mount_ready` | Whether the configured writable ext4 filesystem is mounted with the expected UUID. |
 | `engsys_data_free_bytes` | Available bytes on the expected filesystem. The series is absent if the mount fails validation. |
 | `engsys_data_reserve_bytes` | Minimum available bytes required to start a runner job. |
+| `engsys_runner_memory_bytes`, `engsys_runner_memory_limit_bytes`, `engsys_runner_memory_peak_bytes` | Memory charged to the runner service and its jobs, its hard limit, and its peak since the service started, from the unit's cgroup. These are absent while the service is stopped, and the limit is absent when the service has none. |
+| `engsys_runner_oom_kills_total` | Counter of processes the kernel killed at the runner's memory limit. It resets when the service restarts. |
+| `engsys_runner_info` | `1`, with a `version` label holding the installed runner version. |
+| `engsys_runner_registered_timestamp_seconds` | Unix time of the runner's registration marker. |
 
 ## Additional planned observations
 
@@ -36,7 +44,7 @@ The [metric schema](../install/metrics.py) defines the names, help text, and gau
 
 Report local unit health separately from GitHub's runner online state. The hosted `Deployed configuration` job validates Actions variables and the dispatch ref. The operator checks live registration in GitHub during the pilot. When automated GitHub observations are enabled, run the metrics collector under its own identity with a read-only credential. Use Actions read access for job observations and the registration scope's runner-list read permission for runner state. Keep the credential outside the CI service. Leave those observations missing until their source is configured. [GitHub Actions workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs) · [Self-hosted runners API](https://docs.github.com/en/rest/actions/self-hosted-runners)
 
-Use bounded labels for check type, scope, outcome, and reason. Keep repository names, SHAs, run IDs, model prompts, URLs, and user input out of series labels. Define duration buckets from measured job timing. Derive queue and execution timing from trustworthy event timestamps and record unavailable measurements as missing. Deduplicate job observations by run, attempt, and job ID in private collector state. Store counters durably or accept normal process resets and query rates. Alert on stale export, old queue entries without free slots, repeated shard errors, held or unhealthy deployment, failed rotation, missed maintenance, and low disk. Express age in PromQL from exported timestamps. Check disk, available RAM, CPU and memory pressure, and swap-in/out rates together before raising concurrency. Adaptive admission comes after the static pilot.
+Use bounded labels for check type, scope, outcome, and reason. Enrolled identities from deployment configuration, such as the runner unit, pool label, repository, and owner, may appear as label values. Keep SHAs, run IDs, branch and job names, model prompts, URLs, and user input out of series labels. Name every metric and label generically, with the `engsys_` prefix, and keep deployment names to label values. Define duration buckets from measured job timing. Derive queue and execution timing from trustworthy event timestamps and record unavailable measurements as missing. Deduplicate job observations by run, attempt, and job ID in private collector state. Store counters durably or accept normal process resets and query rates. Alert on stale export, old queue entries without free slots, repeated shard errors, held or unhealthy deployment, failed rotation, missed maintenance, and low disk. Express age in PromQL from exported timestamps. Check disk, available RAM, CPU and memory pressure, and swap-in/out rates together before raising concurrency. Adaptive admission comes after the static pilot.
 
 ## Rotate all logs
 

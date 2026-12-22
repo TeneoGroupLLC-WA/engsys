@@ -1,3 +1,4 @@
+import os
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -139,7 +140,9 @@ def test_install_metrics_targets_existing_exporter(
     program = install_metrics.COLLECTORS / key / "metrics.py"
     expected_exec = (
         f"ExecStart=/usr/bin/python3 -I {program} {spec.unit} "
-        f"{spec.mount} {spec.uuid} {spec.free_bytes} {exporter / (spec.unit + '.prom')}"
+        f"{spec.mount} {spec.uuid} {spec.free_bytes} {exporter / (spec.unit + '.prom')} "
+        f"--label pool={spec.label} --label repository={spec.repository} "
+        f"--registered {registration / 'registered'} --version {runner.RUNNER_VERSION}"
     )
     assert service.splitlines() == [
         "[Unit]",
@@ -234,8 +237,13 @@ def test_metrics_cli_passes_snapshot_inputs(tmp_path, monkeypatch, capsys, error
     output = tmp_path / "state.prom"
     calls = []
 
-    def sample(*args):
+    def sample(*args, **kwargs):
         assert args == ("engsys-example", tmp_path, "uuid", 42)
+        assert kwargs == {
+            "labels": (("pool", "engsys-x"), ("owner", "example-org")),
+            "registered": tmp_path / "registered",
+            "version": "2.1.0",
+        }
         if error is subprocess.CalledProcessError:
             raise error(2, ("findmnt",))
         if error:
@@ -244,7 +252,23 @@ def test_metrics_cli_passes_snapshot_inputs(tmp_path, monkeypatch, capsys, error
 
     monkeypatch.setattr(metrics, "snapshot", sample)
     monkeypatch.setattr(metrics, "publish", lambda *args: calls.append(args))
-    status = metrics.main(["engsys-example", str(tmp_path), "uuid", "42", str(output)])
+    status = metrics.main(
+        [
+            "engsys-example",
+            str(tmp_path),
+            "uuid",
+            "42",
+            str(output),
+            "--label",
+            "pool=engsys-x",
+            "--label",
+            "owner=example-org",
+            "--registered",
+            str(tmp_path / "registered"),
+            "--version",
+            "2.1.0",
+        ]
+    )
     if error:
         assert status == 1
         assert not calls
@@ -314,3 +338,136 @@ def test_failed_publication_keeps_previous_complete_snapshot(tmp_path, monkeypat
         metrics.publish(target, "new\n")
     assert target.read_text() == "previous\n"
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_metrics_cli_rejects_a_label_without_a_value(tmp_path, capsys):
+    args = ["engsys-example", str(tmp_path), "uuid", "1", str(tmp_path / "o"), "--label", "pool"]
+    assert metrics.main(args) == 1
+    assert capsys.readouterr().err == "engsys metrics: Write each label as name=value.\n"
+
+
+def test_install_metrics_labels_an_organization_runner_by_owner(tmp_path, monkeypatch):
+    values = read_env(Path(".env.example"), example=True) | {
+        "ENGSYS_GITHUB_RUNNER_GROUP": "example-pool"
+    }
+    spec = host_settings(values)
+    files = {}
+    monkeypatch.setattr(install_metrics, "CONTROL", tmp_path / "runners")
+    monkeypatch.setattr(install_metrics, "COLLECTORS", tmp_path / "collectors")
+    monkeypatch.setattr(install_metrics, "SYSTEMD", tmp_path / "units")
+    monkeypatch.setattr(install_metrics, "check_root", lambda *args, **kwargs: None)
+    monkeypatch.setattr(install_metrics, "read_plan", lambda path: runner.plan(spec))
+    monkeypatch.setattr(install_metrics, "directory", lambda path: None)
+    monkeypatch.setattr(
+        install_metrics, "put", lambda source, target: files.update({target: source.read_text()})
+    )
+    monkeypatch.setattr(install_metrics, "command", lambda *args, **kwargs: None)
+    install_metrics.install(spec, tmp_path.resolve(), apply=True)
+    service = files[tmp_path / "units" / f"{spec.unit}-metrics.service"]
+    assert f" --label owner={spec.owner} " in service
+    assert "repository=" not in service
+
+
+def cgroup(tmp_path, *, limit="4294967296", peak=True):
+    path = tmp_path / "cgroup" / "engsys-example.service"
+    path.mkdir(parents=True)
+    (path / "memory.current").write_text("1000\n")
+    (path / "memory.max").write_text(f"{limit}\n")
+    if peak:
+        (path / "memory.peak").write_text("3000\n")
+    (path / "memory.events").write_text("low 0\nhigh 5\nmax 2\noom 1\noom_kill 4\n")
+    return path.parent
+
+
+def test_cgroup_memory_reads_current_limit_peak_and_oom_kills(tmp_path):
+    root = cgroup(tmp_path)
+    assert metrics.cgroup_memory(root / "engsys-example.service") == {
+        "engsys_runner_memory_bytes": 1000,
+        "engsys_runner_memory_limit_bytes": 4294967296,
+        "engsys_runner_memory_peak_bytes": 3000,
+        "engsys_runner_oom_kills_total": 4,
+    }
+    assert metrics.cgroup_memory(root / "missing.service") == {}
+
+
+def test_cgroup_memory_omits_an_unlimited_max_and_a_missing_peak(tmp_path):
+    root = cgroup(tmp_path, limit="max", peak=False)
+    assert metrics.cgroup_memory(root / "engsys-example.service") == {
+        "engsys_runner_memory_bytes": 1000,
+        "engsys_runner_oom_kills_total": 4,
+    }
+
+
+@pytest.fixture
+def quiet_host(monkeypatch):
+    monkeypatch.setattr(
+        metrics.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout="")
+    )
+    monkeypatch.setattr(metrics.subprocess, "check_output", lambda *a, **k: "active\n")
+    monkeypatch.setattr(metrics.time, "time", lambda: 9.0)
+
+
+def test_snapshot_adds_labels_memory_identity_and_registration(tmp_path, quiet_host):
+    marker = tmp_path / "registered"
+    marker.write_text("")
+    os.utime(marker, (0, 1700000000.7))
+    result = metrics.snapshot(
+        "engsys-example",
+        tmp_path,
+        "disk",
+        50,
+        labels=(("pool", "engsys-x"), ("repository", "example-org/example-project")),
+        registered=marker,
+        version="2.339.1",
+        cgroup=cgroup(tmp_path),
+    )
+    common = 'runner="engsys-example",pool="engsys-x",repository="example-org/example-project"'
+    for line in (
+        f"engsys_runner_service_active{{{common}}} 1",
+        f"engsys_runner_memory_bytes{{{common}}} 1000",
+        f"engsys_runner_memory_peak_bytes{{{common}}} 3000",
+        f"engsys_runner_oom_kills_total{{{common}}} 4",
+        f"engsys_runner_registered_timestamp_seconds{{{common}}} 1700000000",
+        f'engsys_runner_info{{{common},version="2.339.1"}} 1',
+        "# TYPE engsys_runner_oom_kills_total counter",
+        "# TYPE engsys_runner_memory_bytes gauge",
+        "# HELP engsys_runner_info Installed runner version, with the value 1.",
+    ):
+        assert line in result.splitlines()
+
+
+def test_snapshot_skips_identity_without_inputs(tmp_path, quiet_host):
+    result = metrics.snapshot(
+        "engsys-example", tmp_path, "disk", 50, registered=tmp_path / "none", cgroup=tmp_path
+    )
+    assert "engsys_runner_info" not in result
+    assert "registered_timestamp" not in result
+    assert "memory_bytes" not in result
+    assert 'engsys_runner_service_active{runner="engsys-example"} 1' in result
+
+
+@pytest.mark.parametrize(
+    ("labels", "version"),
+    [
+        ((("zone", "a"),), ""),
+        ((("pool", "a"), ("pool", "b")), ""),
+        ((("pool", "a b"),), ""),
+        ((("pool", '"'),), ""),
+        ((("pool", "-a"),), ""),
+        ((("pool", "a" * 101),), ""),
+        ((), "2.3"),
+        ((), "v2.3.4"),
+        ((), "2.3.4\n"),
+    ],
+)
+def test_snapshot_rejects_unexpected_labels_and_versions(tmp_path, labels, version):
+    with pytest.raises(ValueError, match="labels"):
+        metrics.snapshot("engsys-example", tmp_path, "disk", 50, labels=labels, version=version)
+
+
+def test_snapshot_accepts_the_longest_label_value(tmp_path, quiet_host):
+    value = "a" * 100
+    result = metrics.snapshot(
+        "engsys-example", tmp_path, "d", 1, labels=(("owner", value),), cgroup=tmp_path
+    )
+    assert f'owner="{value}"' in result

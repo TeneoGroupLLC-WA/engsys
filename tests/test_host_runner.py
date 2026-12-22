@@ -15,8 +15,8 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 
 from engsys.host_config import host_settings
+from install import install_metrics, runtime, units
 from install import install_runner as runner
-from install import runtime, units
 from install.install_common import InstallError
 
 
@@ -1089,8 +1089,9 @@ def test_registration_validates_previous_state_before_asking_for_the_token(
 @pytest.mark.parametrize(
     ("instance", "key"), [("", "example-org"), ("second", "example-org--second-runner")]
 )
+@pytest.mark.parametrize("metrics_dir", [False, True])
 def test_cli_preview_apply_and_registration_are_distinct(
-    spec, tmp_path, monkeypatch, capsys, args, tty, expected, instance, key
+    spec, tmp_path, monkeypatch, capsys, args, tty, expected, instance, key, metrics_dir
 ):
     calls = []
     spec = replace(spec, instance=instance)
@@ -1102,8 +1103,12 @@ def test_cli_preview_apply_and_registration_are_distinct(
     monkeypatch.setattr(runner, "guard_operator", lambda: calls.append("operator"))
     monkeypatch.setattr(runner, "require_ubuntu", lambda *args: calls.append(args))
     monkeypatch.setattr(runner.platform, "machine", lambda: "x86_64")
+    values = {"ENGSYS_METRICS_TEXTFILE_DIR": "/var/lib/textfiles"} if metrics_dir else {}
     monkeypatch.setattr(
-        runner, "settings", lambda path: {} if path == config else pytest.fail(path)
+        runner, "settings", lambda path: values if path == config else pytest.fail(path)
+    )
+    monkeypatch.setattr(
+        install_metrics, "install", lambda *args, **kw: calls.append(("metrics", *args, kw))
     )
     monkeypatch.setattr(runner, "host_settings", lambda _: spec)
     monkeypatch.setattr(runner, "check_storage", lambda *args: calls.append(("storage", *args)))
@@ -1130,7 +1135,9 @@ def test_cli_preview_apply_and_registration_are_distinct(
             ("sudo", "-v"),
             ("firewall", {"installed": True}),
             ("register", spec, data),
-        ]
+        ] + (
+            [("metrics", spec, Path("/var/lib/textfiles"), {"apply": True})] if metrics_dir else []
+        )
     else:
         assert len(calls) == 3
 

@@ -14,7 +14,16 @@ from engsys.host_config import HostSettings, host_settings
 
 from . import metrics
 from .install_common import InstallError, command, guard_operator, require_ubuntu, settings
-from .install_runner import CONTROL, SYSTEMD, check_root, directory, plan, put, read_plan
+from .install_runner import (
+    CONTROL,
+    RUNNER_VERSION,
+    SYSTEMD,
+    check_root,
+    directory,
+    plan,
+    put,
+    read_plan,
+)
 
 COLLECTORS = Path("/etc/engsys/metrics")
 
@@ -52,9 +61,11 @@ def install(spec: HostSettings, exporter: Path, *, apply: bool) -> None:
     directory(data)
     runtime = data / "metrics.py"
     put(Path(metrics.__file__).resolve(), runtime)
+    scope = f"owner={spec.owner}" if spec.github_group else f"repository={spec.repository}"
     exec_start = (
         f"/usr/bin/python3 -I {runtime} {spec.unit} {spec.mount} "
-        f"{spec.uuid} {spec.free_bytes} {output}"
+        f"{spec.uuid} {spec.free_bytes} {output} --label pool={spec.label} --label {scope} "
+        f"--registered {registration / 'registered'} --version {RUNNER_VERSION}"
     )
     with TemporaryDirectory(prefix="engsys-metrics-") as folder:
         stage = Path(folder)

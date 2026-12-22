@@ -538,7 +538,8 @@ def main(argv: list[str] | None = None) -> int:
         require_ubuntu("24.04", "26.04")
         if platform.machine() != "x86_64":
             raise InstallError("The pinned runner and scanner require Linux x86-64.")
-        spec = host_settings(settings(args.env_file))
+        values = settings(args.env_file)
+        spec = host_settings(values)
         data = CONTROL / spec.registration_key
         check_storage(spec, data)
         print(f"{spec.repository} → {spec.unit}.service ({spec.user}:{spec.group})")
@@ -557,6 +558,12 @@ def main(argv: list[str] | None = None) -> int:
             command("sudo", "-v")
             check_firewall(installed=True)
             register(spec, data)
+            exporter = values.get("ENGSYS_METRICS_TEXTFILE_DIR", "")
+            if exporter:
+                # Every registered listener reports its health, so none can be missed.
+                from .install_metrics import install as install_metrics
+
+                install_metrics(spec, Path(exporter), apply=True)
         elif args.configure_loopback:
             command("sudo", "-v")
             with TemporaryDirectory(prefix="engsys-loopback-") as folder:
