@@ -487,4 +487,43 @@ def test_unload_stops_when_docker_rules_do_not_go_away(tmp_path):
     shell = Shell({(net.IP, "link", "show"): (1, "", "does not exist")})
     with pytest.raises(net.NetworkError, match="did not go away"):
         net.unload(shell, tmp_path)
-    assert sum(1 for call in shell.calls if "-D" in call) == 16
+    assert sum(1 for call in shell.calls if "-D" in call) == 17
+
+
+def test_unload_removes_exactly_sixteen_copies_of_each_docker_rule(tmp_path):
+    present = {"-i": 16, "-o": 1}
+
+    def checked(args):
+        return (0, "") if present[args[4]] else (1, "")
+
+    def deleted(args):
+        present[args[4]] -= 1
+        return (0, "")
+
+    shell = Shell(
+        {
+            (net.IP, "link", "show"): (1, "", "does not exist"),
+            (net.IPTABLES, "-w", "-C"): checked,
+            (net.IPTABLES, "-w", "-D"): deleted,
+        }
+    )
+    net.unload(shell, tmp_path)
+    assert present == {"-i": 0, "-o": 0}
+
+
+def test_check_holds_a_shared_lock(tmp_path, network, monkeypatch):
+    held = []
+    monkeypatch.setattr(net.fcntl, "flock", lambda handle, mode: held.append(mode))
+    replies, forwarding, state = healthy(tmp_path)
+    assert net.check(network, Shell(replies), forwarding, state) == []
+    assert held == [net.fcntl.LOCK_SH]
+
+
+def test_a_failed_digest_capture_publishes_nothing(tmp_path, network):
+    replies, forwarding, state = healthy(tmp_path)
+    before = ((state / "network.nft").read_text(), (state / "network.sha256").read_text())
+    other = net.parse(VALUES | {"ENGSYS_VM_DNS_RESOLVERS": "192.0.2.99"})
+    shell = Shell(routes() | {(net.NFT, "-j", "-n", "list"): (1, "")})
+    with pytest.raises(net.NetworkError, match="table is missing"):
+        net.load(other, shell, forwarding, state)
+    assert ((state / "network.nft").read_text(), (state / "network.sha256").read_text()) == before

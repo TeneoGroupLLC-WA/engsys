@@ -590,3 +590,12 @@ def test_start_gives_qemu_the_resolved_image_path(make, tmp_path):
     link.symlink_to(env.image)
     env.launcher.start(0, "n", "c", 4096, 30, link)
     assert env.shell.calls[0][8] == str(env.image.resolve())
+
+
+def test_slot_root_follows_the_resolved_image_directory(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "base.qcow2").write_bytes(b"x")
+    (tmp_path / "link").symlink_to(real)
+    settings = vl.LaunchSettings(50000, 990, "engsys-vm", 2, tmp_path / "link" / "base.qcow2", None)
+    assert settings.root == real.resolve() / "slots"

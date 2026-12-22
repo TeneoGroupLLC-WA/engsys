@@ -62,7 +62,8 @@ class LaunchSettings:
 
     @property
     def root(self) -> Path:
-        return self.image.parent / "slots"
+        # Resolve the image's directory, so no symlink leads QEMU through a hidden tree.
+        return self.image.resolve().parent / "slots"
 
     def uid(self, slot: int) -> int:
         return self.uid_base + slot

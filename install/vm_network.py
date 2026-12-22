@@ -239,6 +239,11 @@ def check(
     network: Network, run: Runner = execute, forwarding: Path = FORWARDING, state: Path = RUN
 ) -> list[str]:
     """Return every way the live VM network differs from what was loaded."""
+    with locked(state, fcntl.LOCK_SH):
+        return check_unlocked(network, run, forwarding, state)
+
+
+def check_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) -> list[str]:
     problems = []
     try:
         expected = (state / "network.sha256").read_text(encoding="ascii").strip()
@@ -295,11 +300,12 @@ def require(run: Runner, *args: str) -> str:
 
 
 @contextmanager
-def locked(state: Path) -> Iterator[None]:
-    """Hold the VM network lock, so two loads or unloads cannot interleave."""
+def locked(state: Path, mode: int = fcntl.LOCK_EX) -> Iterator[None]:
+    """Hold the VM network lock: exclusive to change the network, shared to check it, so
+    a check never sees a load or unload half done."""
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "network.lock").open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        fcntl.flock(handle, mode)
         yield
 
 
@@ -338,8 +344,12 @@ def load_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) 
         for rule in docker_rules():
             if run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:
                 require(run, IPTABLES, "-w", "-I", "DOCKER-USER", *rule)
+    # Capture the digest first, so a failed listing publishes nothing.
+    digest = table_digest(run)
+    staged = state / "network.sha256.new"
+    staged.write_text(digest + "\n", encoding="ascii")
     pending.replace(text)
-    (state / "network.sha256").write_text(table_digest(run) + "\n", encoding="ascii")
+    staged.replace(state / "network.sha256")
 
 
 def unload(run: Runner = execute, state: Path = RUN) -> None:
@@ -370,7 +380,8 @@ def unload_unlocked(run: Runner, state: Path) -> None:
     if docker_present(run):
         for rule in docker_rules():
             # Remove every copy, with a bound in case deletion does not take effect.
-            for _ in range(16):
+            # One more check than deletions, so exactly 16 copies are all removed.
+            for _ in range(17):
                 if run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:
                     break
                 require(run, IPTABLES, "-w", "-D", "DOCKER-USER", *rule)
