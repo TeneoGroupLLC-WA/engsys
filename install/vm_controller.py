@@ -431,7 +431,7 @@ class Launcher(Protocol):
     `stop` stops the slot's VM if it runs and deletes the slot's overlay and seed disk.
     """
 
-    def start(self, slot: int, name: str, config: str) -> None: ...
+    def start(self, slot: int, name: str, config: str, memory_mib: int, disk_gib: int) -> None: ...
 
     def active(self, slot: int) -> bool: ...
 
@@ -786,7 +786,8 @@ class Controller:
             self.teardown(index, "cancelled")
             return False
         try:
-            self.launcher.start(index, name, config)
+            record = self.slots[index]
+            self.launcher.start(index, name, config, record.memory_mib, record.disk_gib)
         except (OSError, subprocess.SubprocessError) as error:
             Counters.bump(self.counters.starts, "boot")
             self.log(f"Slot {index} failed to boot: {error}")
@@ -1010,15 +1011,29 @@ def run(
         controller.shutdown()
 
 
-def main(argv: list[str] | None = None, launcher: Launcher | None = None) -> int:
+def default_launcher(values: dict[str, str]) -> Launcher:
+    from install import vm_launcher
+
+    return vm_launcher.build(values)
+
+
+def main(
+    argv: list[str] | None = None,
+    launcher: Launcher | None = None,
+    build: Callable[[dict[str, str]], Launcher] = default_launcher,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--settings", type=Path, default=SETTINGS)
     parser.add_argument("output", type=Path)
     arguments = parser.parse_args(argv)
-    if launcher is None:
-        print("The VM launcher is not installed yet.", file=sys.stderr)
-        return 2
     try:
+        if launcher is None:
+            values = read_env(arguments.settings)
+            if values.get("ENGSYS_VM_ENABLED") != "true":
+                print("VM runners are not enabled: set ENGSYS_VM_ENABLED=true.", file=sys.stderr)
+                return 2
+            # Launcher settings take effect when the controller starts, not on reload.
+            launcher = build(values)
         run(arguments.settings, arguments.output, launcher)
     except (OSError, SettingsError, ValueError) as error:
         print(f"VM controller stopped: {error}", file=sys.stderr)

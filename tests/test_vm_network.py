@@ -1,0 +1,384 @@
+import ipaddress
+import json
+import subprocess
+
+import pytest
+
+from install import firewall
+from install import vm_network as net
+
+VALUES = {
+    "ENGSYS_VM_SUBNET": "10.231.0.0/24",
+    "ENGSYS_VM_DNS_RESOLVERS": "192.0.2.53, 198.51.100.53",
+    "ENGSYS_PRIVATE_NETWORKS": "10.20.0.0/16,fd00::/8",
+}
+
+
+class Shell:
+    """A fake command runner: replies by longest matching argument prefix."""
+
+    def __init__(self, replies=None):
+        self.calls = []
+        self.replies = replies or {}
+
+    def __call__(self, args):
+        args = tuple(args)
+        self.calls.append(args)
+        for prefix in sorted(self.replies, key=len, reverse=True):
+            if args[: len(prefix)] == prefix:
+                reply = self.replies[prefix]
+                if callable(reply):
+                    reply = reply(args)
+                code, out = reply[0], reply[1]
+                err = reply[2] if len(reply) > 2 else ""
+                return subprocess.CompletedProcess(args, code, out, err)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+@pytest.fixture
+def network():
+    return net.parse(VALUES)
+
+
+def test_non_public_set_matches_the_host_runner_policy():
+    assert net.NON_PUBLIC_V4 == firewall.NON_PUBLIC_V4
+
+
+def test_parse_lays_out_the_gateway_and_one_address_per_slot(network):
+    assert network.subnet == ipaddress.IPv4Network("10.231.0.0/24")
+    assert network.gateway == ipaddress.IPv4Address("10.231.0.1")
+    assert network.address(0) == ipaddress.IPv4Address("10.231.0.2")
+    assert network.address(15) == ipaddress.IPv4Address("10.231.0.17")
+    assert network.private == (ipaddress.IPv4Network("10.20.0.0/16"),)
+    assert [str(item) for item in network.resolvers] == ["192.0.2.53", "198.51.100.53"]
+    for slot in (-1, 16):
+        with pytest.raises(ValueError, match="Slot out of range"):
+            network.address(slot)
+    assert network.guest(3) == {
+        "address": "10.231.0.5/24",
+        "gateway": "10.231.0.1",
+        "resolvers": ["192.0.2.53", "198.51.100.53"],
+        "mac": "52:54:00:e5:00:03",
+    }
+    assert net.tap(15) == "engsys-vmt15" and len(net.tap(15)) < 16
+    assert net.parse(VALUES | {"ENGSYS_VM_SUBNET": "172.16.8.0/27"}).address(15) == (
+        ipaddress.IPv4Address("172.16.8.17")
+    )
+    assert (
+        net.parse({k: v for k, v in VALUES.items() if k != "ENGSYS_PRIVATE_NETWORKS"}).private == ()
+    )
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        ({"ENGSYS_VM_SUBNET": "10.231.0.1/24"}, "valid VM subnet"),
+        ({"ENGSYS_VM_SUBNET": ""}, "valid VM subnet"),
+        ({"ENGSYS_VM_DNS_RESOLVERS": "dns.example"}, "valid VM subnet"),
+        ({"ENGSYS_PRIVATE_NETWORKS": "nope"}, "valid VM subnet"),
+        ({"ENGSYS_VM_SUBNET": "8.8.8.0/24"}, "private IPv4 subnet"),
+        ({"ENGSYS_VM_SUBNET": "10.231.0.0/28"}, "private IPv4 subnet"),
+        ({"ENGSYS_VM_SUBNET": "10.0.0.0/15"}, "private IPv4 subnet"),
+        ({"ENGSYS_VM_DNS_RESOLVERS": ""}, "one to three"),
+        ({"ENGSYS_VM_DNS_RESOLVERS": "192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4"}, "one to three"),
+        ({"ENGSYS_VM_DNS_RESOLVERS": "10.231.0.1"}, "outside ENGSYS_VM_SUBNET"),
+        ({"ENGSYS_PRIVATE_NETWORKS": "10.231.0.128/25"}, "overlaps ENGSYS_PRIVATE"),
+    ],
+)
+def test_parse_rejects_invalid_settings(change, message):
+    with pytest.raises(ValueError, match=message):
+        net.parse(VALUES | change)
+
+
+def test_parse_accepts_the_largest_and_smallest_subnets():
+    assert net.parse(VALUES | {"ENGSYS_VM_SUBNET": "10.231.0.0/16"}).subnet.prefixlen == 16
+    assert net.parse(VALUES | {"ENGSYS_VM_SUBNET": "10.231.0.0/27"}).subnet.prefixlen == 27
+    three = "192.0.2.1,192.0.2.2,192.0.2.3"
+    assert len(net.parse(VALUES | {"ENGSYS_VM_DNS_RESOLVERS": three}).resolvers) == 3
+
+
+def test_rules_restrict_guests_and_pin_each_slot(network):
+    text = net.rules(network)
+    lines = [line.strip() for line in text.splitlines()]
+    assert lines[:2] == ["destroy table inet engsys_vm", "destroy table bridge engsys_vm"]
+    assert 'iifname "engsys-vmbr" drop' in lines
+    assert (
+        'oifname "engsys-vmbr" iifname != "engsys-vmbr" ct state established,related accept'
+        in lines
+    )
+    assert 'oifname "engsys-vmbr" drop' in lines
+    assert 'iifname "engsys-vmbr" jump guest' in lines
+    guest = lines[lines.index("chain guest {") + 1 : lines.index("chain postrouting {") - 1]
+    assert guest == [
+        "meta nfproto != ipv4 drop",
+        "ip daddr { 192.0.2.53, 198.51.100.53 } udp dport 53 accept",
+        "ip daddr { 192.0.2.53, 198.51.100.53 } tcp dport 53 accept",
+        "fib daddr type { local, broadcast, multicast } drop",
+        "ip daddr @nonpublic drop",
+        "ip daddr 10.231.0.0/24 drop",
+        "tcp dport { 80, 443 } accept",
+        "drop",
+    ]
+    elements = next(line for line in lines if line.startswith("elements = "))
+    assert "10.20.0.0/16" in elements and "192.168.0.0/16" in elements
+    assert elements.count("/") == len(net.NON_PUBLIC_V4) + 1
+    assert 'ip saddr 10.231.0.0/24 oifname != "engsys-vmbr" masquerade' in lines
+    assert "type nat hook postrouting priority srcnat; policy accept;" in lines
+    assert "type filter hook forward priority -10; policy accept;" in lines
+    assert "type filter hook input priority -10; policy accept;" in lines
+    assert "type filter hook prerouting priority -200; policy accept;" in lines
+    assert 'iifname "engsys-vmt15" jump slot15' in lines
+    assert lines.index('iifname "engsys-vmt*" drop') > lines.index(
+        'iifname "engsys-vmt15" jump slot15'
+    )
+    slot = lines[lines.index("chain slot3 {") + 1 : lines.index("chain slot4 {") - 1]
+    assert slot == [
+        "ether saddr != 52:54:00:e5:00:03 drop",
+        "ether type arp arp saddr ether != 52:54:00:e5:00:03 drop",
+        "ether type arp arp saddr ip != 10.231.0.5 drop",
+        "ether type ip ip saddr != 10.231.0.5 drop",
+        "ether type != { ip, arp } drop",
+    ]
+    assert text.endswith("}\n")
+
+
+def listing(*entries):
+    return json.dumps({"nftables": [{"metainfo": {"version": "1"}}, *entries]})
+
+
+def tables(rule="drop"):
+    return {
+        (net.NFT, "-j", "-n", "list", "table", "inet"): (
+            0,
+            listing({"rule": {"chain": "guest", "expr": rule, "handle": 4}}),
+        ),
+        (net.NFT, "-j", "-n", "list", "table", "bridge"): (
+            0,
+            listing({"table": {"name": "engsys_vm", "handle": 9}}),
+        ),
+    }
+
+
+def test_table_digest_ignores_handles_and_needs_both_tables():
+    first = net.table_digest(Shell(tables()))
+    moved = tables()
+    moved[(net.NFT, "-j", "-n", "list", "table", "inet")] = (
+        0,
+        listing({"rule": {"chain": "guest", "expr": "drop", "handle": 99}}),
+    )
+    assert net.table_digest(Shell(moved)) == first
+    assert net.table_digest(Shell(tables("accept"))) != first
+    missing = tables() | {(net.NFT, "-j", "-n", "list", "table", "bridge"): (1, "")}
+    with pytest.raises(net.NetworkError, match="bridge VM table is missing"):
+        net.table_digest(Shell(missing))
+
+
+def routes(*items):
+    return {(net.IP, "-j", "-4", "route", "show", "table", "all"): (0, json.dumps(list(items)))}
+
+
+def test_routes_overlap_ignores_default_the_bridge_and_unrelated_routes(network):
+    shell = Shell(
+        routes(
+            {"dst": "default", "dev": "eth0"},
+            {"dst": "10.231.0.0/24", "dev": "engsys-vmbr"},
+            {"dst": "10.1.0.0/16", "dev": "eth0"},
+            {"dst": "10.231.0.0/16", "dev": "wg0"},
+            {"dst": "10.231.0.9", "dev": "eth1"},
+            {"dst": "fe80::/64", "dev": "eth0"},
+            {"dev": "eth0"},
+        )
+    )
+    assert net.routes_overlap(network, shell) == ["10.231.0.0/16", "10.231.0.9"]
+    with pytest.raises(net.NetworkError, match="routes could not be read"):
+        net.routes_overlap(network, Shell({(net.IP, "-j", "-4", "route"): (1, "")}))
+    assert net.routes_overlap(network, Shell({(net.IP, "-j", "-4", "route"): (0, "")})) == []
+
+
+def healthy(tmp_path, docker=False, digest=None):
+    state = tmp_path / "run"
+    state.mkdir(exist_ok=True)
+    forwarding = tmp_path / "ip_forward"
+    forwarding.write_text("1\n")
+    replies = tables()
+    (state / "network.sha256").write_text((digest or net.table_digest(Shell(replies))) + "\n")
+    address = [
+        {"flags": ["BROADCAST", "UP"], "addr_info": [{"local": "10.231.0.1", "prefixlen": 24}]}
+    ]
+    replies[(net.IP, "-j", "-4", "address", "show", "dev", net.BRIDGE)] = (0, json.dumps(address))
+    replies[(net.IPTABLES, "-w", "-n", "-L", "DOCKER-USER")] = (0 if docker else 1, "")
+    return replies, forwarding, state
+
+
+def test_check_passes_when_everything_matches(tmp_path, network):
+    replies, forwarding, state = healthy(tmp_path)
+    assert net.check(network, Shell(replies), forwarding, state) == []
+    replies, forwarding, state = healthy(tmp_path, docker=True)
+    shell = Shell(replies)
+    assert net.check(network, shell, forwarding, state) == []
+    assert (
+        net.IPTABLES,
+        "-w",
+        "-C",
+        "DOCKER-USER",
+        "-i",
+        net.BRIDGE,
+        "-j",
+        "ACCEPT",
+    ) in shell.calls
+
+
+def test_check_reports_each_drift(tmp_path, network):
+    replies, forwarding, state = healthy(tmp_path, docker=True, digest="0" * 64)
+    forwarding.write_text("0\n")
+    replies[(net.IP, "-j", "-4", "address", "show", "dev", net.BRIDGE)] = (
+        0,
+        json.dumps(
+            [{"flags": ["BROADCAST"], "addr_info": [{"local": "10.231.0.1", "prefixlen": 24}]}]
+        ),
+    )
+    replies[(net.IPTABLES, "-w", "-C", "DOCKER-USER", "-o")] = (1, "")
+    assert net.check(network, Shell(replies), forwarding, state) == [
+        "The VM firewall tables changed.",
+        "IPv4 forwarding is off.",
+        "The bridge engsys-vmbr is down or lacks its address.",
+        "The DOCKER-USER chain does not accept VM bridge traffic.",
+    ]
+
+
+def test_check_reports_a_network_that_was_never_loaded(tmp_path, network):
+    replies = {
+        (net.NFT,): (1, ""),
+        (net.IP, "-j", "-4", "address"): (1, ""),
+        (net.IPTABLES,): (1, ""),
+    }
+    problems = net.check(network, Shell(replies), tmp_path / "missing", tmp_path / "none")
+    assert problems == [
+        "The VM network has not been loaded.",
+        "IPv4 forwarding could not be read.",
+        "The bridge engsys-vmbr is down or lacks its address.",
+    ]
+    replies, forwarding, state = healthy(tmp_path)
+    replies[(net.NFT, "-j", "-n", "list", "table", "inet")] = (1, "")
+    assert net.check(network, Shell(replies), forwarding, state) == [
+        "The inet VM table is missing."
+    ]
+    replies, forwarding, state = healthy(tmp_path)
+    replies[(net.IP, "-j", "-4", "address", "show", "dev", net.BRIDGE)] = (
+        0,
+        json.dumps([{"flags": ["UP"], "addr_info": [{"local": "10.231.0.1", "prefixlen": 25}]}]),
+    )
+    assert net.check(network, Shell(replies), forwarding, state) == [
+        "The bridge engsys-vmbr is down or lacks its address."
+    ]
+
+
+def test_load_creates_the_bridge_loads_tables_and_records_the_digest(tmp_path, network):
+    forwarding = tmp_path / "ip_forward"
+    forwarding.write_text("0\n")
+    state = tmp_path / "run" / "engsys-vm"
+    replies = tables() | routes({"dst": "10.1.0.0/16", "dev": "eth0"})
+    replies[(net.IP, "link", "show")] = (1, "", "does not exist")
+    replies[(net.IPTABLES, "-w", "-n", "-L", "DOCKER-USER")] = (0, "")
+    replies[(net.IPTABLES, "-w", "-C")] = (1, "")
+    shell = Shell(replies)
+    net.load(network, shell, forwarding, state)
+    rules = str(state / "network.nft")
+    assert (state / "network.nft").read_text() == net.rules(network)
+    assert oct(state.stat().st_mode & 0o777) == "0o700"
+    assert forwarding.read_text() == "1\n"
+    assert (state / "network.sha256").read_text() == net.table_digest(Shell(tables())) + "\n"
+    calls = shell.calls
+    order = [
+        (net.IP, "link", "add", "name", net.BRIDGE, "type", "bridge"),
+        (net.IP, "address", "replace", "10.231.0.1/24", "dev", net.BRIDGE),
+        (net.IP, "link", "set", "dev", net.BRIDGE, "up"),
+        (net.NFT, "--check", "--file", rules),
+        (net.NFT, "--file", rules),
+        (net.IPTABLES, "-w", "-I", "DOCKER-USER", "-i", net.BRIDGE, "-j", "ACCEPT"),
+        (net.IPTABLES, "-w", "-I", "DOCKER-USER", "-o", net.BRIDGE, "-j", "ACCEPT"),
+    ]
+    assert [call for call in calls if call in order] == order
+
+
+def test_load_reuses_the_bridge_and_skips_present_docker_rules(tmp_path, network):
+    replies = tables() | routes()
+    replies[(net.IPTABLES, "-w", "-n", "-L", "DOCKER-USER")] = (0, "")
+    shell = Shell(replies)
+    net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
+    assert not any(call[1:3] == ("link", "add") for call in shell.calls)
+    assert not any("-I" in call for call in shell.calls)
+    shell = Shell(tables() | routes() | {(net.IPTABLES, "-w", "-n", "-L"): (1, "")})
+    net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
+    assert not any(call[:2] == (net.IPTABLES, "-w") and "-C" in call for call in shell.calls)
+
+
+def test_load_refuses_an_overlapping_route_and_reports_failed_commands(tmp_path, network):
+    shell = Shell(routes({"dst": "10.231.0.0/16", "dev": "wg0"}))
+    with pytest.raises(net.NetworkError, match="overlaps host routes: 10.231.0.0/16"):
+        net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
+    assert len(shell.calls) == 1
+    replies = routes() | {(net.NFT, "--check"): (1, "", "syntax error")}
+    with pytest.raises(net.NetworkError, match="--check --file .* failed: syntax error"):
+        net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state")
+    assert not (tmp_path / "fwd").exists()
+
+
+def test_unload_removes_everything_and_tolerates_absence(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "network.sha256").write_text("x\n")
+    present = {"-i": 1, "-o": 2}
+
+    def checked(args):
+        return (0, "") if present[args[4]] else (1, "")
+
+    def deleted(args):
+        present[args[4]] -= 1
+        return (0, "")
+
+    replies = {
+        (net.IPTABLES, "-w", "-n", "-L", "DOCKER-USER"): (0, ""),
+        (net.IPTABLES, "-w", "-C"): checked,
+        (net.IPTABLES, "-w", "-D"): deleted,
+    }
+    shell = Shell(replies)
+    net.unload(shell, state)
+    assert present == {"-i": 0, "-o": 0}
+    assert (net.NFT, "destroy", "table", "inet", net.TABLE) in shell.calls
+    assert (net.NFT, "destroy", "table", "bridge", net.TABLE) in shell.calls
+    assert (net.IP, "link", "delete", "dev", net.BRIDGE) in shell.calls
+    assert not (state / "network.sha256").exists()
+    net.unload(Shell({(net.IPTABLES,): (1, "")}), state)
+
+
+def test_read_env_skips_comments_and_blank_lines(tmp_path):
+    path = tmp_path / "settings.env"
+    path.write_text("# note\n\nENGSYS_VM_SUBNET = 10.231.0.0/24\n  # indented\nA=b=c\n")
+    assert net.read_env(path) == {"ENGSYS_VM_SUBNET": "10.231.0.0/24", "A": "b=c"}
+
+
+def test_main_runs_each_action(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "settings.env"
+    path.write_text("".join(f"{k}={v}\n" for k, v in VALUES.items()))
+    seen = []
+    monkeypatch.setattr(net, "load", lambda network, run: seen.append(("load", network.subnet)))
+    monkeypatch.setattr(net, "unload", lambda run: seen.append(("unload",)))
+    monkeypatch.setattr(net, "check", lambda network, run: [])
+    assert net.main(["load", "--settings", str(path)]) == 0
+    assert net.main(["unload", "--settings", str(path)]) == 0
+    assert net.main(["check", "--settings", str(path)]) == 0
+    assert seen == [("load", ipaddress.IPv4Network("10.231.0.0/24")), ("unload",)]
+    monkeypatch.setattr(net, "check", lambda network, run: ["IPv4 forwarding is off.", "x"])
+    assert net.main(["check", "--settings", str(path)]) == 1
+    assert capsys.readouterr().err == "IPv4 forwarding is off.\nx\n"
+    path.write_text("ENGSYS_VM_SUBNET=bad\n")
+    assert net.main(["load", "--settings", str(path)]) == 1
+    assert capsys.readouterr().err.startswith("VM network load failed: Set a valid VM subnet")
+    assert net.main(["check", "--settings", str(tmp_path / "missing")]) == 1
+    assert "VM network check failed: " in capsys.readouterr().err
+
+
+def test_execute_runs_a_command_and_captures_text():
+    result = net.execute(["/bin/echo", "hi"])
+    assert (result.returncode, result.stdout) == (0, "hi\n")

@@ -495,17 +495,19 @@ class FakeLauncher:
         self.state = state
         self.running = set()
         self.started = []
+        self.sizes = []
         self.stopped = []
         self.resident = {}
         self.disk = {}
         self.fail = set()
 
-    def start(self, slot, name, config):
+    def start(self, slot, name, config, memory_mib=8192, disk_gib=40):
         if "start" in self.fail:
             raise OSError("boot failed")
         saved = json.loads(self.state.read_text())["slots"]
         assert saved[str(slot)]["name"] == name and saved[str(slot)]["runner"] is not None
         self.started.append((slot, name, config))
+        self.sizes.append((memory_mib, disk_gib))
         self.running.add(slot)
 
     def active(self, slot):
@@ -605,6 +607,7 @@ def test_start_pins_the_current_resources_and_deadlines(make, settings):
         settings, memory_mib=4096, disk_gib=20, idle_sec=60, lifetime_sec=120
     )
     controller.start()
+    assert controller.launcher.sizes == [(4096, 20)]
     record = controller.slots[0]
     assert (record.memory_mib, record.disk_gib, record.idle_sec, record.lifetime_sec) == (
         4096,
@@ -1308,9 +1311,38 @@ def test_run_survives_a_metrics_write_failure(loop):
     assert not output.exists()
 
 
-def test_main_needs_a_launcher_and_reports_bad_settings(tmp_path, monkeypatch, capsys):
-    assert vm.main([str(tmp_path / "out.prom")]) == 2
-    assert "launcher is not installed" in capsys.readouterr().err
+def test_main_builds_the_launcher_only_when_vms_are_enabled(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "settings.env"
+    write_settings(path)
+    output = str(tmp_path / "out.prom")
+    assert vm.main(["--settings", str(path), output]) == 2
+    assert "set ENGSYS_VM_ENABLED=true" in capsys.readouterr().err
+    write_settings(path, VALUES | {"ENGSYS_VM_ENABLED": "true"})
+    built, calls = [], []
+    launcher = FakeLauncher(tmp_path / "state.json")
+    monkeypatch.setattr(vm, "run", lambda *args: calls.append(args))
+    assert (
+        vm.main(["--settings", str(path), output], build=lambda v: built.append(v) or launcher) == 0
+    )
+    assert built[0]["ENGSYS_VM_ENABLED"] == "true"
+    assert calls == [(path, tmp_path / "out.prom", launcher)]
+
+    def refuse(values):
+        raise ValueError("ENGSYS_VM_GROUP is wrong")
+
+    assert vm.main(["--settings", str(path), output], build=refuse) == 1
+    assert "VM controller stopped: ENGSYS_VM_GROUP is wrong" in capsys.readouterr().err
+    assert vm.main(["--settings", str(tmp_path / "missing.env"), output]) == 1
+
+
+def test_default_launcher_uses_the_qemu_launcher(monkeypatch):
+    from install import vm_launcher
+
+    monkeypatch.setattr(vm_launcher, "build", lambda values: ("built", values))
+    assert vm.default_launcher({"a": "1"}) == ("built", {"a": "1"})
+
+
+def test_main_reports_bad_settings(tmp_path, monkeypatch, capsys):
     path = tmp_path / "settings.env"
     write_settings(path, VALUES | {"ENGSYS_VM_MAX": "0"})
     launcher = FakeLauncher(tmp_path / "state.json")
