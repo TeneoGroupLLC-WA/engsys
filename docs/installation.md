@@ -177,7 +177,7 @@ uv sync --locked
 engsys-loopback -- uv run --frozen --no-sync pytest tests/integration
 ```
 
-Every invocation lets its own processes use `127.0.0.1`, `::1`, and the non-loopback test address `198.18.0.1`, which appears on interface label `lo:1` of the loopback device. Only the namespace's own addresses are routed. The address is IPv4 only. Use this on commands that can run with loopback-only networking. The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
+Every invocation lets its own processes use `127.0.0.1`, `::1`, and the non-loopback test address `198.18.0.1`, which appears on interface label `lo:1` of the loopback device. Only the namespace's own addresses are routed. The address is IPv4 only. Use this on commands that can run with loopback-only networking. Commands can connect to these addresses but cannot list interfaces: `getifaddrs` and similar calls need a netlink socket, which the runner unit blocks. Route jobs that list interfaces to the [VM pool](vm-runners.md). The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
 
 ## Limit concurrent jobs across the host
 

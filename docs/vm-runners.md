@@ -1,6 +1,6 @@
 # Single-use VM runners
 
-Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public pull requests are the main case. The pull request's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Trusted default-branch jobs keep using the persistent host listeners. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
+Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public pull requests are the main case. Jobs that need kernel interfaces the host sandbox blocks, such as listing network interfaces over netlink, also run here. The pull request's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Trusted default-branch jobs keep using the persistent host listeners. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
 
 The host must expose hardware virtualization, `/dev/kvm`, to the host operating system. When the host is itself a guest, its hypervisor must allow nested virtualization. Some hypervisors require static memory for that. Size the host's memory for its normal workload plus the configured VM pool.
 

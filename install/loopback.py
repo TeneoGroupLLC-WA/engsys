@@ -2,7 +2,8 @@
 """Run a command with fresh IPv4 and IPv6 loopback in a rootless Linux namespace.
 
 The namespace also holds one non-loopback test address on `lo` with no route,
-for tests that list or probe a host's own interface addresses.
+for tests that probe a host's own interface addresses. Listing interfaces needs
+netlink, which the runner unit blocks.
 """
 
 import fcntl
