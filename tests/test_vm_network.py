@@ -138,6 +138,7 @@ def test_rules_restrict_guests_and_pin_each_slot(network):
         "ether type arp arp saddr ip != 10.231.0.5 drop",
         "ether type ip ip saddr != 10.231.0.5 drop",
         "ether type != { ip, arp } drop",
+        "accept",
     ]
     assert text.endswith("}\n")
 
@@ -241,7 +242,7 @@ def test_check_reports_each_drift(tmp_path, network):
     assert net.check(network, Shell(replies), forwarding, state) == [
         "The VM firewall tables changed.",
         "IPv4 forwarding is off.",
-        "The bridge engsys-vmbr is down or lacks its address.",
+        "The bridge engsys-vmbr is down or has the wrong addresses.",
         "The DOCKER-USER chain does not accept VM bridge traffic.",
     ]
 
@@ -256,7 +257,7 @@ def test_check_reports_a_network_that_was_never_loaded(tmp_path, network):
     assert problems == [
         "The VM network has not been loaded.",
         "IPv4 forwarding could not be read.",
-        "The bridge engsys-vmbr is down or lacks its address.",
+        "The bridge engsys-vmbr is down or has the wrong addresses.",
     ]
     replies, forwarding, state = healthy(tmp_path)
     replies[(net.NFT, "-j", "-n", "list", "table", "inet")] = (1, "")
@@ -269,7 +270,16 @@ def test_check_reports_a_network_that_was_never_loaded(tmp_path, network):
         json.dumps([{"flags": ["UP"], "addr_info": [{"local": "10.231.0.1", "prefixlen": 25}]}]),
     )
     assert net.check(network, Shell(replies), forwarding, state) == [
-        "The bridge engsys-vmbr is down or lacks its address."
+        "The bridge engsys-vmbr is down or has the wrong addresses."
+    ]
+    replies, forwarding, state = healthy(tmp_path)
+    stale = [{"local": "10.231.0.1", "prefixlen": 24}, {"local": "10.9.0.1", "prefixlen": 24}]
+    replies[(net.IP, "-j", "-4", "address", "show", "dev", net.BRIDGE)] = (
+        0,
+        json.dumps([{"flags": ["UP"], "addr_info": stale}]),
+    )
+    assert net.check(network, Shell(replies), forwarding, state) == [
+        "The bridge engsys-vmbr is down or has the wrong addresses."
     ]
 
 
@@ -291,7 +301,8 @@ def test_load_creates_the_bridge_loads_tables_and_records_the_digest(tmp_path, n
     calls = shell.calls
     order = [
         (net.IP, "link", "add", "name", net.BRIDGE, "type", "bridge"),
-        (net.IP, "address", "replace", "10.231.0.1/24", "dev", net.BRIDGE),
+        (net.IP, "address", "flush", "dev", net.BRIDGE),
+        (net.IP, "address", "add", "10.231.0.1/24", "dev", net.BRIDGE),
         (net.IP, "link", "set", "dev", net.BRIDGE, "up"),
         (net.NFT, "--check", "--file", rules),
         (net.NFT, "--file", rules),
@@ -349,7 +360,15 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
     assert (net.NFT, "destroy", "table", "bridge", net.TABLE) in shell.calls
     assert (net.IP, "link", "delete", "dev", net.BRIDGE) in shell.calls
     assert not (state / "network.sha256").exists()
-    net.unload(Shell({(net.IPTABLES,): (1, "")}), state)
+    net.unload(Shell({(net.IPTABLES,): (1, ""), (net.IP, "-j", "link"): (1, "")}), state)
+
+
+def test_unload_refuses_while_vm_taps_remain(tmp_path):
+    links = [{"ifname": "engsys-vmt2"}, {"ifname": "other0"}, {"ifname": "engsys-vmt5"}, {}]
+    shell = Shell({(net.IP, "-j", "link", "show", "master", net.BRIDGE): (0, json.dumps(links))})
+    with pytest.raises(net.NetworkError, match="taps remain: engsys-vmt2, engsys-vmt5"):
+        net.unload(shell, tmp_path)
+    assert len(shell.calls) == 1
 
 
 def test_read_env_skips_comments_and_blank_lines(tmp_path):

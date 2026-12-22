@@ -179,6 +179,8 @@ def rules(network: Network) -> str:
             f"        ether type arp arp saddr ip != {address} drop",
             f"        ether type ip ip saddr != {address} drop",
             "        ether type != { ip, arp } drop",
+            # A chain without a verdict returns to prerouting, whose next rule drops.
+            "        accept",
             "    }",
         ]
     lines += ["}", ""]
@@ -254,8 +256,8 @@ def check(
         if "UP" in link.get("flags", [])
         for item in link.get("addr_info", [])
     }
-    if (str(network.gateway), network.subnet.prefixlen) not in present:
-        problems.append(f"The bridge {BRIDGE} is down or lacks its address.")
+    if present != {(str(network.gateway), network.subnet.prefixlen)}:
+        problems.append(f"The bridge {BRIDGE} is down or has the wrong addresses.")
     if docker_present(run):
         for rule in docker_rules():
             if run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:
@@ -280,15 +282,10 @@ def load(
         raise NetworkError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
     if run((IP, "link", "show", "dev", BRIDGE)).returncode:
         require(run, IP, "link", "add", "name", BRIDGE, "type", "bridge")
-    require(
-        run,
-        IP,
-        "address",
-        "replace",
-        f"{network.gateway}/{network.subnet.prefixlen}",
-        "dev",
-        BRIDGE,
-    )
+    # Remove any address from an earlier subnet before adding the gateway.
+    require(run, IP, "address", "flush", "dev", BRIDGE)
+    gateway = f"{network.gateway}/{network.subnet.prefixlen}"
+    require(run, IP, "address", "add", gateway, "dev", BRIDGE)
     require(run, IP, "link", "set", "dev", BRIDGE, "up")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     text = state / "network.nft"
@@ -304,7 +301,18 @@ def load(
 
 
 def unload(run: Runner = execute, state: Path = RUN) -> None:
-    """Remove the tables, the bridge, and the Docker accepts. Safe to repeat."""
+    """Remove the tables, the bridge, and the Docker accepts. Safe to repeat.
+
+    Refuses while any VM tap exists, so a running guest never loses its filtering.
+    """
+    links = run((IP, "-j", "link", "show", "master", BRIDGE))
+    taps = [
+        str(link.get("ifname"))
+        for link in (json.loads(links.stdout or "[]") if not links.returncode else [])
+        if str(link.get("ifname", "")).startswith("engsys-vmt")
+    ]
+    if taps:
+        raise NetworkError(f"Stop the VMs first; taps remain: {', '.join(taps)}.")
     for family in ("inet", "bridge"):
         run((NFT, "destroy", "table", family, TABLE))
     run((IP, "link", "delete", "dev", BRIDGE))

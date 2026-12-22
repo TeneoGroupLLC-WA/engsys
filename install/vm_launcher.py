@@ -67,6 +67,7 @@ def parse(
     *,
     users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
     groups: Callable[[str], grp.struct_group] = grp.getgrnam,
+    everyone: Callable[[], list[pwd.struct_passwd]] = pwd.getpwall,
 ) -> LaunchSettings:
     """Read the launcher settings and check the reserved UIDs and group."""
     uid_text = values.get("ENGSYS_VM_UID_BASE", "")
@@ -92,7 +93,11 @@ def parse(
         entry = groups(group)
     except KeyError as error:
         raise ValueError(f"The group {group} does not exist.") from error
-    strangers = set(entry.gr_mem) - {account(slot) for slot in range(vm_network.MAX_SLOTS)}
+    # Count accounts whose primary group is the VM group, which gr_mem does not list.
+    primary = {item.pw_name for item in everyone() if item.pw_gid == entry.gr_gid}
+    strangers = (set(entry.gr_mem) | primary) - {
+        account(slot) for slot in range(vm_network.MAX_SLOTS)
+    }
     if strangers:
         raise ValueError(
             f"Only VM slot accounts may belong to {group}: {', '.join(sorted(strangers))}."

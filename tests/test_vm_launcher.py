@@ -34,8 +34,8 @@ def nobody(uid):
     raise KeyError(uid)
 
 
-def parse(values=VALUES, users=nobody, groups=lambda name: group()):
-    return vl.parse(values, users=users, groups=groups)
+def parse(values=VALUES, users=nobody, groups=lambda name: group(), everyone=list):
+    return vl.parse(values, users=users, groups=groups, everyone=everyone)
 
 
 def test_parse_reads_the_launcher_settings():
@@ -95,6 +95,14 @@ def test_parse_requires_reserved_uids_and_a_dedicated_group():
         ValueError, match="Only VM slot accounts may belong to engsys-vm: alice, bob"
     ):
         parse(groups=lambda name: group(["engsys-vm-slot1", "bob", "alice"]))
+    accounts = [
+        pwd.struct_passwd(("engsys-vm-slot2", "x", 50002, 990, "", "/", "/x")),
+        pwd.struct_passwd(("carol", "x", 1001, 1001, "", "/", "/x")),
+    ]
+    assert parse(everyone=lambda: accounts).gid == 990
+    accounts.append(pwd.struct_passwd(("dave", "x", 1002, 990, "", "/", "/x")))
+    with pytest.raises(ValueError, match="belong to engsys-vm: dave"):
+        parse(everyone=lambda: accounts)
 
     def missing(name):
         raise KeyError(name)
