@@ -76,7 +76,7 @@ The system-wide pressure figure also counts stalls inside a unit that reaches it
 - a Resume period allows one VM again;
 - an All clear period allows two.
 
-If High returns within `REPEAT_WINDOW_SEC` after a step up, the governor doubles the Resume and All clear hold times for that pool, up to `HOLD_MAX_SEC`. The hold times return to their configured values after a full repeat window passes without a step down.
+If the ladder steps down within `REPEAT_WINDOW_SEC` after a step up, the governor doubles the Resume and All clear hold times for that pool. Each hold stays at or below `HOLD_MAX_SEC`. The hold times return to their configured values after a full repeat window passes without a step down.
 
 When the governor cannot read a signal, it lowers every pool's limit to that pool's floor, keeps running work, and reports the error. The governor keeps each pool's limit and hold multiplier in a root-owned state file. On restart it resumes from that state, clamped to the pool's current floor and maximum, so a restart neither skips a backoff nor resets an escalated hold. With no state file, as on first install, a pool starts at its maximum.
 
@@ -89,6 +89,10 @@ A VM start needs all of the following:
 3. free space on the data mount covers the new VM's maximum disk, plus the growth still possible in running VMs' overlays, plus `ENGSYS_FREE_BYTES`.
 
 A VM's not-yet-used memory is its configured size minus the resident memory of its QEMU process.
+
+### Publishing limits
+
+The governor runs as `engsys-pressure.service`. After each sample it writes every pool's limit to `/run/engsys-pressure/limits.json`, for example `{"vm": 1}`. The admission code for each pool reads that file and applies its own running count. The governor counts running work itself, so it can tell when a pool has drained. For `vm`, it counts the active `engsys-vm-slot-*` units. A root-only state file under `/var/lib/engsys-pressure` keeps each pool's limit, multiplier, last steps, and step counters. [Install the governor](operations.md#install-the-pressure-governor)
 
 ### Adding host jobs later
 
@@ -138,6 +142,7 @@ Add these series to the metrics collector. Names ending in `_total` are counters
 | `engsys_pressure_state{pool,state}` | `1` for the current condition: `high`, `holding`, `resume`, `clear`, or `error` |
 | `engsys_pressure_steps_total{pool,direction}` | Ladder steps down and up |
 | `engsys_pressure_signal_error` | `1` while a signal cannot be read |
+| `engsys_pressure_memory_some_ratio{window}`, `engsys_pressure_swapin_pages_per_second{window}`, `engsys_pressure_memory_available_bytes` | The signals at the last sample, for calibration |
 | `engsys_vm_demand`, `engsys_vm_oldest_demand_timestamp_seconds` | Queued VM jobs and the oldest queue time |
 | `engsys_vm_starts_total{outcome}`, `engsys_vm_deferrals_total{reason}` | VM starts, and starts deferred by `limit`, `memory`, `disk`, or `signal` |
 | `engsys_vm_image_age_seconds` | Age of the base image in use |
@@ -157,7 +162,7 @@ During a long backoff, VM jobs stay queued and the pull request's checks stay pe
 
 ## Implementation sequence
 
-1. Build the governor and its metrics. Run it on the host in observe-only mode, with no pool attached, and use the results to calibrate the default thresholds against real workloads.
+1. Build the governor and its metrics. Run it on the host in observe-only mode, before any VM controller is installed, and use the results to calibrate the default thresholds against real workloads.
 2. Check that `/dev/kvm` works on the host, including nested virtualization when the host is itself a guest. Build and verify the base image. Start one VM by hand under the VM unit. Check boot, free page reporting, teardown, and the network policy from inside and outside the guest.
 3. Add the controller with just-in-time registration against a private test repository. Exercise cancellation, idle timeout, lifetime cap, controller restart, reconciliation, and a forced backoff.
 4. Shadow a public repository's pull request jobs on the VM pool next to their hosted runs. Compare outcomes and wall-clock time before you change any required check.
