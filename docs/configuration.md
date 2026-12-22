@@ -39,9 +39,41 @@ Set `ENGSYS_MEMORY_HIGH_BYTES`, `ENGSYS_MEMORY_MAX_BYTES`, and `ENGSYS_FREE_BYTE
 
 Set `ENGSYS_PRIVATE_LOOPBACK=true` on listeners whose jobs need isolated test servers. The default is `false`. This is a host setting for each registration. Apply it to each eligible listener in the pool before a workflow requires `engsys-loopback`. Each isolated command can use `127.0.0.1`, `::1`, and the non-loopback test address `198.18.0.1`. [Enable private loopback](installation.md#enable-private-loopback-for-tests)
 
+### VM runners and pressure
+
+These host settings apply when `ENGSYS_VM_ENABLED=true`, which is off by default. Set `ENGSYS_VM_LABEL` and `ENGSYS_VM_RUNNER_GROUP` as repository Actions variables too, because routing happens before a VM exists. The values below are starting defaults. Calibrate them with the governor's observe-only run. [VM runner contract](vm-runners.md)
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `ENGSYS_VM_ENABLED` | `false` | Install and run the VM controller. |
+| `ENGSYS_VM_UID_BASE`, `ENGSYS_VM_GROUP` | none | First of the `ENGSYS_VM_MAX` reserved UIDs, one per VM slot, that run QEMU, and the group of those UIDs that alone can open `/dev/kvm`. |
+| `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | none | Label and runner group for single-use VM runners. Use a pool label starting with `engsys-`, separate from the host pool's. |
+| `ENGSYS_VM_ORGANIZATION`, `ENGSYS_VM_REPOSITORIES` | none | Organization that registers the VM runners, and the comma-separated enrolled repositories in it whose queued VM jobs the controller serves. |
+| `ENGSYS_VM_MAX` | `2` | Most VMs running at once. This is also the `vm` pool's ladder maximum. |
+| `ENGSYS_VM_MEMORY_MIB`, `ENGSYS_VM_VCPUS`, `ENGSYS_VM_DISK_GIB` | `8192`, `4`, `40` | Fixed memory, virtual CPUs, and largest overlay for each VM. |
+| `ENGSYS_VM_HOST_RESERVE_MIB` | `6144` | Memory that must stay available to the host after a VM's full size is counted. |
+| `ENGSYS_VM_IMAGE`, `ENGSYS_VM_IMAGE_SHA256` | none | Base image path on the data mount and its expected checksum. |
+| `ENGSYS_VM_SUBNET`, `ENGSYS_VM_DNS_RESOLVERS` | none | Private IPv4 subnet for the isolated bridge and the resolvers that guests may query. |
+| `ENGSYS_VM_POLL_SEC`, `ENGSYS_VM_IDLE_MIN`, `ENGSYS_VM_MAX_LIFETIME_MIN` | `15`, `10`, `360` | Demand polling interval, how long a guest waits for a job, and the hard lifetime cap from boot. Set VM jobs' `timeout-minutes` below the cap minus the idle time. |
+| `ENGSYS_PRESSURE_POOLS` | `vm` | Pools under the governor. Add `host` only when host admission adopts it. |
+| `ENGSYS_PRESSURE_SAMPLE_SEC` | `5` | Signal sampling interval. |
+
+Each pool `<POOL>` in `ENGSYS_PRESSURE_POOLS` has its own ladder settings, named `ENGSYS_PRESSURE_<POOL>_<NAME>`. The defaults below are for `vm`. A `host` pool would need its own values.
+
+| `<NAME>` | Default | Purpose |
+| --- | --- | --- |
+| `FLOOR` | `0` | Lowest limit that the ladder can reach. |
+| `HIGH_PCT`, `HIGH_WINDOW` | `1.0`, `60` | Memory pressure `some` percentage, and the averaging window in seconds (10, 60, or 300), that counts as High. |
+| `LOW_AVAILABLE_MIB` | `6144` | Pressure counts as High only while `MemAvailable` is below this value. Swap-in counts regardless. At most total memory minus the full VM pool. |
+| `SWAPIN_PAGES_PER_SEC` | `256` | Swap-in rate that counts as High over the high window and blocks Resume and All clear over the calm window. |
+| `RESUME_PCT`, `CLEAR_PCT`, `CALM_WINDOW` | `0.5`, `0.1`, `300` | Pressure at or below which Resume and All clear apply, and their averaging window. |
+| `DOWN_HOLD_SEC`, `DRAIN_HOLD_SEC` | `60`, `300` | How long High must last before a step down, and how long to wait after the running count falls to the limit before the next step down. |
+| `RESUME_HOLD_SEC`, `CLEAR_HOLD_SEC` | `300`, `600` | How long Resume or All clear must last before each step up. |
+| `REPEAT_WINDOW_SEC`, `HOLD_MAX_SEC` | `1800`, `3600` | High within this window after a step up doubles the step-up holds, up to the cap. |
+
 ### Workflow routing
 
-Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access on that group alone. Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies the event is a push or manual dispatch, the branch is protected, and both the original and current actor are approved before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
+Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access only on that group and, when VM runners are enabled, on the separate [VM runner group](vm-runners.md#routing-for-a-public-repository). Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies the event is a push or manual dispatch, the branch is protected, and both the original and current actor are approved before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
 Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, dedicated label, and shard limits before routing any work. Set the mutation values as Actions variables for the pilot workflow. Every runner handles one job at a time, and concurrent jobs on different runners each get their own shard allocation. `Config template` separately checks the example. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 

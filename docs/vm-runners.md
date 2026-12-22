@@ -1,0 +1,163 @@
+# Single-use VM runners
+
+Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public pull requests are the main case. The pull request's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Trusted default-branch jobs keep using the persistent host listeners. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
+
+The host must expose hardware virtualization, `/dev/kvm`, to the host operating system. When the host is itself a guest, its hypervisor must allow nested virtualization. Some hypervisors require static memory for that. Size the host's memory for its normal workload plus the configured VM pool.
+
+VM runners register at organization level, because only an organization can have the dedicated runner group that keeps the VM pool apart from the host pool. Every repository in `ENGSYS_VM_REPOSITORIES` belongs to `ENGSYS_VM_ORGANIZATION`. A repository under a personal account cannot use the VM pool.
+
+## Job lifecycle
+
+1. **Demand.** A root-owned controller, `engsys-vm.service`, polls the GitHub API every `ENGSYS_VM_POLL_SEC` seconds for queued jobs in enrolled repositories that request the VM label. Unserved demand is the number of those queued jobs minus the VMs that are booting or waiting for a job. A job stays queued while its VM boots, so this prevents a second VM for the same job. The controller serves the oldest demand first across repositories.
+2. **Admission.** The controller starts a VM only when the [pressure governor](#pressure-governor) allows one more VM in the `vm` pool and the [memory and disk checks](#admission-checks) pass. Otherwise the job stays queued in GitHub. Time spent queued does not count against the job's `timeout-minutes`. GitHub fails a job that stays queued for 24 hours.
+3. **Registration.** The controller asks GitHub for an organization just-in-time runner configuration in `ENGSYS_VM_RUNNER_GROUP` with the VM label. It uses the registrar App described in [Decision 2](architecture.md#decision-2--protect-the-host-and-control-what-can-queue), with the organization `Self-hosted runners: write` permission. A just-in-time runner accepts one job and then GitHub removes it. The App key stays with the controller and never enters the guest. [Just-in-time runners](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-an-organization)
+4. **Boot.** The controller creates a copy-on-write overlay of the verified base image and a per-VM seed disk with the runner configuration and network settings. It then starts QEMU with KVM in a transient systemd unit under the VM slot's own unprivileged UID, `ENGSYS_VM_UID_BASE` plus the slot number. The controller makes the overlay and seed disk readable only by that UID. A guest that escaped into its QEMU process therefore cannot reach another VM's process, disk, or runner configuration. Only the slot UIDs belong to `ENGSYS_VM_GROUP`, the group that can open `/dev/kvm`. Runner accounts and job processes on the host cannot. Before reusing a slot, the controller checks that its UID owns no process and no file outside the slot's directory. QEMU runs with its seccomp sandbox enabled. The unit sets `PrivateTmp=yes` and `RemoveIPC=yes`, and uses the [host service hardening](technical-design.md#host-service-hardening) settings that QEMU tolerates.
+5. **Run.** The guest starts the runner with its single-use configuration. GitHub assigns a matching queued job. That might be a different job from the one that triggered the start, which is harmless because each job runs on a fresh guest. Inside the guest, the job has root and a container engine, as on a GitHub-hosted runner.
+6. **Teardown.** When the runner exits, the guest powers off. The controller stops the unit, deletes the overlay and seed disk, and frees the slot. It also tears down a VM when any of these is true:
+   - the guest has received no job within `ENGSYS_VM_IDLE_MIN` minutes, for example because the job was cancelled first;
+   - the VM reaches `ENGSYS_VM_MAX_LIFETIME_MIN`;
+   - the operator stops the pool;
+   - the VM fails to start or boot.
+
+   If the runner registration remains, the controller deletes it through the API. The lifetime cap counts from boot and stops a running job, so a VM workflow sets `timeout-minutes` below `ENGSYS_VM_MAX_LIFETIME_MIN` minus `ENGSYS_VM_IDLE_MIN`. Then GitHub ends a stuck job before the cap does.
+7. **Reconcile.** On start and on a timer, the controller removes:
+   - VM registrations in GitHub that have no running VM;
+   - overlays and seed disks that have no unit;
+   - units that have no record in its state.
+
+The controller never reads job output from a guest disk. Job logs and results go to GitHub through the runner's own connection. A VM job's results carry the same trust as a job on a GitHub-hosted runner: the pull request's code produced them.
+
+## Base image
+
+Build the base image from a checksum-verified cloud image, the pinned and checksum-verified Actions runner, and the toolchains that adopting workflows need, including a container engine. Record the image's SHA-256 in `ENGSYS_VM_IMAGE_SHA256`. The controller verifies it before each start and refuses to start a VM from an image that does not match. Rebuild on a schedule and after security advisories. Keep the previous image so that you can roll back. The image contains no credentials. The guest accepts no inbound connections.
+
+Each VM gets `ENGSYS_VM_MEMORY_MIB` of fixed memory, `ENGSYS_VM_VCPUS` virtual CPUs, and an overlay that can grow to `ENGSYS_VM_DISK_GIB`. Enable virtio-balloon free page reporting so the guest returns freed pages to the host while the job runs. Set `CPUWeight=` on the VM units so that host services and host runner jobs keep their share under contention. [virtio-balloon free page reporting](https://docs.kernel.org/mm/free_page_reporting.html)
+
+## Network
+
+Each VM connects through its own tap device to an isolated bridge, with port isolation between VMs. The bridge has an operator-chosen private IPv4 subnet, `ENGSYS_VM_SUBNET`. It must not overlap any route on the host or any `ENGSYS_PRIVATE_NETWORKS` range. The seed disk assigns each guest a static address, so the host runs no DHCP service for the bridge. The host masquerades guest traffic. A dedicated nftables table applies these rules:
+
+- **Input:** drop every packet from the bridge to the host.
+- **Forward:** allow TCP 80 and 443 to public destinations, and DNS over UDP and TCP port 53 only to `ENGSYS_VM_DNS_RESOLVERS`. Drop everything else. This includes the host's addresses, loopback, link-local, private, and `ENGSYS_PRIVATE_NETWORKS` ranges, other guests, and IPv6. Use the same non-public address set that the host runner policy uses.
+- **Order:** a packet must pass every forward base chain on the host. The host needs IPv4 forwarding enabled. When a container engine installs a default-drop forward chain, the installer adds the bridge's accept to the chain the engine reserves for operator rules, such as Docker's `DOCKER-USER`, because the engine rewrites its own chains when it restarts. The VM policy unit loads the table before the controller starts. The watch timer checks the table, the operator-rule accept, and IPv4 forwarding, and stops new VM starts on drift. The installer verifies allowed and denied destinations from a test guest.
+
+Guests reach GitHub, package registries, and container registries through this path. They cannot reach host services, the management network, or the persistent runners.
+
+## Pressure governor
+
+The governor decides how many units of work each named pool may run. Only the `vm` pool is enabled now, through `ENGSYS_PRESSURE_POOLS=vm`. Host runner jobs keep their own memory limits and the static `ENGSYS_RUNNER_SLOTS` queue. Because the signals cover the whole host, VMs yield to pressure from any source, including host jobs.
+
+### Signals
+
+Every `ENGSYS_PRESSURE_SAMPLE_SEC` seconds, the governor reads:
+
+- **Memory pressure:** `some` from `/proc/pressure/memory`. This is the share of time in which at least one task waited for memory, averaged over the kernel's 10-, 60-, and 300-second windows.
+- **Swap-in rate:** the change in `pswpin` from `/proc/vmstat`, averaged over the pool's high window.
+- **Available memory:** `MemAvailable` from `/proc/meminfo`.
+
+[Pressure stall information](https://docs.kernel.org/accounting/psi.html)
+
+### Ladder
+
+Each pool has a current limit. It ranges from the pool's floor, `ENGSYS_PRESSURE_<POOL>_FLOOR`, to the pool's maximum. The maximum for `vm` is `ENGSYS_VM_MAX`.
+
+| Condition | Test | Effect |
+| --- | --- | --- |
+| High | The swap-in rate over `HIGH_WINDOW` is at least `SWAPIN_PAGES_PER_SEC`, or `some` over `HIGH_WINDOW` is at least `HIGH_PCT` while `MemAvailable` is below `LOW_AVAILABLE_MIB` | After High holds for `DOWN_HOLD_SEC`, lower the limit by one. Step down again only after the running count has fallen to the limit and `DRAIN_HOLD_SEC` has passed since then. |
+| Resume | `some` over `CALM_WINDOW` is at most `RESUME_PCT`, and the swap-in rate over `CALM_WINDOW` is below its threshold | After Resume holds for `RESUME_HOLD_SEC`, raise the limit by one, up to one below the maximum. |
+| All clear | `some` over `CALM_WINDOW` is at most `CLEAR_PCT`, and the swap-in rate over `CALM_WINDOW` is below its threshold | After All clear holds for `CLEAR_HOLD_SEC`, raise the limit to the maximum. This takes one step at a time and restarts the hold after each step. |
+
+Every name in the table is the pool's setting `ENGSYS_PRESSURE_<POOL>_<NAME>`. When none of the three conditions holds, the pool is Holding: the limit stays where it is and any hold timer restarts.
+
+The system-wide pressure figure also counts stalls inside a unit that reaches its own memory limit, such as one host job at its `MemoryHigh`. The `MemAvailable` test keeps such a stall from shrinking the VM pool while the host still has memory to spare. Running VMs' resident memory already lowers `MemAvailable`, so set `LOW_AVAILABLE_MIB` no higher than total memory minus the full VM pool. The controller enforces that. Swap-in always counts, because it shows that the host as a whole is short of memory. A lower limit never stops running work. When the running count is above the limit, the pool starts nothing new until enough jobs finish. With a maximum of two VMs:
+
+- pressure stops one VM slot after its job finishes;
+- continued pressure stops the second;
+- a Resume period allows one VM again;
+- an All clear period allows two.
+
+If High returns within `REPEAT_WINDOW_SEC` after a step up, the governor doubles the Resume and All clear hold times for that pool, up to `HOLD_MAX_SEC`. The hold times return to their configured values after a full repeat window passes without a step down.
+
+When the governor cannot read a signal, it lowers every pool's limit to that pool's floor, keeps running work, and reports the error. The governor keeps each pool's limit and hold multiplier in a root-owned state file. On restart it resumes from that state, clamped to the pool's current floor and maximum, so a restart neither skips a backoff nor resets an escalated hold. With no state file, as on first install, a pool starts at its maximum.
+
+### Admission checks
+
+A VM start needs all of the following:
+
+1. the `vm` pool's running count is below its current limit;
+2. `MemAvailable` covers the new VM's memory, plus the not-yet-used memory of running VMs, plus `ENGSYS_VM_HOST_RESERVE_MIB`;
+3. free space on the data mount covers the new VM's maximum disk, plus the growth still possible in running VMs' overlays, plus `ENGSYS_FREE_BYTES`.
+
+A VM's not-yet-used memory is its configured size minus the resident memory of its QEMU process.
+
+### Adding host jobs later
+
+The governor offers one check to its callers, "may pool P start one more unit?", plus start and finish notices. Each pool has its own ladder settings and state. The signal sampling is shared. To add host jobs later:
+
+1. add `host` to `ENGSYS_PRESSURE_POOLS`;
+2. set the `ENGSYS_PRESSURE_HOST_*` settings, with a floor of at least one so host work cannot stop entirely;
+3. have the host admission broker ask the governor before it grants a slot, with `ENGSYS_RUNNER_SLOTS` as the pool's maximum.
+
+A host job waits inside its job-start hook, so a long backoff counts against that job's `timeout-minutes`. Choose the host pool's hold times with that in mind.
+
+## Configuration and reload
+
+All limits, thresholds, windows, and hold times come from [deployment configuration](configuration.md#vm-runners-and-pressure). None are built in. The controller validates them on start and on `systemctl reload`. Validation requires:
+
+- `CLEAR_PCT < RESUME_PCT < HIGH_PCT`;
+- `0 ≤ FLOOR ≤` the pool's maximum;
+- every hold time is positive and no greater than `HOLD_MAX_SEC`;
+- `HIGH_WINDOW` and `CALM_WINDOW` are each 10, 60, or 300;
+- `LOW_AVAILABLE_MIB` is at most total memory minus `ENGSYS_VM_MAX` × `ENGSYS_VM_MEMORY_MIB`;
+- `ENGSYS_VM_MAX` × `ENGSYS_VM_MEMORY_MIB` + `ENGSYS_VM_HOST_RESERVE_MIB` fits within the host's total memory;
+- `ENGSYS_VM_SUBNET` does not overlap a host route or a private range;
+- the slot UIDs from `ENGSYS_VM_UID_BASE` to `ENGSYS_VM_UID_BASE` + `ENGSYS_VM_MAX` − 1 are reserved for VM slots and used by no other account.
+
+The controller warns, without rejecting the settings, when the VM total plus `ENGSYS_RUNNER_SLOTS` × `ENGSYS_MEMORY_MAX_BYTES` exceeds total memory. The installer refuses to enable VMs when `/dev/kvm` is missing.
+
+A reload with invalid settings keeps the last valid settings and reports the error. A valid reload applies to the next start decision and leaves running VMs alone. If a reload lowers a pool's maximum below its current limit, the limit drops to the new maximum. Raising the maximum lets the ladder climb with its normal holds.
+
+## Routing for a public repository
+
+| Job | Runner |
+| --- | --- |
+| Pull request jobs on Linux | VM pool label |
+| Default-branch jobs on Linux | Persistent host pool. Run parallel mutation shards under [private loopback](installation.md#enable-private-loopback-for-tests). |
+| Jobs that need root or a container engine, on any event | VM pool label |
+| Windows and macOS jobs | GitHub-hosted runners |
+
+Give the VM pool its own organization runner group. Allow public repositories on it, select only the enrolled repositories, and allow all of their workflows. The VM is the boundary, and pull request runs use `refs/pull/N/merge` refs that a default-branch workflow restriction would not match. The host pool's group stays restricted to the reviewed workflow on the protected default branch. A pull request that changes its `runs-on` to the host label therefore cannot get a host runner. Set the fork-approval policy on public repositories to **Require approval for all external contributors**, so that the VM pool does not run fork code before a maintainer approves it. An approved run starts on the VM pool with no further check, so approve only after reading the pull request's workflow and build changes. [Fork workflow approval](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks)
+
+## Metrics
+
+Add these series to the metrics collector. Names ending in `_total` are counters. The rest are gauges. The `pool` label takes configured pool names only.
+
+| Metric | Meaning |
+| --- | --- |
+| `engsys_pressure_limit{pool}`, `engsys_pressure_max{pool}`, `engsys_pressure_running{pool}` | The ladder's current limit, its configured maximum, and the running count |
+| `engsys_pressure_state{pool,state}` | `1` for the current condition: `high`, `holding`, `resume`, `clear`, or `error` |
+| `engsys_pressure_steps_total{pool,direction}` | Ladder steps down and up |
+| `engsys_pressure_signal_error` | `1` while a signal cannot be read |
+| `engsys_vm_demand`, `engsys_vm_oldest_demand_timestamp_seconds` | Queued VM jobs and the oldest queue time |
+| `engsys_vm_starts_total{outcome}`, `engsys_vm_deferrals_total{reason}` | VM starts, and starts deferred by `limit`, `memory`, `disk`, or `signal` |
+| `engsys_vm_image_age_seconds` | Age of the base image in use |
+
+Alert on:
+
+- VM demand older than the operator's recovery window;
+- a pool limit held at its floor for longer than `HOLD_MAX_SEC`;
+- signal errors;
+- a stale image.
+
+Bound the guest console logs and the controller journal as described in [Rotate all logs](operations.md#rotate-all-logs).
+
+## Open question · hosted fallback during long backoff
+
+During a long backoff, VM jobs stay queued and the pull request's checks stay pending. They fail only at GitHub's 24-hour queue limit. For the first release, the operator can route the VM label to GitHub-hosted runners by changing the repository's routing variable. Decide later whether the hosted routing job should fall back on its own, for example when the oldest VM demand passes a configured age. That would need a status signal that the routing job can read without access to the host.
+
+## Implementation sequence
+
+1. Build the governor and its metrics. Run it on the host in observe-only mode, with no pool attached, and use the results to calibrate the default thresholds against real workloads.
+2. Check that `/dev/kvm` works on the host, including nested virtualization when the host is itself a guest. Build and verify the base image. Start one VM by hand under the VM unit. Check boot, free page reporting, teardown, and the network policy from inside and outside the guest.
+3. Add the controller with just-in-time registration against a private test repository. Exercise cancellation, idle timeout, lifetime cap, controller restart, reconciliation, and a forced backoff.
+4. Shadow a public repository's pull request jobs on the VM pool next to their hosted runs. Compare outcomes and wall-clock time before you change any required check.
