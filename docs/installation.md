@@ -1,6 +1,6 @@
 # Install the host runner
 
-The pilot runs on an existing Ubuntu host. Use a repository-scoped registration for an approved private repository or a dedicated organization runner group for an approved public pilot. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. Install `libarchive-tools` on Ubuntu 26.04.
+The pilot runs on an existing Ubuntu host. Use a repository-scoped registration for an approved private repository. Public repositories use the [VM runner pool](vm-runners.md), which costs more for each job but gives each one its own kernel. A public repository can also run default-branch jobs on a host listener in a dedicated organization runner group. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. Install `libarchive-tools` on Ubuntu 26.04.
 
 On Ubuntu 26.04, the installer puts `bsdtar` first on the executable search path used by the listener and its jobs. Systemd's `RestrictSUIDSGID` blocks `openat2`, which Ubuntu 26.04's GNU tar uses to extract nested files. Use options supported by `bsdtar` when a job uses `tar` on that release. The sandbox probe extracts a nested archive with the runner's search path and checks that the pinned runner and scanner start. [systemd documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RestrictSUIDSGID=)
 
@@ -22,6 +22,8 @@ sudo ln -sT /usr/bin/bsdtar /etc/engsys/runners/example-org/tar
 ```
 
 ## Enroll a public repository through an organization group
+
+Prefer the [VM runner pool](vm-runners.md) for public repositories. Use a host listener only for default-branch jobs, when the VM overhead matters more than a separate kernel.
 
 Create a dedicated organization runner group. Select just the enrolled repository and allow public access on that group. Restrict workflows to `OWNER/REPO/.github/workflows/pilot-ci.yml@refs/heads/DEFAULT-BRANCH` and verify the default branch is protected. Keep pull request workflows on GitHub-hosted runners or, when enabled, on the separate [VM runner pool](vm-runners.md#routing-for-a-public-repository). [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 

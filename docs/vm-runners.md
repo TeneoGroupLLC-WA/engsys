@@ -1,6 +1,6 @@
 # Single-use VM runners
 
-Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public pull requests are the main case. Jobs that need kernel interfaces the host sandbox blocks, such as listing network interfaces over netlink, also run here. VM runners register only to an organization, so a repository outside an organization runs those jobs on GitHub-hosted runners. The pull request's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Trusted default-branch jobs keep using the persistent host listeners. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
+Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public repositories are the main case: their Linux jobs run here, and private repositories keep using persistent host listeners, which have less overhead. Jobs that need kernel interfaces the host sandbox blocks, such as listing network interfaces over netlink, also run here. VM runners register only to an organization, so a repository outside an organization runs those jobs on GitHub-hosted runners. The pull request's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
 
 The host must expose hardware virtualization, `/dev/kvm`, to the host operating system. When the host is itself a guest, its hypervisor must allow nested virtualization. Some hypervisors require static memory for that. Size the host's memory for its normal workload plus the configured VM pool.
 
@@ -127,13 +127,10 @@ A reload with invalid settings keeps the last valid settings and reports the err
 
 | Job | Runner |
 | --- | --- |
-| Pull request jobs on Linux | VM pool label |
-| Default-branch jobs on Linux | Persistent host pool. Run parallel mutation shards under [private loopback](installation.md#enable-private-loopback-for-tests). |
-| Jobs that need root or a container engine, on any event | VM pool label |
-| Jobs that list interfaces through netlink, on any event | VM pool label |
+| Linux jobs, on any event | VM pool label |
 | Windows and macOS jobs | GitHub-hosted runners |
 
-A repository can also send all of its Linux jobs to the VM pool, default-branch jobs included. It then needs no persistent host listener, and every Linux job gets its own kernel.
+A public repository can keep its default-branch Linux jobs on a persistent host listener when the VM overhead matters more than a separate kernel. That listener needs the [organization group restrictions](installation.md#enroll-a-public-repository-through-an-organization-group). Its jobs cannot use root, a container engine, or netlink, so those jobs still go to the VM pool. Run parallel mutation shards there under [private loopback](installation.md#enable-private-loopback-for-tests).
 
 Give the VM pool its own organization runner group. Allow public repositories on it, select only the enrolled repositories, and allow all of their workflows. The VM is the boundary, and pull request runs use `refs/pull/N/merge` refs that a default-branch workflow restriction would not match. The host pool's group stays restricted to the reviewed workflow on the protected default branch. A pull request that changes its `runs-on` to the host label therefore cannot get a host runner. Set the fork-approval policy on public repositories to **Require approval for all external contributors**, so that the VM pool does not run fork code before a maintainer approves it. An approved run starts on the VM pool with no further check, so approve only after reading the pull request's workflow and build changes. [Fork workflow approval](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks)
 
