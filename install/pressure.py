@@ -436,7 +436,7 @@ def running_vms() -> int:
 RUNNING: dict[str, Callable[[], int]] = {"vm": running_vms}
 
 
-def write_atomic(path: Path, content: str, mode: int = 0o644) -> None:
+def write_atomic(path: Path, content: str, mode: int = 0o644, *, durable: bool = False) -> None:
     with NamedTemporaryFile(
         mode="w", encoding="utf-8", prefix=".engsys-", dir=path.parent, delete=False
     ) as temporary:
@@ -445,10 +445,13 @@ def write_atomic(path: Path, content: str, mode: int = 0o644) -> None:
             temporary.write(content)
             temporary.flush()
             os.fchmod(temporary.fileno(), mode)
-            os.fsync(temporary.fileno())
+            if durable:
+                os.fsync(temporary.fileno())
             staging.replace(path)
         finally:
             staging.unlink(missing_ok=True)
+    if not durable:
+        return
     folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(folder)
@@ -630,9 +633,10 @@ def run(
     settings = parse(read_env(settings_path), total)
     try:
         governor = Governor.start(settings, load_state(STATE), clock())
-    except (ValueError, UnicodeError) as error:
+    except (OSError, ValueError) as error:
         print(f"engsys pressure: starting every pool at its floor: {error}", file=sys.stderr)
         governor = Governor.at_floor(settings)
+    saved = ""
     count = 0
     while cycles is None or count < cycles:
         count += 1
@@ -647,7 +651,12 @@ def run(
         running = {name: count_running(name) for name in governor.pools}
         healthy = governor.tick(partial(read_sample, proc, now), running, now)
         stamp = wall()
-        write_atomic(STATE, snapshot(governor.pools) + "\n", 0o600)
+        # Only the state needs to survive a power cut. Write it when it changes, so a
+        # slow disk under memory pressure cannot stall each sample.
+        state = snapshot(governor.pools) + "\n"
+        if state != saved:
+            write_atomic(STATE, state, 0o600, durable=True)
+            saved = state
         write_atomic(LIMITS, governor.limits(stamp) + "\n")
         write_atomic(
             metrics_path,

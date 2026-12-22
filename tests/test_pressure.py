@@ -730,4 +730,38 @@ def test_write_atomic_syncs_file_and_directory(tmp_path, monkeypatch):
     real = pressure.os.fsync
     monkeypatch.setattr(pressure.os, "fsync", lambda fd: synced.append(fd) or real(fd))
     pressure.write_atomic(tmp_path / "f", "x")
+    assert synced == []
+    pressure.write_atomic(tmp_path / "f", "y", durable=True)
     assert len(synced) == 2
+    assert (tmp_path / "f").read_text() == "y"
+
+
+def test_run_writes_state_only_when_it_changes(host, monkeypatch):
+    folder, settings, _ = host
+    monkeypatch.setitem(pressure.RUNNING, "vm", Mock(return_value=0))
+    writes = []
+    real = pressure.write_atomic
+    monkeypatch.setattr(
+        pressure,
+        "write_atomic",
+        lambda path, content, mode=0o644, **kw: (
+            writes.append((path.name, kw)) or real(path, content, mode, **kw)
+        ),
+    )
+    clock = iter((0.0, 1.0, 2.0, 3.0))
+    root = proc_tree(folder, some=(0.0, 0.9, 0.9))
+    pressure.run(
+        settings, folder / "m.prom", proc=root, clock=lambda: next(clock), sleep=Mock(), cycles=3
+    )
+    assert writes.count(("state.json", {"durable": True})) == 1
+    assert writes.count(("limits.json", {})) == 3
+
+
+def test_run_starts_at_the_floor_when_state_cannot_be_read(host, monkeypatch, capsys):
+    folder, settings, _ = host
+    monkeypatch.setitem(pressure.RUNNING, "vm", Mock(return_value=0))
+    monkeypatch.setattr(pressure, "load_state", Mock(side_effect=PermissionError("denied")))
+    root = proc_tree(folder, some=(0.0, 0.9, 0.9))
+    pressure.run(settings, folder / "m.prom", proc=root, clock=lambda: 1.0, sleep=Mock(), cycles=1)
+    assert json.loads((folder / "limits.json").read_text())["limits"] == {"vm": 0}
+    assert "starting every pool at its floor: denied" in capsys.readouterr().err
