@@ -14,9 +14,11 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 SEED = Path("/dev/vdb")
 NET = Path("/sys/class/net")
@@ -29,6 +31,9 @@ RESIZE2FS = "/usr/sbin/resize2fs"
 SYSTEMCTL = "/usr/bin/systemctl"
 RUNUSER = "/usr/sbin/runuser"
 CONTAINER_UNITS = ("containerd.service", "docker.service")
+TIMEOUT = "/usr/bin/timeout"
+ENGINE_START_SEC = 300
+DEVICE_WAIT_SEC = 60
 NAME = re.compile(r"engsys-vm-[a-z0-9-]{1,12}_[0-9]{1,2}-[0-9a-f]{1,32}")
 MAC = re.compile(r"52:54:00:e5:00:[0-9a-f]{2}")
 LIMIT = 1 << 20
@@ -81,6 +86,16 @@ def read_seed(path: Path = SEED) -> Seed:
     return Seed(name, config, address, gateway, resolvers, mac)
 
 
+def wait(ready: Callable[[], object], sleep: Callable[[float], None]) -> object:
+    """Retry a device lookup for up to a minute: udev may add the device late."""
+    for _ in range(DEVICE_WAIT_SEC - 1):
+        try:
+            return ready()
+        except (OSError, SeedError):
+            sleep(1)
+    return ready()
+
+
 def interface(mac: str, net: Path = NET) -> str:
     """The name of the network interface with the seed's MAC address."""
     for item in sorted(net.iterdir()):
@@ -101,8 +116,7 @@ def require(run: Runner, *args: str) -> None:
         raise SeedError(f"{' '.join(args)} failed.")
 
 
-def configure(seed: Seed, run: Runner, net: Path = NET, resolv: Path = RESOLV) -> None:
-    device = interface(seed.mac, net)
+def configure(seed: Seed, run: Runner, device: str, resolv: Path = RESOLV) -> None:
     require(run, IP, "address", "flush", "dev", device)
     require(run, IP, "address", "add", str(seed.address), "dev", device)
     require(run, IP, "link", "set", "dev", device, "up")
@@ -124,15 +138,18 @@ def main(
     seed_path: Path = SEED,
     net: Path = NET,
     resolv: Path = RESOLV,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     del argv
     status = 1
     try:
-        seed = read_seed(seed_path)
+        seed = cast(Seed, wait(lambda: read_seed(seed_path), sleep))
+        device = cast(str, wait(lambda: interface(seed.mac, net), sleep))
         grow(run)
-        configure(seed, run, net, resolv)
+        configure(seed, run, device, resolv)
         # Start the container engine only now, so it sees the guest's address and resolvers.
-        require(run, SYSTEMCTL, "start", *CONTAINER_UNITS)
+        # Bound the wait: a stalled engine must not keep the guest from powering off.
+        require(run, TIMEOUT, str(ENGINE_START_SEC), SYSTEMCTL, "start", *CONTAINER_UNITS)
         print(f"Starting runner {seed.name}.", flush=True)
         status = run(
             (

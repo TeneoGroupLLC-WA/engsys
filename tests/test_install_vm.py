@@ -348,9 +348,16 @@ def test_create_identities_adds_the_group_and_missing_accounts(accounts, monkeyp
 def test_disable_stops_both_units_and_unloads_the_network(monkeypatch, commands, tmp_path):
     monkeypatch.setattr(installer, "PROGRAM", tmp_path / "engsys-vm.pyz")
     monkeypatch.setattr(installer, "SYSTEMD", tmp_path)
+    active = []
+    monkeypatch.setattr(installer, "controller_active", lambda: bool(active))
     installer.disable()
     # A host without the units only checks that no VM runs.
     assert [call[1] for call in commands] == ["list-units"]
+    commands.clear()
+    # A controller still running without its unit file is stopped anyway.
+    active.append(True)
+    installer.disable()
+    assert commands[0] == ("systemctl", "stop", "engsys-vm.service")
     commands.clear()
     (tmp_path / "engsys-vm.service").write_text("")
     (tmp_path / "engsys-vm-network.service").write_text("")
@@ -486,7 +493,7 @@ def test_install_publishes_files_and_starts_the_controller(host):
         (
             "journal",
             "engsys-vm",
-            "[Journal]\nSystemMaxUse=62914560\nRuntimeMaxUse=62914560\nMaxRetentionSec=7day\n",
+            "[Journal]\nSystemMaxUse=62914560\nRuntimeMaxUse=62914560\nMaxRetentionSec=7day\nMaxFileSec=1day\n",
         ),
         ("udevadm", "control", "--reload"),
         ("udevadm", "trigger", "--sysname-match=kvm", "--settle"),
@@ -690,6 +697,14 @@ def test_check_include_ignores_commented_flushes():
     installer.check_include(f"{vm_network.HOST_INCLUDE}\n# flush ruleset\n")
 
 
+def test_nft_commands_end_a_comment_at_its_newline_even_after_a_backslash():
+    text = f"{vm_network.HOST_INCLUDE}\n# note \\\nflush ruleset\n"
+    assert installer.nft_commands(text) == [vm_network.HOST_INCLUDE, "flush ruleset"]
+    with pytest.raises(installer.InstallError, match="after any flush ruleset"):
+        installer.check_include(text)
+    assert installer.nft_commands("flush \\\nruleset\n") == ["flush ruleset"]
+
+
 def test_journal_retention_follows_the_deployment_log_settings():
     assert (
         installer.journal_retention(
@@ -700,6 +715,7 @@ def test_journal_retention_follows_the_deployment_log_settings():
             }
         )
         == "[Journal]\nSystemMaxUse=3000\nRuntimeMaxUse=3000\nMaxRetentionSec=30day\n"
+        "MaxFileSec=1day\n"
     )
     for key, value in (
         ("ENGSYS_LOG_RETENTION_DAYS", "0"),

@@ -167,7 +167,7 @@ def test_apply_publishes_and_reloads_only_an_unchanged_running_governor(
     namespace, retention, _ = JOURNALS.call_args.args
     assert namespace == "engsys-pressure"
     assert retention == (
-        "[Journal]\nSystemMaxUse=62914560\nRuntimeMaxUse=62914560\nMaxRetentionSec=7day\n"
+        "[Journal]\nSystemMaxUse=62914560\nRuntimeMaxUse=62914560\nMaxRetentionSec=7day\nMaxFileSec=1day\n"
     )
     assert "\nLogNamespace=engsys-pressure\n" in installer.unit(exporter)
 

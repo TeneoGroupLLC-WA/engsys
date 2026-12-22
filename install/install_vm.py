@@ -233,7 +233,7 @@ def nft_commands(text: str) -> list[str]:
     current: list[str] = []
     quoted = False
     depth = start = 0
-    joined = re.sub(r"\\\n", " ", text)
+    joined = text
     index = 0
     while index < len(joined):
         char = joined[index]
@@ -241,6 +241,11 @@ def nft_commands(text: str) -> list[str]:
             quoted = not quoted
         elif char in "{}" and not quoted:
             depth += 1 if char == "{" else -1
+        elif char == "\\" and joined[index + 1 : index + 2] == "\n" and not quoted:
+            # A continued line. Checked after comments are skipped, as nftables reads it.
+            current.append(" ")
+            index += 2
+            continue
         elif char == "#" and not quoted:
             end = joined.find("\n", index)
             index = len(joined) if end < 0 else end
@@ -384,6 +389,9 @@ def disable() -> None:
     # On a host where the units were never installed, there is nothing to stop.
     if (SYSTEMD / CONTROLLER_UNIT).exists():
         command("systemctl", "disable", "--now", CONTROLLER_UNIT, sudo=True)
+    elif controller_active():
+        # The unit file is gone but the controller still runs: stop it anyway.
+        command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
     require_slots_stopped()
     if (SYSTEMD / NETWORK_UNIT).exists():
         command("systemctl", "disable", "--now", NETWORK_UNIT, sudo=True)

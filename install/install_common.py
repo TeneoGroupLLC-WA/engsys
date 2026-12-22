@@ -60,7 +60,12 @@ def journal_retention(values: dict[str, str]) -> str:
     size = number("ENGSYS_LOG_MAX_BYTES", r"[1-9][0-9]{0,9}", "10485760") * (
         number("ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?", "5") + 1
     )
-    return f"[Journal]\nSystemMaxUse={size}\nRuntimeMaxUse={size}\nMaxRetentionSec={days}day\n"
+    # Rotate daily, so retention can remove old entries even from a quiet journal: vacuuming
+    # skips the file being written.
+    return (
+        f"[Journal]\nSystemMaxUse={size}\nRuntimeMaxUse={size}\nMaxRetentionSec={days}day\n"
+        "MaxFileSec=1day\n"
+    )
 
 
 def journal_config(namespace: str) -> Path:

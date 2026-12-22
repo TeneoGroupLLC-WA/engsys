@@ -11,6 +11,7 @@ from tests.test_vm_network import VALUES
 
 NAME = "engsys-vm-host-a_3-0a1b2c3d"
 NETWORK = vm_network.parse(VALUES)
+NAPS = []
 
 
 def write_seed(tmp_path, name=NAME, config="Q09ORklH", network=None):
@@ -123,11 +124,10 @@ class Calls:
 
 
 def test_configure_sets_the_address_route_and_resolvers(tmp_path):
-    net = make_net(tmp_path, {"ens3": "52:54:00:e5:00:03"})
     resolv = tmp_path / "resolv.conf"
     resolv.symlink_to(tmp_path / "stub")
     run = Calls()
-    guest.configure(guest.read_seed(write_seed(tmp_path)), run, net, resolv)
+    guest.configure(guest.read_seed(write_seed(tmp_path)), run, "ens3", resolv)
     assert run.calls == [
         (guest.IP, "address", "flush", "dev", "ens3"),
         (guest.IP, "address", "add", "10.231.0.5/24", "dev", "ens3"),
@@ -139,7 +139,7 @@ def test_configure_sets_the_address_route_and_resolvers(tmp_path):
     )
     failing = Calls({(guest.IP, "address", "add"): 2})
     with pytest.raises(guest.SeedError, match="address add 10.231.0.5/24 dev ens3 failed"):
-        guest.configure(guest.read_seed(write_seed(tmp_path)), failing, net, resolv)
+        guest.configure(guest.read_seed(write_seed(tmp_path)), failing, "ens3", resolv)
 
 
 def test_grow_resizes_only_after_growpart_succeeds_or_has_nothing_to_do():
@@ -153,7 +153,9 @@ def test_grow_resizes_only_after_growpart_succeeds_or_has_nothing_to_do():
 def test_main_runs_the_runner_once_then_powers_off(tmp_path, capsys):
     net = make_net(tmp_path, {"ens3": "52:54:00:e5:00:03"})
     run = Calls({(guest.RUNUSER,): 7})
-    status = guest.main([], run, write_seed(tmp_path), net, tmp_path / "resolv.conf")
+    status = guest.main(
+        [], run, write_seed(tmp_path), net, tmp_path / "resolv.conf", sleep=NAPS.append
+    )
     assert status == 7
     assert (
         guest.RUNUSER,
@@ -165,7 +167,16 @@ def test_main_runs_the_runner_once_then_powers_off(tmp_path, capsys):
         "Q09ORklH",
     ) in run.calls
     assert run.calls[-1] == (guest.SYSTEMCTL, "poweroff", "--no-block")
-    engine = run.calls.index((guest.SYSTEMCTL, "start", "containerd.service", "docker.service"))
+    engine = run.calls.index(
+        (
+            guest.TIMEOUT,
+            "300",
+            guest.SYSTEMCTL,
+            "start",
+            "containerd.service",
+            "docker.service",
+        )
+    )
     route = next(i for i, call in enumerate(run.calls) if call[1:3] == ("route", "replace"))
     assert route < engine < next(i for i, c in enumerate(run.calls) if c[0] == guest.RUNUSER)
     out = capsys.readouterr().out
@@ -175,18 +186,62 @@ def test_main_runs_the_runner_once_then_powers_off(tmp_path, capsys):
 
 def test_main_powers_off_when_setup_fails(tmp_path, capsys):
     run = Calls()
-    assert guest.main([], run, tmp_path / "missing", tmp_path, tmp_path / "resolv") == 1
+    naps = []
+    assert (
+        guest.main([], run, tmp_path / "missing", tmp_path, tmp_path / "resolv", naps.append) == 1
+    )
+    assert naps == [1] * 59
     assert run.calls == [(guest.SYSTEMCTL, "poweroff", "--no-block")]
     assert "Guest setup failed" in capsys.readouterr().err
     (tmp_path / "junk").write_bytes(b"not a tar" * 100)
     run = Calls()
-    assert guest.main([], run, tmp_path / "junk", tmp_path, tmp_path / "resolv") == 1
+    assert guest.main([], run, tmp_path / "junk", tmp_path, tmp_path / "resolv", NAPS.append) == 1
     assert run.calls == [(guest.SYSTEMCTL, "poweroff", "--no-block")]
 
 
 def test_main_powers_off_when_the_container_engine_fails(tmp_path):
     net = make_net(tmp_path, {"ens3": "52:54:00:e5:00:03"})
-    run = Calls({(guest.SYSTEMCTL, "start"): 1})
-    assert guest.main([], run, write_seed(tmp_path), net, tmp_path / "resolv.conf") == 1
+    run = Calls({(guest.TIMEOUT,): 124})
+    assert (
+        guest.main([], run, write_seed(tmp_path), net, tmp_path / "resolv.conf", NAPS.append) == 1
+    )
     assert not [call for call in run.calls if call[0] == guest.RUNUSER]
     assert run.calls[-1] == (guest.SYSTEMCTL, "poweroff", "--no-block")
+
+
+def test_wait_retries_a_late_device_for_a_minute():
+    tries = []
+
+    def late():
+        tries.append(1)
+        if len(tries) < 5:
+            raise guest.SeedError("not yet")
+        return "ens3"
+
+    naps = []
+    assert guest.wait(late, naps.append) == "ens3"
+    assert naps == [1] * 4
+
+    def never():
+        raise OSError("absent")
+
+    naps.clear()
+    with pytest.raises(OSError, match="absent"):
+        guest.wait(never, naps.append)
+    assert len(naps) == 59
+
+
+def test_main_waits_for_a_late_interface(tmp_path):
+    net = tmp_path / "net"
+    net.mkdir()
+    naps = []
+
+    def nap(seconds):
+        naps.append(seconds)
+        if len(naps) == 3:
+            make_net(tmp_path, {"ens3": "52:54:00:e5:00:03"})
+
+    run = Calls()
+    assert guest.main([], run, write_seed(tmp_path), net, tmp_path / "resolv.conf", nap) == 0
+    assert naps == [1, 1, 1]
+    assert (guest.IP, "address", "add", "10.231.0.5/24", "dev", "ens3") in run.calls

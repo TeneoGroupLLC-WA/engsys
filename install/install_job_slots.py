@@ -172,11 +172,12 @@ def install(
             for path, spec in runners.items():
                 publish(Path(runtime.__file__).resolve(), path / "runtime.py", "0640", spec.group)
             require_stopped(runners)
-            publish_journal(NAMESPACE, retention or journal_retention({}), stage)
             command("systemctl", "daemon-reload", sudo=True)
             command("systemctl", "enable", SOCKET, sudo=True)
             command("systemctl", "restart", SOCKET, sudo=True)
         publish(limit, LIMIT)
+        # Journal limits apply without a drain, so publish them on every apply.
+        publish_journal(NAMESPACE, retention or journal_retention({}), stage)
 
 
 def main(argv: list[str] | None = None) -> int:

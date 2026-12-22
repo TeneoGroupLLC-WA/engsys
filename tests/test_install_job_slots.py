@@ -189,6 +189,7 @@ def test_installation_lifecycle(tmp_path, monkeypatch, spec, case, capsys):
         log.installed_runners.assert_not_called()
         log.command.assert_not_called()
         assert log.publish.call_count == int(case == "retune")
+        assert log.publish_journal.call_count == int(case == "retune")
         return
     log.installed_runners.assert_called_once_with()
     assert log.require_stopped.call_args_list == [call({tmp_path: spec})] * 2
@@ -212,11 +213,11 @@ def test_installation_lifecycle(tmp_path, monkeypatch, spec, case, capsys):
     ]
     assert [entry[0] for entry in log.mock_calls][-6:] == [
         "require_stopped",
-        "publish_journal",
         "command",
         "command",
         "command",
         "publish",
+        "publish_journal",
     ]
 
 
