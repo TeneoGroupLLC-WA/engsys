@@ -582,3 +582,11 @@ def test_stop_raises_when_the_tap_cannot_be_read(make):
     env = make({(vl.SYSTEMCTL, "is-active"): (3, ""), (net.IP, "link", "show"): (1, "", "busy")})
     with pytest.raises(net.NetworkError, match="could not be read: busy"):
         env.launcher.stop(0)
+
+
+def test_start_gives_qemu_the_resolved_image_path(make, tmp_path):
+    env = make()
+    link = tmp_path / "current.qcow2"
+    link.symlink_to(env.image)
+    env.launcher.start(0, "n", "c", 4096, 30, link)
+    assert env.shell.calls[0][8] == str(env.image.resolve())

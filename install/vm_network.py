@@ -10,12 +10,14 @@ has drifted.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import ipaddress
 import json
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -195,13 +197,14 @@ def table_digest(run: Runner) -> str:
         if result.returncode:
             raise NetworkError(f"The {family} VM table is missing.")
         try:
-            listed = json.loads(result.stdout)["nftables"]
-        except (ValueError, KeyError, TypeError) as error:
+            for entry in json.loads(result.stdout)["nftables"]:
+                for kind, properties in entry.items():
+                    if kind != "metainfo":
+                        entries.append(
+                            {kind: {k: v for k, v in properties.items() if k != "handle"}}
+                        )
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
             raise NetworkError(f"The {family} VM table could not be read: {error}") from error
-        for entry in listed:
-            for kind, properties in entry.items():
-                if kind != "metainfo":
-                    entries.append({kind: {k: v for k, v in properties.items() if k != "handle"}})
     return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
 
 
@@ -291,16 +294,32 @@ def require(run: Runner, *args: str) -> str:
     return result.stdout
 
 
+@contextmanager
+def locked(state: Path) -> Iterator[None]:
+    """Hold the VM network lock, so two loads or unloads cannot interleave."""
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / "network.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def load(
     network: Network, run: Runner = execute, forwarding: Path = FORWARDING, state: Path = RUN
 ) -> None:
-    """Create the bridge and load the tables. Safe to repeat."""
+    """Create the bridge and load the tables. Safe to repeat.
+
+    The rules text and digest are published together only after the load succeeds, so a
+    failed load leaves the previous pair, which still describes the live tables.
+    """
+    with locked(state):
+        load_unlocked(network, run, forwarding, state)
+
+
+def load_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) -> None:
     overlapping = routes_overlap(network, run)
     if overlapping:
         raise NetworkError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Until this load succeeds, the network counts as not loaded.
-    (state / "network.sha256").unlink(missing_ok=True)
     text = state / "network.nft"
     pending = state / "network.nft.new"
     pending.write_text(rules(network), encoding="ascii")
@@ -324,6 +343,12 @@ def load(
 
 
 def unload(run: Runner = execute, state: Path = RUN) -> None:
+    """Remove the VM network under the lock."""
+    with locked(state):
+        unload_unlocked(run, state)
+
+
+def unload_unlocked(run: Runner, state: Path) -> None:
     """Remove the tables, the bridge, and the Docker accepts. Safe to repeat.
 
     Refuses while any VM tap exists, so a running guest never loses its filtering.
@@ -344,8 +369,13 @@ def unload(run: Runner = execute, state: Path = RUN) -> None:
         require(run, IP, "link", "delete", "dev", BRIDGE)
     if docker_present(run):
         for rule in docker_rules():
-            while not run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:
+            # Remove every copy, with a bound in case deletion does not take effect.
+            for _ in range(16):
+                if run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:
+                    break
                 require(run, IPTABLES, "-w", "-D", "DOCKER-USER", *rule)
+            else:
+                raise NetworkError("The DOCKER-USER accepts for the VM bridge did not go away.")
     (state / "network.sha256").unlink(missing_ok=True)
 
 

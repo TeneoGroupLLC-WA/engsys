@@ -443,16 +443,30 @@ def test_load_changes_nothing_when_the_rules_do_not_validate(tmp_path, network):
     assert [call[0] for call in shell.calls] == [net.IP, net.NFT]
 
 
-def test_a_failed_load_leaves_the_network_not_loaded(tmp_path, network):
+def test_a_failed_load_keeps_the_previous_rules_and_digest(tmp_path, network):
     replies, forwarding, state = healthy(tmp_path)
+    before = (state / "network.sha256").read_text()
+    other = net.parse(VALUES | {"ENGSYS_VM_DNS_RESOLVERS": "192.0.2.99"})
     shell = Shell(routes() | {(net.NFT, "--file"): (1, "", "apply failed")})
     with pytest.raises(net.NetworkError, match="apply failed"):
-        net.load(network, shell, forwarding, state)
-    assert not (state / "network.sha256").exists()
+        net.load(other, shell, forwarding, state)
+    assert (state / "network.sha256").read_text() == before
     assert (state / "network.nft").read_text() == net.rules(network)
-    assert net.check(network, Shell(replies), forwarding, state)[0] == (
-        "The VM network has not been loaded."
-    )
+    assert net.check(network, Shell(replies), forwarding, state) == []
+    assert net.check(other, Shell(replies), forwarding, state) == [
+        "The loaded VM firewall rules are for other settings."
+    ]
+
+
+def test_load_and_unload_hold_the_network_lock(tmp_path, network, monkeypatch):
+    held = []
+    monkeypatch.setattr(net.fcntl, "flock", lambda handle, mode: held.append((handle.name, mode)))
+    replies = tables() | routes()
+    replies |= {(net.IP, "link", "show"): (1, "", "does not exist"), (net.IPTABLES,): (1, "")}
+    net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state")
+    net.unload(Shell(replies), tmp_path / "state")
+    lock = str(tmp_path / "state" / "network.lock")
+    assert held == [(lock, net.fcntl.LOCK_EX), (lock, net.fcntl.LOCK_EX)]
 
 
 def test_link_exists_raises_on_errors_other_than_absence():
@@ -463,7 +477,14 @@ def test_link_exists_raises_on_errors_other_than_absence():
 
 
 def test_table_digest_reports_unreadable_output():
-    for out in ("not json", "{}", "[]"):
+    for out in ("not json", "{}", "[]", '{"nftables": [null]}', '{"nftables": [{"rule": 1}]}'):
         replies = tables() | {(net.NFT, "-j", "-n", "list", "table", "inet"): (0, out)}
         with pytest.raises(net.NetworkError, match="inet VM table could not be read"):
             net.table_digest(Shell(replies))
+
+
+def test_unload_stops_when_docker_rules_do_not_go_away(tmp_path):
+    shell = Shell({(net.IP, "link", "show"): (1, "", "does not exist")})
+    with pytest.raises(net.NetworkError, match="did not go away"):
+        net.unload(shell, tmp_path)
+    assert sum(1 for call in shell.calls if "-D" in call) == 16

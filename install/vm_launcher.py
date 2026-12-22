@@ -320,6 +320,8 @@ class QemuLauncher:
             raise NetworkError("The VM network has drifted: " + " ".join(problems))
         if hidden(image) or not self.readable(image, self.settings.gid):
             raise OSError(f"The VM group {self.settings.group} cannot read {image} outside home.")
+        # QEMU opens the resolved path, so no symlink on the way can lead through a hidden tree.
+        image = image.resolve()
         leftovers = self.leftovers(slot)
         if leftovers:
             raise OSError(f"Slot {slot} UID still owns: {', '.join(leftovers[:5])}")
