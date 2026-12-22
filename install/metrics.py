@@ -14,7 +14,8 @@ from tempfile import NamedTemporaryFile
 
 CGROUP = Path("/sys/fs/cgroup/system.slice")
 LABELS = ("pool", "repository", "owner")
-VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,99}")
+# A repository label holds owner/name: up to 39 + 1 + 100 characters.
+VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,139}")
 METRICS = {
     "engsys_metrics_generated_timestamp_seconds": "Unix time of the last completed snapshot.",
     "engsys_runner_service_active": "Whether systemd reports the runner service active.",
@@ -33,9 +34,18 @@ COUNTERS = {"engsys_runner_oom_kills_total"}
 
 
 def cgroup_memory(path: Path) -> dict[str, int]:
-    """Read the runner unit's cgroup memory. An inactive unit has no cgroup and no samples."""
-    if not path.is_dir():
+    """Read the runner unit's cgroup memory.
+
+    An inactive unit has no cgroup. A unit that stops during the read loses only these samples,
+    so the health gauges are still published.
+    """
+    try:
+        return read_memory(path)
+    except (OSError, KeyError, ValueError):
         return {}
+
+
+def read_memory(path: Path) -> dict[str, int]:
     numbers = {"engsys_runner_memory_bytes": int((path / "memory.current").read_text())}
     limit = (path / "memory.max").read_text().strip()
     if limit != "max":

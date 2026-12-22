@@ -1129,15 +1129,15 @@ def test_cli_preview_apply_and_registration_are_distinct(
     if args == ["--apply"]:
         assert calls[3][:3] == ("prepare", spec, data)
         assert not calls[3][3].exists()
-        assert calls[4:] == [("probe", spec, data)]
+        assert calls[4:] == [("probe", spec, data)] + (
+            [("metrics", spec, Path("/var/lib/textfiles"), {"apply": True})] if metrics_dir else []
+        )
     elif args == ["--register"] and tty:
         assert calls[3:] == [
             ("sudo", "-v"),
             ("firewall", {"installed": True}),
             ("register", spec, data),
-        ] + (
-            [("metrics", spec, Path("/var/lib/textfiles"), {"apply": True})] if metrics_dir else []
-        )
+        ]
     else:
         assert len(calls) == 3
 

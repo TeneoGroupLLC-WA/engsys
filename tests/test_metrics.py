@@ -454,7 +454,7 @@ def test_snapshot_skips_identity_without_inputs(tmp_path, quiet_host):
         ((("pool", "a b"),), ""),
         ((("pool", '"'),), ""),
         ((("pool", "-a"),), ""),
-        ((("pool", "a" * 101),), ""),
+        ((("pool", "a" * 141),), ""),
         ((), "2.3"),
         ((), "v2.3.4"),
         ((), "2.3.4\n"),
@@ -466,8 +466,55 @@ def test_snapshot_rejects_unexpected_labels_and_versions(tmp_path, labels, versi
 
 
 def test_snapshot_accepts_the_longest_label_value(tmp_path, quiet_host):
-    value = "a" * 100
+    value = "a" * 140
     result = metrics.snapshot(
         "engsys-example", tmp_path, "d", 1, labels=(("owner", value),), cgroup=tmp_path
     )
     assert f'owner="{value}"' in result
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["memory.current", "memory.max", "memory.events", "events-without-oom", "garbage"],
+)
+def test_cgroup_memory_survives_a_unit_stopping_mid_read(tmp_path, damage):
+    path = cgroup(tmp_path) / "engsys-example.service"
+    if damage == "events-without-oom":
+        (path / "memory.events").write_text("low 0\n")
+    elif damage == "garbage":
+        (path / "memory.current").write_text("x\n")
+    else:
+        (path / damage).unlink()
+    assert metrics.cgroup_memory(path) == {}
+
+
+def test_snapshot_publishes_exactly_the_expected_series(tmp_path, quiet_host):
+    marker = tmp_path / "registered"
+    marker.write_text("")
+    os.utime(marker, (0, 1700000000))
+    result = metrics.snapshot(
+        "engsys-example",
+        tmp_path,
+        "disk",
+        50,
+        labels=(("pool", "engsys-x"), ("owner", "example-org")),
+        registered=marker,
+        version="2.339.1",
+        cgroup=cgroup(tmp_path),
+    )
+    common = 'runner="engsys-example",pool="engsys-x",owner="example-org"'
+    samples = [line for line in result.splitlines() if not line.startswith("#")]
+    assert samples == [
+        f"engsys_runner_service_active{{{common}}} 1",
+        f"engsys_runner_policy_active{{{common}}} 1",
+        f"engsys_data_mount_ready{{{common}}} 0",
+        f"engsys_data_reserve_bytes{{{common}}} 50",
+        f"engsys_runner_memory_bytes{{{common}}} 1000",
+        f"engsys_runner_memory_limit_bytes{{{common}}} 4294967296",
+        f"engsys_runner_memory_peak_bytes{{{common}}} 3000",
+        f"engsys_runner_oom_kills_total{{{common}}} 4",
+        f"engsys_runner_registered_timestamp_seconds{{{common}}} 1700000000",
+        f"engsys_metrics_generated_timestamp_seconds{{{common}}} 9",
+        f'engsys_runner_info{{{common},version="2.339.1"}} 1',
+    ]
+    assert result.count("# HELP ") == len(samples) == result.count("# TYPE ")

@@ -552,18 +552,19 @@ def main(argv: list[str] | None = None) -> int:
             with TemporaryDirectory(prefix="engsys-runner-") as folder:
                 prepare(spec, data, Path(folder))
             verify_sandbox(spec, data)
+            exporter = values.get("ENGSYS_METRICS_TEXTFILE_DIR", "")
+            if exporter:
+                # Every prepared listener reports its health, and each --apply refreshes the
+                # collector so it reports the runner version just installed.
+                from .install_metrics import install as install_metrics
+
+                install_metrics(spec, Path(exporter), apply=True)
         elif args.register:
             if not sys.stdin.isatty():
                 raise InstallError("Use an interactive operator login to register the runner.")
             command("sudo", "-v")
             check_firewall(installed=True)
             register(spec, data)
-            exporter = values.get("ENGSYS_METRICS_TEXTFILE_DIR", "")
-            if exporter:
-                # Every registered listener reports its health, so none can be missed.
-                from .install_metrics import install as install_metrics
-
-                install_metrics(spec, Path(exporter), apply=True)
         elif args.configure_loopback:
             command("sudo", "-v")
             with TemporaryDirectory(prefix="engsys-loopback-") as folder:

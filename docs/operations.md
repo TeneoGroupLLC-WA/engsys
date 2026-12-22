@@ -11,7 +11,7 @@ PYTHONPATH=src python3 -B -m install.install_metrics --env-file .env
 PYTHONPATH=src python3 -B -m install.install_metrics --env-file .env --apply
 ```
 
-The installer writes a bounded systemd oneshot and a 30-second timer. It publishes a separate file for each runner and uses the runner's journal namespace. When `ENGSYS_METRICS_TEXTFILE_DIR` is set, `install.install_runner --register` installs the collector for the new listener, so every listener reports its health. For a listener registered before this change, run the metrics installer with `--apply` to add the new labels and series. Check the existing exporter endpoint and the central Prometheus query for `engsys_metrics_generated_timestamp_seconds`. Confirm that `node_textfile_scrape_error` stays at zero. No additional scrape target is required.
+The installer writes a bounded systemd oneshot and a 30-second timer. It publishes a separate file for each runner and uses the runner's journal namespace. When `ENGSYS_METRICS_TEXTFILE_DIR` is set, `install.install_runner --apply` installs or refreshes the collector for that listener, so every listener reports its health and its current runner version. For a listener registered before this change, run the metrics installer with `--apply` to add the new labels and series. Check the existing exporter endpoint and the central Prometheus query for `engsys_metrics_generated_timestamp_seconds`. Confirm that `node_textfile_scrape_error` stays at zero. No additional scrape target is required.
 
 The [metric schema](../install/metrics.py) defines the names, help text, and samples below. Each series has these labels:
 
