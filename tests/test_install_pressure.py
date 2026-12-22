@@ -7,6 +7,7 @@ from install import install_pressure as installer
 from install import pressure
 
 TOTAL = 32 * 1024
+JOURNALS = Mock()
 EXPORTER = Path("/var/lib/node_exporter/textfile")
 
 
@@ -98,6 +99,8 @@ def host(monkeypatch, tmp_path):
     monkeypatch.setattr(installer, "check_root", checks)
     made = Mock()
     monkeypatch.setattr(installer, "directory", made)
+    monkeypatch.setattr(installer, "publish_journal", JOURNALS)
+    JOURNALS.reset_mock()
     return home, published, checks, made
 
 
@@ -160,6 +163,13 @@ def test_apply_publishes_and_reloads_only_an_unchanged_running_governor(
         call("systemctl", "enable", "engsys-pressure.service", sudo=True),
         call("systemctl", action, "engsys-pressure.service", sudo=True),
     ]
+    JOURNALS.assert_called_once()
+    namespace, retention, _ = JOURNALS.call_args.args
+    assert namespace == "engsys-pressure"
+    assert retention == (
+        "[Journal]\nSystemMaxUse=62914560\nRuntimeMaxUse=62914560\nMaxRetentionSec=7day\n"
+    )
+    assert "\nLogNamespace=engsys-pressure\n" in installer.unit(exporter)
 
 
 def test_main_previews_with_host_memory(monkeypatch, tmp_path):

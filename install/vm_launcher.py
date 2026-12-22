@@ -33,6 +33,8 @@ PROC = Path("/proc")
 # Shared writable places a slot UID could leave files in between jobs.
 SHARED = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))  # nosec B108
 OVERHEAD_MIB = 512
+# The controller, the network unit, and every VM's console share one bounded journal.
+LOG_NAMESPACE = "engsys-vm"
 SEED_NAME = "seed.tar"
 DISK_NAME = "disk.qcow2"
 
@@ -192,6 +194,7 @@ def properties(settings: LaunchSettings, slot: int, memory_mib: int, directory: 
         f"Description=engsys VM slot {slot}",
         "PrivateTmp=yes",
         "RemoveIPC=yes",
+        f"LogNamespace={LOG_NAMESPACE}",
         "NoNewPrivileges=yes",
         "ProtectSystem=strict",
         "ProtectHome=yes",

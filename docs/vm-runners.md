@@ -163,7 +163,7 @@ Alert on:
 - signal errors;
 - a stale image.
 
-Bound the guest console logs and the controller journal as described in [Rotate all logs](operations.md#rotate-all-logs).
+The controller, the network unit, and every VM's console write to the `engsys-vm` journal namespace, which the installer bounds by size and age. Read it with `journalctl --namespace=engsys-vm`. A guest's own logs, including container logs, live on its overlay, which `ENGSYS_VM_DISK_GIB` caps, and are deleted with the VM. [Rotate all logs](operations.md#rotate-all-logs)
 
 ## Open question · hosted fallback during long backoff
 

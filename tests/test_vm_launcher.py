@@ -228,7 +228,8 @@ def test_properties_harden_the_unit_and_cap_memory():
         "TimeoutStopSec=30",
     ):
         assert expected in found
-    assert len(found) == 33
+    assert len(found) == 34
+    assert "LogNamespace=engsys-vm" in found
 
 
 def test_qemu_command_uses_kvm_the_sandbox_and_the_slot_devices():

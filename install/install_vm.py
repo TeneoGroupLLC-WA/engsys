@@ -20,8 +20,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import vm_controller, vm_launcher, vm_network
-from .install_common import InstallError, command, guard_operator, require_ubuntu, settings
-from .install_job_slots import publish
+from .install_common import (
+    InstallError,
+    command,
+    guard_operator,
+    journal_retention,
+    require_ubuntu,
+    settings,
+)
+from .install_job_slots import publish, publish_journal
 from .install_runner import NFT_CONFIG, SYSTEMD, check_root, directory, root_text
 
 HOME = vm_controller.SETTINGS.parent
@@ -185,6 +192,7 @@ ExecStart=/usr/bin/python3 -I {PROGRAM} network load
 ExecReload=/usr/bin/python3 -I {PROGRAM} network load
 ExecStop=/usr/bin/python3 -I {PROGRAM} network unload
 UMask=0077
+LogNamespace={vm_launcher.LOG_NAMESPACE}
 
 [Install]
 WantedBy=multi-user.target
@@ -210,6 +218,7 @@ StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
 ProtectHome=yes
+LogNamespace={vm_launcher.LOG_NAMESPACE}
 
 [Install]
 WantedBy=multi-user.target
@@ -396,6 +405,7 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
     if not re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", str(exporter)):
         raise InstallError("Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path.")
     uid_base, group, _, image = vm_launcher.check_values(chosen)
+    retention = journal_retention(values)
     print(f"{NETWORK_UNIT} and {CONTROLLER_UNIT}")
     print(f"Slot accounts {vm_launcher.account(0)}..{vm_launcher.account(15)} from UID {uid_base}")
     if not apply:
@@ -452,6 +462,7 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
         publish(stage / "kvm.rules", UDEV)
         publish(stage / NETWORK_UNIT, SYSTEMD / NETWORK_UNIT)
         publish(stage / CONTROLLER_UNIT, SYSTEMD / CONTROLLER_UNIT)
+        publish_journal(vm_launcher.LOG_NAMESPACE, retention, stage)
     command("udevadm", "control", "--reload", sudo=True)
     command("udevadm", "trigger", "--sysname-match=kvm", "--settle", sudo=True)
     verify_kvm(gid)

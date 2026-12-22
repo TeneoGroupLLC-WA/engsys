@@ -10,14 +10,24 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import pressure
-from .install_common import InstallError, command, guard_operator, require_ubuntu, settings
-from .install_job_slots import publish
+from .install_common import (
+    InstallError,
+    command,
+    guard_operator,
+    journal_retention,
+    require_ubuntu,
+    settings,
+)
+from .install_job_slots import publish, publish_journal
 from .install_runner import SYSTEMD, check_root, directory, root_text
 
 HOME = pressure.SETTINGS.parent
 PROGRAM = HOME / "pressure.py"
 SERVICE = "engsys-pressure.service"
 KEYS = re.compile(r"ENGSYS_(?:PRESSURE_[A-Z0-9_]+|VM_MAX|VM_MEMORY_MIB|VM_HOST_RESERVE_MIB)")
+
+
+NAMESPACE = "engsys-pressure"
 
 
 def governor_settings(values: dict[str, str], total_mib: int) -> tuple[str, pressure.Settings]:
@@ -61,6 +71,7 @@ RestrictAddressFamilies=AF_UNIX
 RestrictNamespaces=yes
 SystemCallArchitectures=native
 ReadWritePaths={exporter}
+LogNamespace={NAMESPACE}
 
 [Install]
 WantedBy=multi-user.target
@@ -73,6 +84,7 @@ def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bo
     if exporter.resolve() != exporter:
         raise InstallError("The textfile directory must use its canonical path.")
     content, parsed = governor_settings(values, total_mib)
+    retention = journal_retention(values)
     pools = ", ".join(f"{name} (maximum {rules.maximum})" for name, rules in parsed.pools.items())
     print(f"{SERVICE} governs: {pools}")
     if not apply:
@@ -101,6 +113,7 @@ def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bo
         publish(program, PROGRAM)
         publish(stage / "settings.env", pressure.SETTINGS)
         publish(stage / SERVICE, SYSTEMD / SERVICE)
+        publish_journal(NAMESPACE, retention, stage)
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "enable", SERVICE, sudo=True)
     # A settings-only change keeps the running governor. Its state survives a restart too.

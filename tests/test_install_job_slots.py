@@ -122,6 +122,7 @@ def test_units_define_the_socket_and_privilege_boundary():
         "ProtectHome=yes",
         "PrivateDevices=yes",
         "RestrictAddressFamilies=AF_UNIX",
+        "LogNamespace=engsys-job-slots",
     }
     assert set(units[installer.SERVICE].splitlines()[4:]) == expected
 
@@ -172,6 +173,7 @@ def test_installation_lifecycle(tmp_path, monkeypatch, spec, case, capsys):
         "directory",
         "command",
         "publish",
+        "publish_journal",
     ):
         monkeypatch.setattr(installer, name, getattr(log, name))
     if case == "invalid":
@@ -179,7 +181,7 @@ def test_installation_lifecycle(tmp_path, monkeypatch, spec, case, capsys):
             installer.install(0, apply=True)
         assert log.mock_calls == []
         return
-    installer.install(2, apply=case != "preview", refresh=case == "refresh")
+    installer.install(2, apply=case != "preview", refresh=case == "refresh", retention="limits")
     assert log.check_root.call_args_list == [call(limit.parent.parent), call(limit.parent)]
     action = "Update the host job limit" if case == "retune" else "Install host-wide job admission"
     assert capsys.readouterr().out == f"{action} with 2 concurrent jobs.\n"
@@ -202,13 +204,15 @@ def test_installation_lifecycle(tmp_path, monkeypatch, spec, case, capsys):
     assert log.publish.call_args_list[3] == call(
         Path(runtime.__file__).resolve(), tmp_path / "runtime.py", "0640", spec.group
     )
+    assert log.publish_journal.call_args_list[0].args[:2] == ("engsys-job-slots", "limits")
     assert log.command.call_args_list == [
         call("systemctl", "daemon-reload", sudo=True),
         call("systemctl", "enable", installer.SOCKET, sudo=True),
         call("systemctl", "restart", installer.SOCKET, sudo=True),
     ]
-    assert [entry[0] for entry in log.mock_calls][-5:] == [
+    assert [entry[0] for entry in log.mock_calls][-6:] == [
         "require_stopped",
+        "publish_journal",
         "command",
         "command",
         "command",
@@ -240,7 +244,12 @@ def test_cli_reads_private_configuration(monkeypatch, tmp_path, capsys, value, r
         assert oper.mock_calls == [
             call.guard_operator(),
             call.require_ubuntu("24.04", "26.04"),
-            call.install(1 if value is None else 2, apply=True, refresh=refresh),
+            call.install(
+                1 if value is None else 2,
+                apply=True,
+                refresh=refresh,
+                retention=installer.journal_retention({}),
+            ),
         ]
 
 

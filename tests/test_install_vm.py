@@ -143,8 +143,10 @@ def test_udev_rule_and_units():
         "UMask=0077",
         "NoNewPrivileges=yes",
         "ProtectHome=yes",
+        "LogNamespace=engsys-vm",
     ):
         assert f"\n{line}\n" in controller
+    assert "\nLogNamespace=engsys-vm\n" in network
     assert "PrivateTmp" not in controller
 
 
@@ -414,6 +416,11 @@ def host(monkeypatch, tmp_path, commands):
         ),
     )
     monkeypatch.setattr(installer, "check_tools", lambda: None)
+    monkeypatch.setattr(
+        installer,
+        "publish_journal",
+        lambda namespace, retention, stage: commands.append(("journal", namespace, retention)),
+    )
     monkeypatch.setattr(installer, "check_kvm_owner", lambda group: None)
     monkeypatch.setattr(installer, "check_identities", lambda base, group: state.missing)
     monkeypatch.setattr(
@@ -476,6 +483,11 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/usr/local/lib/engsys/vm"),
         ("install", "-d", "-m", "0750", "-o", "root", "-g", "engsys-vm", str(host.image.parent)),
         ("slots stopped",),
+        (
+            "journal",
+            "engsys-vm",
+            "[Journal]\nSystemMaxUse=62914560\nRuntimeMaxUse=62914560\nMaxRetentionSec=7day\n",
+        ),
         ("udevadm", "control", "--reload"),
         ("udevadm", "trigger", "--sysname-match=kvm", "--settle"),
         ("systemctl", "daemon-reload"),
@@ -676,3 +688,45 @@ def test_nft_commands_skip_lines_inside_blocks():
 
 def test_check_include_ignores_commented_flushes():
     installer.check_include(f"{vm_network.HOST_INCLUDE}\n# flush ruleset\n")
+
+
+def test_journal_retention_follows_the_deployment_log_settings():
+    assert (
+        installer.journal_retention(
+            {
+                "ENGSYS_LOG_RETENTION_DAYS": "30",
+                "ENGSYS_LOG_MAX_BYTES": "1000",
+                "ENGSYS_LOG_BACKUP_COUNT": "2",
+            }
+        )
+        == "[Journal]\nSystemMaxUse=3000\nRuntimeMaxUse=3000\nMaxRetentionSec=30day\n"
+    )
+    for key, value in (
+        ("ENGSYS_LOG_RETENTION_DAYS", "0"),
+        ("ENGSYS_LOG_MAX_BYTES", "x"),
+        ("ENGSYS_LOG_BACKUP_COUNT", "100"),
+    ):
+        with pytest.raises(installer.InstallError, match=key):
+            installer.journal_retention({key: value})
+
+
+def test_publish_journal_bounds_a_namespace_and_applies_it(monkeypatch, tmp_path):
+    from install import install_job_slots as slots
+
+    seen = []
+    monkeypatch.setattr(slots, "check_root", lambda path: seen.append(("check", str(path))))
+    monkeypatch.setattr(slots, "directory", lambda path: seen.append(("dir", str(path))))
+    monkeypatch.setattr(
+        slots,
+        "publish",
+        lambda source, target: seen.append(("publish", str(target), source.read_text())),
+    )
+    monkeypatch.setattr(slots, "command", lambda *args, **kw: seen.append(args))
+    slots.publish_journal("engsys-vm", "limits", tmp_path)
+    assert seen == [
+        ("check", "/etc/systemd"),
+        ("check", "/etc/systemd/journald@engsys-vm.conf.d"),
+        ("dir", "/etc/systemd/journald@engsys-vm.conf.d"),
+        ("publish", "/etc/systemd/journald@engsys-vm.conf.d/retention.conf", "limits"),
+        ("systemctl", "try-restart", "systemd-journald@engsys-vm.service"),
+    ]
