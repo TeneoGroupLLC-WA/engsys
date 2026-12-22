@@ -1,6 +1,6 @@
 # Single-use VM runners
 
-Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public pull requests are the main case. The pull request's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Trusted default-branch jobs keep using the persistent host listeners. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
+Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public repositories are the main case: their Linux jobs run here, and private repositories keep using persistent host listeners, which have less overhead. Jobs that need kernel interfaces the host sandbox blocks, such as listing network interfaces over netlink, also run here. VM runners register only to an organization, so a repository outside an organization runs those jobs on GitHub-hosted runners. The job's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
 
 The host must expose hardware virtualization, `/dev/kvm`, to the host operating system. When the host is itself a guest, its hypervisor must allow nested virtualization. Some hypervisors require static memory for that. Size the host's memory for its normal workload plus the configured VM pool.
 
@@ -25,7 +25,7 @@ VM runners register at organization level, because only an organization can have
    - overlays and seed disks that have no unit;
    - units that have no record in its state.
 
-The controller never reads job output from a guest disk. Job logs and results go to GitHub through the runner's own connection. A VM job's results carry the same trust as a job on a GitHub-hosted runner: the pull request's code produced them.
+The controller never reads job output from a guest disk. Job logs and results go to GitHub through the runner's own connection. A VM job's results carry the same trust as a job on a GitHub-hosted runner: the repository's code produced them, which for a pull request is unreviewed.
 
 ## Base image
 
@@ -127,10 +127,10 @@ A reload with invalid settings keeps the last valid settings and reports the err
 
 | Job | Runner |
 | --- | --- |
-| Pull request jobs on Linux | VM pool label |
-| Default-branch jobs on Linux | Persistent host pool. Run parallel mutation shards under [private loopback](installation.md#enable-private-loopback-for-tests). |
-| Jobs that need root or a container engine, on any event | VM pool label |
+| Linux jobs, on any event | VM pool label |
 | Windows and macOS jobs | GitHub-hosted runners |
+
+A public repository can keep its default-branch Linux jobs on a persistent host listener when the VM overhead matters more than a separate kernel. That listener needs the [organization group restrictions](installation.md#enroll-a-public-repository-through-an-organization-group). Its jobs cannot use root, a container engine, or netlink, so those jobs still go to the VM pool. On that listener, run parallel mutation shards under [private loopback](installation.md#enable-private-loopback-for-tests).
 
 Give the VM pool its own organization runner group. Allow public repositories on it, select only the enrolled repositories, and allow all of their workflows. The VM is the boundary, and pull request runs use `refs/pull/N/merge` refs that a default-branch workflow restriction would not match. The host pool's group stays restricted to the reviewed workflow on the protected default branch. A pull request that changes its `runs-on` to the host label therefore cannot get a host runner. Set the fork-approval policy on public repositories to **Require approval for all external contributors**, so that the VM pool does not run fork code before a maintainer approves it. An approved run starts on the VM pool with no further check, so approve only after reading the pull request's workflow and build changes. [Fork workflow approval](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks)
 
@@ -167,4 +167,4 @@ During a long backoff, VM jobs stay queued and the pull request's checks stay pe
 1. Build the governor and its metrics. Run it on the host in observe-only mode, before any VM controller is installed, and use the results to calibrate the default thresholds against real workloads.
 2. Check that `/dev/kvm` works on the host, including nested virtualization when the host is itself a guest. Build and verify the base image. Start one VM by hand under the VM unit. Check boot, free page reporting, teardown, and the network policy from inside and outside the guest.
 3. Add the controller with just-in-time registration against a private test repository. Exercise cancellation, idle timeout, lifetime cap, controller restart, reconciliation, and a forced backoff.
-4. Shadow a public repository's pull request jobs on the VM pool next to their hosted runs. Compare outcomes and wall-clock time before you change any required check.
+4. Shadow a public repository's Linux jobs, pull request and default-branch, on the VM pool next to their current runs. Compare outcomes and wall-clock time before you change any required check.
