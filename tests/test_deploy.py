@@ -48,6 +48,7 @@ def test_parse_applies_defaults():
         ({"ENGSYS_DEPLOY_KEY_FILE": "/etc/../root/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
         ({"ENGSYS_DEPLOY_KEY_FILE": "/home/ops/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
         ({"ENGSYS_DEPLOY_KEY_FILE": "/root/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_KEY_FILE": "/var/tmp/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
         ({"ENGSYS_DEPLOY_KEY_FILE": "/etc/key file"}, "ENGSYS_DEPLOY_KEY_FILE"),
         ({"ENGSYS_DEPLOY_SOURCE_BRANCH": "a/b"}, "two branch names"),
         ({"ENGSYS_DEPLOY_TARGET_BRANCH": "-x"}, "two branch names"),
@@ -588,6 +589,7 @@ def paths(monkeypatch, tmp_path):
         "LOCK": state / "lock",
         "RELEASES": state / "releases",
         "SNAPSHOT": state / "settings",
+        "KEY_ROOT": str(tmp_path),
     }.items():
         monkeypatch.setattr(deploy, name, value)
     return SimpleNamespace(root=tmp_path, settings=settings, state=state)

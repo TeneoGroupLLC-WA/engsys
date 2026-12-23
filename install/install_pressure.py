@@ -23,6 +23,7 @@ from .install_runner import SYSTEMD, check_root, directory, root_text
 
 HOME = pressure.SETTINGS.parent
 PROGRAM = HOME / "pressure.py"
+RESTART_OWED = HOME / "restart-owed"
 SERVICE = "engsys-pressure.service"
 KEYS = re.compile(r"ENGSYS_(?:PRESSURE_[A-Z0-9_]+|VM_MAX|VM_MEMORY_MIB|VM_HOST_RESERVE_MIB)")
 
@@ -78,12 +79,7 @@ WantedBy=multi-user.target
 """
 
 
-def install(
-    values: dict[str, str], exporter: Path, total_mib: int, *, apply: bool, restart: bool = False
-) -> None:
-    """Install or update the governor. `restart` restarts it even when only settings changed:
-    the deploy service uses it so an interrupted earlier apply cannot leave old code running.
-    The governor resumes from its saved state."""
+def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bool) -> None:
     if not re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", str(exporter)):
         raise InstallError("Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path.")
     if exporter.resolve() != exporter:
@@ -110,6 +106,11 @@ def install(
         command("systemctl", "show", "-p", "ActiveState", "--value", SERVICE, capture=True).strip()
         == "active"
     )
+    # Mark a restart as owed before any code or unit changes, and clear it only after the
+    # restart, so an interrupted apply cannot leave old code running under matching files.
+    owed = not current or not active or RESTART_OWED.exists()
+    if owed:
+        command("touch", "--", str(RESTART_OWED), sudo=True)
     with TemporaryDirectory(prefix="engsys-pressure-") as folder:
         stage = Path(folder)
         staged = {"settings.env": content, SERVICE: unit(exporter)}
@@ -122,8 +123,9 @@ def install(
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "enable", SERVICE, sudo=True)
     # A settings-only change keeps the running governor. Its state survives a restart too.
-    reload = current and active and not restart
-    command("systemctl", "reload" if reload else "restart", SERVICE, sudo=True)
+    command("systemctl", "restart" if owed else "reload", SERVICE, sudo=True)
+    if owed:
+        command("rm", "-f", "--", str(RESTART_OWED), sudo=True)
 
 
 def main(argv: list[str] | None = None) -> int:

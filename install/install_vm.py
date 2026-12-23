@@ -260,34 +260,6 @@ def installed_digest(path: Path) -> str:
     return listing.split(" ", 1)[0]
 
 
-def controller_stale() -> bool:
-    """Whether the program changed after the running controller started. A reload keeps the
-    old code, so a manual apply without --restart leaves it running. The installer replaces
-    the program only when it changes, and before it starts the controller, so a change in the
-    same second as the start predates it. Unknown counts as stale."""
-    try:
-        started = command(
-            "systemctl",
-            "show",
-            "--timestamp=unix",
-            "-p",
-            "ExecMainStartTimestamp",
-            "--value",
-            CONTROLLER_UNIT,
-            sudo=True,
-            capture=True,
-            quiet=True,
-        ).strip()
-        changed = command(
-            "stat", "-c", "%Y", "--", str(PROGRAM), sudo=True, capture=True, quiet=True
-        ).strip()
-    except subprocess.CalledProcessError:
-        return True
-    if not re.fullmatch(r"@[0-9]+", started) or not re.fullmatch(r"[0-9]+", changed):
-        return True
-    return int(changed) > int(started[1:])
-
-
 def pending(values: dict[str, str], source: Path) -> str:
     """What applying these settings and this code would take: none, reload, restart, start, or
     disable. The deploy service uses it to leave an unchanged pool alone."""
@@ -304,7 +276,6 @@ def pending(values: dict[str, str], source: Path) -> str:
         or installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest()
         or installed_text(SYSTEMD / NETWORK_UNIT) != network_unit()
         or installed_text(SYSTEMD / CONTROLLER_UNIT) != controller_unit(exporter)
-        or controller_stale()
     )
     if restart:
         return "restart"
@@ -670,6 +641,16 @@ def install(
     # New code can generate different rules for the same settings.
     if installed_rules() != vm_network.rules(vm_network.parse(chosen)):
         changed.append("the VM network rules")
+    # A reload keeps the running code and unit, so a change to either waits for a restart.
+    # The files on disk then always match a running controller.
+    if installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest():
+        changed.append("the VM program")
+    for name, text in (
+        (NETWORK_UNIT, network_unit()),
+        (CONTROLLER_UNIT, controller_unit(exporter)),
+    ):
+        if installed_text(SYSTEMD / name) != text:
+            changed.append(name)
     if active and changed and not restart:
         raise InstallError(
             f"Changing {', '.join(changed)} needs a restart. Rerun with --restart, which waits "
@@ -722,10 +703,7 @@ def install(
             # A VM can outlive a controller that failed to stop it. Never change the network
             # under one.
             require_slots_stopped()
-        # Replace the program only when it changes: its time tells whether the running
-        # controller predates it.
-        if installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest():
-            publish(stage / "engsys-vm.pyz", PROGRAM)
+        publish(stage / "engsys-vm.pyz", PROGRAM)
         publish(stage / "settings.env", vm_controller.SETTINGS, mode="0600")
         publish(stage / "kvm.rules", UDEV)
         command("rm", "-f", "--", str(LEGACY_UDEV), sudo=True)
@@ -747,10 +725,7 @@ def install(
         end_drain()
     if active and not restart:
         command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
-        print(
-            "Settings reloaded. Running VMs keep the code they started with. To use new code, "
-            "let VM jobs finish, then rerun with --restart."
-        )
+        print("Settings reloaded. Running VMs keep going.")
     else:
         command("systemctl", "start", CONTROLLER_UNIT, sudo=True)
 

@@ -209,9 +209,7 @@ def components(monkeypatch, tmp_path):
     monkeypatch.setattr(
         deploy_apply.install_pressure,
         "install",
-        lambda values, exporter, total, apply, restart: calls.append(
-            ("pressure", values, apply and restart)
-        ),
+        lambda values, exporter, total, apply: calls.append(("pressure", values, apply)),
     )
     monkeypatch.setattr(deploy_apply.pressure, "total_memory_mib", lambda proc: 4096)
     monkeypatch.setattr(

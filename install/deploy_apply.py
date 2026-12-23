@@ -3,7 +3,7 @@
 The deploy service runs this module from the release folder, as root. Each settings file in
 the deploy settings folder enables one component:
 
-- `pressure.env`: the pressure governor, which restarts without stopping work;
+- `pressure.env`: the pressure governor, which reloads or restarts without stopping work;
 - `vm.env`: the VM pool. A running pool is reloaded, which keeps its VMs, unless its code,
   units or restart-only settings differ. Then it restarts after its running VM jobs finish.
   The deploy service never turns the pool off.
@@ -38,7 +38,6 @@ def apply(folder: Path, source: Path) -> None:
             Path(values.get("ENGSYS_METRICS_TEXTFILE_DIR", "")),
             pressure.total_memory_mib(pressure.PROC),
             apply=True,
-            restart=True,
         )
     pool = folder / "vm.env"
     if pool.exists():

@@ -44,6 +44,8 @@ STATE_DIR = Path("/var/lib/engsys-deploy")
 REPOSITORY = STATE_DIR / "repository.git"
 RELEASES = STATE_DIR / "releases"
 STATE = STATE_DIR / "state.json"
+# The deploy key lives here, where only root can write and the service can see it.
+KEY_ROOT = "/etc"
 # The settings one run hashes and applies, copied so an edit during the run cannot split them.
 SNAPSHOT = STATE_DIR / "settings"
 LOCK = STATE_DIR / "lock"
@@ -86,8 +88,8 @@ def parse(values: dict[str, str]) -> Config:
     if not URL.fullmatch(url):
         raise DeployError("Set ENGSYS_DEPLOY_REPOSITORY to git@github.com:OWNER/REPOSITORY.git.")
     key = values.get("ENGSYS_DEPLOY_KEY_FILE", "")
-    if not PATH.fullmatch(key) or ".." in key.split("/") or key.startswith(("/home/", "/root/")):
-        raise DeployError("Set ENGSYS_DEPLOY_KEY_FILE to an absolute path outside home folders.")
+    if not PATH.fullmatch(key) or ".." in key.split("/") or not key.startswith(f"{KEY_ROOT}/"):
+        raise DeployError("Set ENGSYS_DEPLOY_KEY_FILE to an absolute path under /etc.")
     source = values.get("ENGSYS_DEPLOY_SOURCE_BRANCH", "main")
     target = values.get("ENGSYS_DEPLOY_TARGET_BRANCH", "prod")
     if not BRANCH.fullmatch(source) or not BRANCH.fullmatch(target) or source == target:

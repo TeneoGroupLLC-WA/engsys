@@ -534,6 +534,24 @@ def host(monkeypatch, tmp_path, commands):
     monkeypatch.setattr(installer, "check_key", lambda path: commands.append(("key", path)))
     monkeypatch.setattr(installer, "check_host", lambda chosen: None)
     monkeypatch.setattr(installer, "installed_rules", lambda: state.rules)
+    # By default the installed program and units match this release.
+    state.code = installer.hashlib.sha256(installer.zipapp(SOURCE)).hexdigest()
+    monkeypatch.setattr(installer, "installed_digest", lambda path: state.code)
+    state.units = None
+    monkeypatch.setattr(
+        installer,
+        "installed_text",
+        lambda path: (
+            state.units
+            if state.units is not None
+            else {
+                installer.SYSTEMD / installer.NETWORK_UNIT: installer.network_unit(),
+                installer.SYSTEMD / installer.CONTROLLER_UNIT: installer.controller_unit(
+                    Path(state.values["ENGSYS_METRICS_TEXTFILE_DIR"])
+                ),
+            }.get(path, "")
+        ),
+    )
     monkeypatch.setattr(
         installer, "require_slots_stopped", lambda: commands.append(("slots stopped",))
     )
@@ -542,6 +560,24 @@ def host(monkeypatch, tmp_path, commands):
     state.rules = vm_network.rules(vm_network.parse(VALUES))
     state.image = image
     return state
+
+
+@pytest.mark.parametrize(
+    ("code", "units", "named"),
+    [
+        ("old", None, "the VM program"),
+        (None, "old", "engsys-vm-network.service, engsys-vm.service"),
+    ],
+)
+def test_install_requires_restart_for_new_code_or_units_on_a_running_pool(host, code, units, named):
+    host.active = True
+    host.previous = installer.vm_settings(host.values)
+    if code:
+        host.code = code
+    host.units = units
+    with pytest.raises(installer.InstallError, match=f"Changing {named} needs a restart"):
+        installer.install(host.values, apply=True, source=SOURCE)
+    assert host.published == {}
 
 
 def test_install_dry_run_validates_and_reports_only(host, capsys):
@@ -583,7 +619,6 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ("install", "-d", "-m", "0750", "-o", "root", "-g", "engsys-vm", str(host.image.parent)),
         ("direct io", str(host.image.parent)),
         ("slots stopped",),
-        ("sha256sum", "--", "/usr/local/lib/engsys/vm/engsys-vm.pyz"),
         ("rm", "-f", "--", "/etc/udev/rules.d/60-engsys-vm-kvm.rules"),
         (
             "journal",
@@ -602,13 +637,6 @@ def test_install_publishes_files_and_starts_the_controller(host):
     ]
 
 
-def test_install_keeps_an_identical_program_so_its_time_stays_put(host, monkeypatch):
-    digest = installer.hashlib.sha256(installer.zipapp(SOURCE)).hexdigest()
-    monkeypatch.setattr(installer, "installed_digest", lambda path: digest)
-    installer.install(host.values, apply=True, source=SOURCE)
-    assert "/usr/local/lib/engsys/vm/engsys-vm.pyz" not in host.published
-
-
 def test_install_leaves_an_existing_image_directory_alone(host):
     host.image.parent.mkdir()
     installer.install(host.values, apply=True, source=SOURCE)
@@ -623,7 +651,7 @@ def test_install_reloads_a_running_controller_when_nothing_needs_a_restart(host,
     installer.install(host.values, apply=True, source=SOURCE)
     assert host.commands[-1] == ("systemctl", "reload", "engsys-vm.service")
     assert ("systemctl", "stop", "engsys-vm.service") not in host.commands
-    assert "rerun with --restart" in capsys.readouterr().out
+    assert "Settings reloaded. Running VMs keep going." in capsys.readouterr().out
 
 
 def test_install_refuses_restart_only_changes_while_vms_may_run(host):
@@ -1092,57 +1120,7 @@ def installed(monkeypatch):
     monkeypatch.setattr(installer, "installed_rules", lambda: state["rules"])
     monkeypatch.setattr(installer, "installed_digest", lambda path: state["digest"])
     monkeypatch.setattr(installer, "installed_text", lambda path: state["files"].get(path, ""))
-    state["stale"] = False
-    monkeypatch.setattr(installer, "controller_stale", lambda: state["stale"])
     return state
-
-
-def test_pending_restarts_a_controller_still_running_older_code(installed):
-    installed["stale"] = True
-    assert installer.pending(VALUES, SOURCE) == "restart"
-
-
-@pytest.mark.parametrize(
-    ("started", "changed", "stale"),
-    [
-        ("@1000\n", "999\n", False),
-        ("@1000", "1000", False),
-        ("@1000", "1001", True),
-        ("", "999", True),
-        ("n/a", "999", True),
-        ("@1000", "x", True),
-        (None, "999", True),
-    ],
-)
-def test_controller_stale_compares_the_program_with_the_controller_start(
-    monkeypatch, started, changed, stale
-):
-    seen = []
-
-    def command(*args, **options):
-        seen.append((args, options))
-        if args[0] == "systemctl":
-            if started is None:
-                raise subprocess.CalledProcessError(1, args)
-            return started
-        return changed
-
-    monkeypatch.setattr(installer, "command", command)
-    assert installer.controller_stale() is stale
-    assert seen[0] == (
-        (
-            "systemctl",
-            "show",
-            "--timestamp=unix",
-            "-p",
-            "ExecMainStartTimestamp",
-            "--value",
-            "engsys-vm.service",
-        ),
-        {"sudo": True, "capture": True, "quiet": True},
-    )
-    if started is not None:
-        assert seen[1][0] == ("stat", "-c", "%Y", "--", str(installer.PROGRAM))
 
 
 def test_pending_is_none_when_code_and_settings_match(installed):

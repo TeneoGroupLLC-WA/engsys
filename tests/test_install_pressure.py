@@ -87,6 +87,7 @@ def host(monkeypatch, tmp_path):
     home = tmp_path / "etc" / "pressure"
     monkeypatch.setattr(installer, "HOME", home)
     monkeypatch.setattr(installer, "PROGRAM", home / "pressure.py")
+    monkeypatch.setattr(installer, "RESTART_OWED", home / "restart-owed")
     monkeypatch.setattr(installer.pressure, "SETTINGS", home / "settings.env")
     monkeypatch.setattr(installer, "SYSTEMD", tmp_path / "systemd")
     published = {}
@@ -113,6 +114,7 @@ def host(monkeypatch, tmp_path):
         ("older", "active", "restart"),
         ("unit", "active", "restart"),
         ("no-unit", "active", "restart"),
+        ("owed", "active", "restart"),
     ],
 )
 def test_apply_publishes_and_reloads_only_an_unchanged_running_governor(
@@ -128,6 +130,8 @@ def test_apply_publishes_and_reloads_only_an_unchanged_running_governor(
         if installed != "no-unit":
             systemd.mkdir()
             (systemd / "engsys-pressure.service").write_text("x")
+        if installed == "owed":
+            (home / "restart-owed").write_text("")
     texts = {
         home / "pressure.py": "old" if installed == "older" else current,
         systemd / "engsys-pressure.service": "old"
@@ -159,9 +163,11 @@ def test_apply_publishes_and_reloads_only_an_unchanged_running_governor(
             "engsys-pressure.service",
             capture=True,
         ),
+        *([call("touch", "--", str(home / "restart-owed"), sudo=True)] * (action == "restart")),
         call("systemctl", "daemon-reload", sudo=True),
         call("systemctl", "enable", "engsys-pressure.service", sudo=True),
         call("systemctl", action, "engsys-pressure.service", sudo=True),
+        *([call("rm", "-f", "--", str(home / "restart-owed"), sudo=True)] * (action == "restart")),
     ]
     JOURNALS.assert_called_once()
     namespace, retention, _ = JOURNALS.call_args.args
