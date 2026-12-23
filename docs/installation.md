@@ -246,7 +246,7 @@ The [deploy service](deployment.md#deploy-the-engsys-host-services) keeps the pr
 
 1. In the repository's **Settings > Deploy keys**, add a read-only key. Put its private half at `/etc/engsys/deploy/github-deploy-key`, owned by root with mode `0600`.
 2. Create `/etc/engsys/deploy` with mode `0700`. In it, write `deploy.env` with `ENGSYS_DEPLOY_REPOSITORY`, `ENGSYS_DEPLOY_KEY_FILE`, and optionally `ENGSYS_DEPLOY_INTERVAL_MIN`, `ENGSYS_METRICS_TEXTFILE_DIR`, and the log settings. Copy the settings each component uses into `pressure.env` and `vm.env`. Each file must be owned by root with mode `0600`. A missing component file leaves that component alone.
-3. From a checkout of the deployment branch's tip, upgrade the VM pool by hand with `--apply --restart --now`, at a quiet time: it ends running VM jobs. This step is required. An older controller cannot drain for the deploy service's restart, and an older installer could leave the controller running code older than its files, which the deploy service cannot detect.
+3. If you wrote `vm.env`, then from a checkout of the deployment branch's tip, upgrade the VM pool by hand with `--apply --restart --now`, at a quiet time: it ends running VM jobs. This step is required for a pool the deploy service will manage. An older controller cannot drain for the deploy service's restart, and an older installer could leave the controller running code older than its files, which the deploy service cannot detect.
 4. Preview, then install the service from a checkout of the deployment branch. This installer runs as root, because the settings are root-only:
 
 ```bash

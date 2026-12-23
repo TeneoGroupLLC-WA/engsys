@@ -170,6 +170,12 @@ def write_atomic(path: Path, content: str, mode: int) -> None:
         except BaseException:
             os.unlink(out.name)
             raise
+    # Sync the folder too, so the rename survives a power loss.
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 def save_state(path: Path, state: State) -> None:
@@ -445,12 +451,13 @@ def deploy(
     return "deployed"
 
 
-def applying(state: State, release: Path) -> None:
-    """Forget the deployed settings on disk before changing the host, so a run that stops
-    partway, even by a reboot, never leaves a record that the host matches them."""
+def staging(state: State, git: Git, commit: str) -> Path:
+    """Forget the deployed settings on disk before staging, and so before any change to the
+    host, so a run that stops partway, even by a reboot, never leaves a record that the host
+    matches them. A failure here is an error, not a hold."""
     state.settings = None
     save_state(STATE, state)
-    apply(release, SNAPSHOT)
+    return stage(git, commit)
 
 
 def run(*, now: Callable[[], float] = time.time) -> int:
@@ -479,8 +486,8 @@ def run(*, now: Callable[[], float] = time.time) -> int:
                 git,
                 state,
                 digest,
-                stage_release=lambda commit: stage(git, commit),
-                apply_release=lambda release: applying(state, release),
+                stage_release=lambda commit: staging(state, git, commit),
+                apply_release=lambda release: apply(release, SNAPSHOT),
                 now=now,
             )
         state.counts[outcome] = state.counts.get(outcome, 0) + 1

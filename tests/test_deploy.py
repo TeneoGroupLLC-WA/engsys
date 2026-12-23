@@ -663,17 +663,16 @@ def test_run_wires_the_real_stage_and_apply(monkeypatch, paths):
         deploy, "apply", lambda release, settings: applied.append((release, settings))
     )
     assert deploy.run() == 0
+    seen["apply"](Path("/releases/x"))
+    assert applied == [(Path("/releases/x"), paths.state / "settings")]
     deploy.save_state(paths.state / "state.json", deploy.State("a" * 40, "digest"))
     state = deploy.load_state(paths.state / "state.json")
     monkeypatch.setattr(
         deploy,
-        "apply",
-        lambda release, settings: applied.append(
-            (release, settings, deploy.load_state(paths.state / "state.json").settings)
-        ),
+        "stage",
+        lambda git, commit: (git, commit, deploy.load_state(paths.state / "state.json").settings),
     )
-    deploy.applying(state, Path("/releases/x"))
-    assert applied == [(Path("/releases/x"), paths.state / "settings", None)]
+    assert deploy.staging(state, "git", EXAMPLE) == ("git", EXAMPLE, None)
     assert state.settings is None
     assert (paths.state / "settings" / "deploy.env").is_file()
     assert seen["stage"][1] == EXAMPLE and isinstance(seen["stage"][0], deploy.Git)
