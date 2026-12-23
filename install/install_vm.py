@@ -260,6 +260,32 @@ def installed_digest(path: Path) -> str:
     return listing.split(" ", 1)[0]
 
 
+def controller_stale() -> bool:
+    """Whether the program changed after the running controller started. A reload keeps the
+    old code, so a manual apply without --restart leaves it running. Unknown counts as stale."""
+    try:
+        started = command(
+            "systemctl",
+            "show",
+            "--timestamp=unix",
+            "-p",
+            "ExecMainStartTimestamp",
+            "--value",
+            CONTROLLER_UNIT,
+            sudo=True,
+            capture=True,
+            quiet=True,
+        ).strip()
+        changed = command(
+            "stat", "-c", "%Y", "--", str(PROGRAM), sudo=True, capture=True, quiet=True
+        ).strip()
+    except subprocess.CalledProcessError:
+        return True
+    if not re.fullmatch(r"@[0-9]+", started) or not re.fullmatch(r"[0-9]+", changed):
+        return True
+    return int(changed) >= int(started[1:])
+
+
 def pending(values: dict[str, str], source: Path) -> str:
     """What applying these settings and this code would take: none, reload, restart, start, or
     disable. The deploy service uses it to leave an unchanged pool alone."""
@@ -276,6 +302,7 @@ def pending(values: dict[str, str], source: Path) -> str:
         or installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest()
         or installed_text(SYSTEMD / NETWORK_UNIT) != network_unit()
         or installed_text(SYSTEMD / CONTROLLER_UNIT) != controller_unit(exporter)
+        or controller_stale()
     )
     if restart:
         return "restart"

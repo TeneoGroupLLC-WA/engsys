@@ -105,19 +105,23 @@ def parse(values: dict[str, str]) -> Config:
 
 
 def check_private(key: Path) -> None:
-    """Each run checks that only root can read the key or change its folder, so another account
-    cannot swap the key between runs."""
-    folder, info = key.parent.lstat(), key.lstat()
+    """Each run checks that only root can read the key or change any folder above it, so
+    another account cannot swap or move the key between runs."""
+    info = key.lstat()
+    folders = [folder.lstat() for folder in key.parents]
     if (
-        not stat.S_ISDIR(folder.st_mode)
-        or folder.st_uid != OWNER
-        or folder.st_mode & 0o022
-        or not stat.S_ISREG(info.st_mode)
+        not stat.S_ISREG(info.st_mode)
         or info.st_uid != OWNER
         or info.st_mode & 0o077
+        or any(
+            not stat.S_ISDIR(folder.st_mode)
+            or folder.st_uid not in (0, OWNER)
+            or folder.st_mode & 0o022
+            for folder in folders
+        )
     ):
         raise DeployError(
-            f"The deploy key must be root's, mode 0600, in a folder only root can change: {key}."
+            f"The deploy key must be root's, mode 0600, under folders only root can change: {key}."
         )
 
 
@@ -143,8 +147,7 @@ def load_state(path: Path) -> State:
     if any(value is not None and not COMMIT.fullmatch(str(value)) for value in commits):
         raise DeployError(f"The deploy state file is invalid: {path}.")
     if not isinstance(state.counts, dict) or not all(
-        key in OUTCOMES and type(value) is int and value >= 0
-        for key, value in state.counts.items()
+        key in OUTCOMES and type(value) is int and value >= 0 for key, value in state.counts.items()
     ):
         raise DeployError(f"The deploy state file is invalid: {path}.")
     return state
@@ -279,9 +282,7 @@ def source_of(git: Git, commit: str) -> str:
 
 def check(git: Git, candidate: str, deployed: str | None) -> str:
     """Return the source commit the candidate deploys, or explain why it cannot deploy."""
-    rollback = (
-        "Roll back with a reviewed revert on the source branch, then promote it."
-    )
+    rollback = "Roll back with a reviewed revert on the source branch, then promote it."
     if deployed is not None and not git.ancestor(deployed, candidate):
         raise DeployError(
             f"{candidate[:12]} does not descend from the deployed {deployed[:12]}. {rollback}"
@@ -361,10 +362,7 @@ def metrics(state: State, outcome: str, now: float) -> str:
         ),
         "# HELP engsys_deploy_outcome 1 for the outcome of the last run.",
         "# TYPE engsys_deploy_outcome gauge",
-        *(
-            f'engsys_deploy_outcome{{outcome="{name}"}} {int(name == outcome)}'
-            for name in OUTCOMES
-        ),
+        *(f'engsys_deploy_outcome{{outcome="{name}"}} {int(name == outcome)}' for name in OUTCOMES),
         "# HELP engsys_deploy_held 1 while a release is held after a failure.",
         "# TYPE engsys_deploy_held gauge",
         f"engsys_deploy_held {int(state.held is not None)}",
@@ -445,22 +443,28 @@ def run(*, retry: bool = False, now: Callable[[], float] = time.time) -> int:
         if not owner:
             print("Another deploy is running.")
             return 0
-        config = parse(read_env(SETTINGS))
-        check_private(config.key_file)
+        # Read the settings once: fetch, apply and the recorded digest all use this copy.
         digest = snapshot(SETTINGS_DIR, SNAPSHOT)
+        config = parse(read_env(SNAPSHOT / "deploy.env"))
         state = load_state(STATE)
         if retry:
             state.held = state.held_settings = None
         git = Git(config)
-        outcome = deploy(
-            config,
-            git,
-            state,
-            digest,
-            stage_release=lambda commit: stage(git, commit),
-            apply_release=lambda release: apply(release, SNAPSHOT),
-            now=now,
-        )
+        try:
+            check_private(config.key_file)
+        except (DeployError, OSError) as error:
+            print(f"Cannot use the deploy key: {error}", file=sys.stderr)
+            outcome = "error"
+        else:
+            outcome = deploy(
+                config,
+                git,
+                state,
+                digest,
+                stage_release=lambda commit: stage(git, commit),
+                apply_release=lambda release: apply(release, SNAPSHOT),
+                now=now,
+            )
         state.counts[outcome] = state.counts.get(outcome, 0) + 1
         save_state(STATE, state)
         if state.deployed is not None and RELEASES.is_dir():

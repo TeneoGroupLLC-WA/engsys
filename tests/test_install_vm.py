@@ -1084,7 +1084,57 @@ def installed(monkeypatch):
     monkeypatch.setattr(installer, "installed_rules", lambda: state["rules"])
     monkeypatch.setattr(installer, "installed_digest", lambda path: state["digest"])
     monkeypatch.setattr(installer, "installed_text", lambda path: state["files"].get(path, ""))
+    state["stale"] = False
+    monkeypatch.setattr(installer, "controller_stale", lambda: state["stale"])
     return state
+
+
+def test_pending_restarts_a_controller_still_running_older_code(installed):
+    installed["stale"] = True
+    assert installer.pending(VALUES, SOURCE) == "restart"
+
+
+@pytest.mark.parametrize(
+    ("started", "changed", "stale"),
+    [
+        ("@1000\n", "999\n", False),
+        ("@1000", "1000", True),
+        ("@1000", "1001", True),
+        ("", "999", True),
+        ("n/a", "999", True),
+        ("@1000", "x", True),
+        (None, "999", True),
+    ],
+)
+def test_controller_stale_compares_the_program_with_the_controller_start(
+    monkeypatch, started, changed, stale
+):
+    seen = []
+
+    def command(*args, **options):
+        seen.append((args, options))
+        if args[0] == "systemctl":
+            if started is None:
+                raise subprocess.CalledProcessError(1, args)
+            return started
+        return changed
+
+    monkeypatch.setattr(installer, "command", command)
+    assert installer.controller_stale() is stale
+    assert seen[0] == (
+        (
+            "systemctl",
+            "show",
+            "--timestamp=unix",
+            "-p",
+            "ExecMainStartTimestamp",
+            "--value",
+            "engsys-vm.service",
+        ),
+        {"sudo": True, "capture": True, "quiet": True},
+    )
+    if started is not None:
+        assert seen[1][0] == ("stat", "-c", "%Y", "--", str(installer.PROGRAM))
 
 
 def test_pending_is_none_when_code_and_settings_match(installed):

@@ -122,10 +122,12 @@ def install(values: dict[str, str], *, apply: bool, root: Path, start: bool = Tr
     """Install the deploy service. `start` starts the timer: the operator's bootstrap does.
     A deployed release only restarts a running timer, so a timer stopped for maintenance stays
     stopped."""
+    # Validate every input before the first change, so a failure leaves the old service whole.
     try:
         config = deploy.parse(values)
     except deploy.DeployError as error:
         raise InstallError(str(error)) from error
+    retention = journal_retention(values)
     components = [name for name in deploy.COMPONENTS if (deploy.SETTINGS_DIR / name).exists()]
     print(
         f"{TIMER} deploys {config.target} every {config.interval_min} min from "
@@ -153,11 +155,12 @@ def install(values: dict[str, str], *, apply: bool, root: Path, start: bool = Tr
             (stage / name).write_text(text, encoding="utf-8")
         (stage / "engsys-deploy.pyz").write_bytes(zipapp(root))
         smoke_test(stage / "engsys-deploy.pyz")
+        # The journal step checks its folders, so run it before the program changes.
+        publish_journal(NAMESPACE, retention, stage)
         publish(stage / "engsys-deploy.pyz", PROGRAM)
         publish(stage / "known_hosts", deploy.KNOWN_HOSTS)
         publish(stage / SERVICE, SYSTEMD / SERVICE)
         publish(stage / TIMER, SYSTEMD / TIMER)
-        publish_journal(NAMESPACE, journal_retention(values), stage)
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "enable", TIMER, sudo=True)
     command("systemctl", "start" if start else "try-restart", TIMER, sudo=True)

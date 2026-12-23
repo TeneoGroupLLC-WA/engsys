@@ -141,13 +141,20 @@ def test_install_checks_then_publishes_and_enables_the_timer(host):
         ("command", "systemctl", "enable", "engsys-deploy.timer"),
         ("command", "systemctl", "start", "engsys-deploy.timer"),
     ]
-    assert ("publish_journal", "engsys-deploy") == host.calls[-4][:2]
+    names = [call[0] for call in host.calls]
+    assert names.index("publish_journal") < names.index("publish")
     assert host.smoked == [install_deploy.PROGRAM.name]
 
 
 def test_install_from_a_release_restarts_only_a_running_timer(host):
     install_deploy.install(VALUES, apply=True, root=ROOT, start=False)
     assert host.calls[-1] == ("command", "systemctl", "try-restart", "engsys-deploy.timer")
+
+
+def test_install_validates_log_settings_before_any_change(host):
+    with pytest.raises(install_deploy.InstallError, match="ENGSYS_LOG_RETENTION_DAYS"):
+        install_deploy.install(VALUES | {"ENGSYS_LOG_RETENTION_DAYS": "0"}, apply=True, root=ROOT)
+    assert host.calls == []
 
 
 def test_install_skips_the_exporter_check_without_one(host):

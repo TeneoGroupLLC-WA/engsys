@@ -614,9 +614,7 @@ def test_run_fails_on_a_failed_or_errored_pass(monkeypatch, paths, outcome):
     assert deploy.load_state(paths.state / "state.json").counts == {outcome: 1}
 
 
-def test_run_keeps_a_hold_without_retry_and_skips_metrics_without_an_exporter(
-    monkeypatch, paths
-):
+def test_run_keeps_a_hold_without_retry_and_skips_metrics_without_an_exporter(monkeypatch, paths):
     key = paths.settings / "github-deploy-key"
     values = VALUES | {"ENGSYS_DEPLOY_KEY_FILE": str(key)}
     private(paths.settings / "deploy.env", "\n".join(f"{k}={v}" for k, v in values.items()))
@@ -694,6 +692,44 @@ def test_check_private_requires_a_root_only_key_and_folder(monkeypatch, tmp_path
     link.symlink_to(folder)
     with pytest.raises(deploy.DeployError):
         deploy.check_private(link / "real")
+
+
+def test_check_private_refuses_a_writable_folder_higher_up(monkeypatch, tmp_path):
+    monkeypatch.setattr(deploy, "OWNER", os.geteuid())
+    outer = tmp_path / "outer"
+    folder = outer / "deploy"
+    folder.mkdir(parents=True, mode=0o700)
+    key = folder / "key"
+    private(key, "key")
+    outer.chmod(0o700)
+    deploy.check_private(key)
+    outer.chmod(0o777)
+    with pytest.raises(deploy.DeployError, match="under folders only root can change"):
+        deploy.check_private(key)
+    outer.chmod(0o700)
+
+
+def test_run_counts_an_unusable_key_as_an_error_and_writes_metrics(monkeypatch, paths, capsys):
+    (paths.settings / "github-deploy-key").chmod(0o644)
+    monkeypatch.setattr(deploy, "deploy", lambda *args, **options: pytest.fail("ran"))
+    assert deploy.run() == 1
+    assert deploy.load_state(paths.state / "state.json").counts == {"error": 1}
+    text = (paths.root / "textfile" / deploy.METRICS).read_text()
+    assert 'engsys_deploy_outcome{outcome="error"} 1' in text
+    assert "Cannot use the deploy key" in capsys.readouterr().err
+
+
+def test_run_reads_its_settings_from_the_snapshot(monkeypatch, paths):
+    read = []
+    original = deploy.read_env
+    monkeypatch.setattr(deploy, "read_env", lambda path: read.append(path) or original(path))
+    monkeypatch.setattr(deploy, "deploy", lambda *args, **options: "current")
+    deploy.run()
+    assert paths.state / "settings" / "deploy.env" in read
+    assert paths.settings / "deploy.env" in read
+    assert read.index(paths.settings / "deploy.env") < read.index(
+        paths.state / "settings" / "deploy.env"
+    )
 
 
 def test_main_requires_root(monkeypatch, capsys):
