@@ -370,7 +370,7 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
         (net.IPTABLES, "-w", "-n", "-L", "DOCKER-USER"): (0, ""),
         (net.IPTABLES, "-w", "-C"): checked,
         (net.IPTABLES, "-w", "-D"): deleted,
-        (net.IP, "-j", "link", "show", "master", net.BRIDGE): (0, json.dumps([{"ifname": "x"}])),
+        (net.IP, "-j", "link", "show"): (0, json.dumps([{"ifname": "x"}])),
     }
     shell = Shell(replies)
     net.unload(shell, state)
@@ -382,7 +382,6 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
     absent = Shell({(net.IPTABLES,): (1, ""), (net.IP, "link", "show"): (1, "", "does not exist")})
     net.unload(absent, state)
     assert (net.IP, "link", "delete", "dev", net.BRIDGE) not in absent.calls
-    assert not any(call[:3] == (net.IP, "-j", "link") for call in absent.calls)
     failing = Shell(
         {
             (net.NFT, "destroy"): (1, "", "netlink error"),
@@ -398,10 +397,10 @@ def test_unload_removes_everything_and_tolerates_absence(tmp_path):
 
 def test_unload_refuses_while_vm_taps_remain(tmp_path):
     links = [{"ifname": "engsys-vmt2"}, {"ifname": "other0"}, {"ifname": "engsys-vmt5"}, {}]
-    shell = Shell({(net.IP, "-j", "link", "show", "master", net.BRIDGE): (0, json.dumps(links))})
+    shell = Shell({(net.IP, "-j", "link", "show"): (0, json.dumps(links))})
     with pytest.raises(net.NetworkError, match="taps remain: engsys-vmt2, engsys-vmt5"):
         net.unload(shell, tmp_path)
-    assert len(shell.calls) == 2
+    assert shell.calls == [(net.IP, "-j", "link", "show")]
 
 
 def test_read_env_skips_comments_and_blank_lines(tmp_path):
@@ -414,13 +413,18 @@ def test_main_runs_each_action(tmp_path, monkeypatch, capsys):
     path = tmp_path / "settings.env"
     path.write_text("".join(f"{k}={v}\n" for k, v in VALUES.items()))
     seen = []
-    monkeypatch.setattr(net, "load", lambda network, run: seen.append(("load", network.subnet)))
-    monkeypatch.setattr(net, "unload", lambda run: seen.append(("unload",)))
+    monkeypatch.setattr(
+        net, "load", lambda network, run, persist: seen.append(("load", network.subnet, persist))
+    )
+    monkeypatch.setattr(net, "unload", lambda run, persist: seen.append(("unload", persist)))
     monkeypatch.setattr(net, "check", lambda network, run: [])
     assert net.main(["load", "--settings", str(path)]) == 0
     assert net.main(["unload", "--settings", str(path)]) == 0
     assert net.main(["check", "--settings", str(path)]) == 0
-    assert seen == [("load", ipaddress.IPv4Network("10.231.0.0/24")), ("unload",)]
+    assert seen == [
+        ("load", ipaddress.IPv4Network("10.231.0.0/24"), net.PERSIST),
+        ("unload", net.PERSIST),
+    ]
     monkeypatch.setattr(net, "check", lambda network, run: ["IPv4 forwarding is off.", "x"])
     assert net.main(["check", "--settings", str(path)]) == 1
     assert capsys.readouterr().err == "IPv4 forwarding is off.\nx\n"
@@ -527,3 +531,55 @@ def test_a_failed_digest_capture_publishes_nothing(tmp_path, network):
     with pytest.raises(net.NetworkError, match="table is missing"):
         net.load(other, shell, forwarding, state)
     assert ((state / "network.nft").read_text(), (state / "network.sha256").read_text()) == before
+
+
+def test_load_and_unload_keep_a_persistent_copy_for_the_host_firewall(tmp_path, network):
+    persist = tmp_path / "etc" / "network.nft"
+    persist.parent.mkdir()
+    replies = tables() | routes() | {(net.IPTABLES,): (1, "")}
+    net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state", persist)
+    assert persist.read_text() == net.rules(network)
+    assert not persist.with_name("network.nft.new").exists()
+    order = []
+    shell = Shell(
+        {
+            (net.IP, "link", "show"): (1, "", "does not exist"),
+            (net.IPTABLES,): (1, ""),
+            (net.NFT, "destroy"): lambda args: order.append(persist.exists()) or (0, ""),
+        }
+    )
+    net.unload(shell, tmp_path / "state", persist)
+    assert not persist.exists() and order == [False, False]
+    assert net.HOST_INCLUDE == 'include "/etc/engsys/vm/*.nft"'
+
+
+def test_load_keeps_a_matching_bridge_address_so_guests_keep_their_gateway(tmp_path, network):
+    replies = tables() | routes() | {(net.IPTABLES,): (1, "")}
+    present = [{"flags": ["DOWN"], "addr_info": [{"local": "10.231.0.1", "prefixlen": 24}]}]
+    replies[(net.IP, "-j", "-4", "address", "show", "dev", net.BRIDGE)] = (0, json.dumps(present))
+    shell = Shell(replies)
+    net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
+    assert not [
+        call for call in shell.calls if call[1:3] in (("address", "flush"), ("address", "add"))
+    ]
+    assert (net.IP, "link", "set", "dev", net.BRIDGE, "up") in shell.calls
+    extra = [*present, {"flags": [], "addr_info": [{"local": "10.9.0.1", "prefixlen": 24}]}]
+    replies[(net.IP, "-j", "-4", "address", "show", "dev", net.BRIDGE)] = (0, json.dumps(extra))
+    shell = Shell(replies)
+    net.load(network, shell, tmp_path / "fwd", tmp_path / "state")
+    assert (net.IP, "address", "flush", "dev", net.BRIDGE) in shell.calls
+
+
+def test_load_stages_the_persistent_copy_before_changing_the_host(tmp_path, network):
+    persist = tmp_path / "etc" / "network.nft"
+    persist.parent.mkdir()
+    persist.write_text("old")
+    staged = []
+    replies = tables() | routes() | {(net.IPTABLES,): (1, "")}
+    replies[(net.NFT, "--check")] = lambda args: (
+        staged.append(persist.with_name("network.nft.new").read_text()) or (0, "")
+    )
+    replies[(net.NFT, "--file")] = (1, "", "boom")
+    with pytest.raises(net.NetworkError):
+        net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state", persist)
+    assert staged == [net.rules(network)] and persist.read_text() == "old"

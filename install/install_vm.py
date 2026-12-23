@@ -1,0 +1,531 @@
+"""Install the single-use VM runner pool on a host, or apply changed VM settings.
+
+Creates the VM group and the 16 slot accounts, gives the group sole access to /dev/kvm,
+installs the controller, launcher, and network modules as one zipapp, and installs the VM
+network and controller units. The controller starts only when ENGSYS_VM_ENABLED=true.
+"""
+
+from __future__ import annotations
+
+import argparse
+import grp
+import io
+import os
+import pwd
+import re
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import vm_controller, vm_launcher, vm_network
+from .install_common import (
+    InstallError,
+    command,
+    guard_operator,
+    journal_retention,
+    require_ubuntu,
+    settings,
+)
+from .install_job_slots import publish, publish_journal
+from .install_runner import NFT_CONFIG, SYSTEMD, check_root, directory, root_text
+
+HOME = vm_controller.SETTINGS.parent
+LIBRARY = Path("/usr/local/lib/engsys/vm")
+PROGRAM = LIBRARY / "engsys-vm.pyz"
+UDEV = Path("/etc/udev/rules.d/60-engsys-vm-kvm.rules")
+NETWORK_UNIT = "engsys-vm-network.service"
+CONTROLLER_UNIT = "engsys-vm.service"
+WANTS = "multi-user.target.wants"
+# Keys the VM units read. Everything else in the deployment file stays out.
+KEYS = re.compile(
+    r"ENGSYS_(?:VM_(?!BUILD_)[A-Z0-9_]+|GITHUB_APP_ID|GITHUB_APP_KEY_FILE|PRESSURE_SAMPLE_SEC"
+    r"|PRIVATE_NETWORKS|FREE_BYTES|METRICS_TEXTFILE_DIR)"
+)
+# Settings that running VMs or slot records depend on. Changing one needs a drained restart.
+RESTART_KEYS = (
+    "ENGSYS_METRICS_TEXTFILE_DIR",
+    "ENGSYS_PRIVATE_NETWORKS",
+    "ENGSYS_VM_DNS_RESOLVERS",
+    "ENGSYS_VM_GROUP",
+    "ENGSYS_VM_HOST_ID",
+    "ENGSYS_VM_IMAGE",
+    "ENGSYS_VM_ORGANIZATION",
+    "ENGSYS_VM_SUBNET",
+    "ENGSYS_VM_UID_BASE",
+    "ENGSYS_VM_VCPUS",
+)
+MODULES = ("__init__.py", "vm_controller.py", "vm_launcher.py", "vm_network.py")
+ENTRY = '''"""engsys VM runner pool: `controller OUTPUT` or `network load|check|unload`."""
+
+import sys
+
+from install import vm_controller, vm_network
+
+if __name__ == "__main__":
+    action, arguments = (sys.argv[1:2] or [""])[0], sys.argv[2:]
+    if action == "controller":
+        sys.exit(vm_controller.main(arguments))
+    if action == "network":
+        sys.exit(vm_network.main(arguments))
+    print("Usage: engsys-vm.pyz controller OUTPUT | network load|check|unload", file=sys.stderr)
+    sys.exit(2)
+'''
+
+
+def vm_settings(values: dict[str, str]) -> dict[str, str]:
+    """Keep only the VM keys, and check them as the controller, launcher, and network will."""
+    chosen = {key: value for key, value in values.items() if KEYS.fullmatch(key)}
+    try:
+        vm_controller.parse(chosen)
+        vm_network.parse(chosen)
+        vm_launcher.check_values(chosen)
+    except ValueError as error:
+        raise InstallError(str(error)) from error
+    # The controller runs with ProtectHome, so it cannot read a key in a home directory.
+    if vm_launcher.hidden(Path(chosen["ENGSYS_GITHUB_APP_KEY_FILE"])):
+        raise InstallError("Keep ENGSYS_GITHUB_APP_KEY_FILE outside home directories.")
+    return chosen
+
+
+def render(chosen: dict[str, str]) -> str:
+    return "".join(f"{key}={chosen[key]}\n" for key in sorted(chosen))
+
+
+def parse_env(text: str) -> dict[str, str]:
+    pairs = (line.split("=", 1) for line in text.splitlines() if "=" in line)
+    return {key: value for key, value in pairs}
+
+
+def installed_settings() -> dict[str, str]:
+    """The settings the running pool was given, or none on a first install."""
+    try:
+        return parse_env(command("cat", "--", str(vm_controller.SETTINGS), sudo=True, capture=True))
+    except subprocess.CalledProcessError:
+        return {}
+
+
+def installed_rules() -> str:
+    try:
+        return command("cat", "--", str(vm_network.PERSIST), sudo=True, capture=True)
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def require_slots_stopped() -> None:
+    """Refuse to go on while any VM's unit still runs, so no guest outlives its network."""
+    running = command(
+        "systemctl",
+        "list-units",
+        "--plain",
+        "--no-legend",
+        "--state=active,activating,deactivating,reloading",
+        "engsys-vm-slot*.service",
+        capture=True,
+    ).split()
+    units = [word for word in running if word.endswith(".service")]
+    if units:
+        raise InstallError(f"VMs are still running: {', '.join(units)}. Rerun once they stop.")
+
+
+def check_host(chosen: dict[str, str]) -> None:
+    """Run the controller's memory check and the network's route check before any change."""
+    try:
+        vm_controller.check_host(vm_controller.parse(chosen), vm_controller.meminfo("MemTotal"))
+    except ValueError as error:
+        raise InstallError(str(error)) from error
+    overlapping = vm_network.routes_overlap(vm_network.parse(chosen), vm_network.execute)
+    if overlapping:
+        raise InstallError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
+
+
+def check_key(path: str) -> None:
+    """Resolve the App key as root, as the controller will, and keep it outside home."""
+    resolved = command("readlink", "-e", "--", path, sudo=True, capture=True).strip()
+    if vm_launcher.hidden(Path(resolved)):
+        raise InstallError("ENGSYS_GITHUB_APP_KEY_FILE leads into a home directory.")
+    command("test", "-f", resolved, "-a", "-s", resolved, sudo=True)
+
+
+def controller_active() -> bool:
+    state = command(
+        "systemctl", "show", "-p", "ActiveState", "--value", CONTROLLER_UNIT, capture=True
+    )
+    return state.strip() in ("active", "reloading", "activating")
+
+
+def enabled(values: dict[str, str]) -> bool:
+    flag = values.get("ENGSYS_VM_ENABLED", "false")
+    if flag not in ("true", "false"):
+        raise InstallError("Set ENGSYS_VM_ENABLED to true or false.")
+    return flag == "true"
+
+
+def zipapp(source: Path) -> bytes:
+    """Bundle the VM modules so they import each other under `python3 -I`."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in MODULES:
+            info = zipfile.ZipInfo(f"install/{name}", date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 << 16
+            archive.writestr(info, (source / name).read_bytes())
+        info = zipfile.ZipInfo("__main__.py", date_time=(1980, 1, 1, 0, 0, 0))
+        info.external_attr = 0o644 << 16
+        archive.writestr(info, ENTRY)
+    return buffer.getvalue()
+
+
+def udev_rule(group: str) -> str:
+    return f'KERNEL=="kvm", GROUP="{group}", MODE="0660"\n'
+
+
+def network_unit() -> str:
+    return f"""[Unit]
+Description=engsys VM runner network
+Wants=network-online.target
+After=network-online.target nftables.service docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I {PROGRAM} network load
+ExecReload=/usr/bin/python3 -I {PROGRAM} network load
+ExecStop=/usr/bin/python3 -I {PROGRAM} network unload
+UMask=0077
+LogNamespace={vm_launcher.LOG_NAMESPACE}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def controller_unit(exporter: Path) -> str:
+    # No PrivateTmp: the launcher checks the shared /tmp for files left by a slot UID.
+    return f"""[Unit]
+Description=engsys VM runner controller
+Requires={NETWORK_UNIT}
+After={NETWORK_UNIT} engsys-pressure.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I {PROGRAM} controller {exporter / "engsys-vm.prom"}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=10s
+TimeoutStopSec=300
+StateDirectory=engsys-vm
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+LogNamespace={vm_launcher.LOG_NAMESPACE}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def nft_commands(text: str) -> list[str]:
+    """Split an nftables file into its top-level commands: join continued lines, drop
+    comments, split on newlines and semicolons outside quotes, and skip lines inside blocks.
+    Whitespace inside a command is collapsed."""
+    commands: list[str] = []
+    current: list[str] = []
+    quoted = False
+    depth = start = 0
+    blank = True  # Whether the physical line so far holds only whitespace.
+    joined = text
+    index = 0
+    while index < len(joined):
+        char = joined[index]
+        if char == '"':
+            quoted = not quoted
+        elif char in "{}" and not quoted:
+            depth += 1 if char == "{" else -1
+        elif char == "\\" and joined[index + 1 : index + 2] == "\n" and not quoted:
+            # A continued line. Checked after comments are skipped, as nftables reads it.
+            current.append(" ")
+            index += 2
+            blank = True
+            continue
+        elif char == "#" and not quoted:
+            end = joined.find("\n", index)
+            # nftables drops a comment-only line whole, newline included, so it does not end
+            # a continued command. An inline comment's newline still ends its command.
+            index = len(joined) if end < 0 else end + (1 if blank else 0)
+            continue
+        elif char in "\n;" and not quoted:
+            # Keep only top-level commands: those that start outside any block.
+            if start == 0:
+                commands.append(" ".join("".join(current).split()))
+            current = []
+            start = depth
+            blank = blank if char == ";" else True
+            index += 1
+            continue
+        if not char.isspace():
+            blank = False
+        current.append(char)
+        index += 1
+    if start == 0:
+        commands.append(" ".join("".join(current).split()))
+    return [item for item in commands if item]
+
+
+def check_include(text: str) -> None:
+    """Require the host firewall to include the VM rules after its last flush."""
+    commands = nft_commands(text)
+    flushes = [index for index, item in enumerate(commands) if re.match(r"flush\s+ruleset\b", item)]
+    includes = [index for index, item in enumerate(commands) if item == vm_network.HOST_INCLUDE]
+    if not includes or (flushes and includes[-1] < flushes[-1]):
+        raise InstallError(
+            f"Add this top-level line to {NFT_CONFIG}, after any flush ruleset: "
+            f"{vm_network.HOST_INCLUDE}"
+        )
+
+
+def check_tools(paths: tuple[Path, ...] = (vm_launcher.KVM,)) -> None:
+    """Refuse before changing anything when the host cannot run VMs."""
+    if not paths[0].exists():
+        raise InstallError("/dev/kvm is missing: enable hardware or nested virtualization.")
+    for tool in (vm_launcher.QEMU, vm_launcher.QEMU_IMG):
+        if not Path(tool).is_file():
+            raise InstallError(f"{tool} is missing: install qemu-system-x86 and qemu-utils.")
+
+
+def verify_kvm(gid: int, device: Path = vm_launcher.KVM) -> None:
+    info = device.stat()
+    if info.st_gid != gid or info.st_mode & 0o077 != 0o060:
+        raise InstallError("/dev/kvm did not take the VM group's rule. Check other udev rules.")
+
+
+def check_kvm_owner(group: str, device: Path = vm_launcher.KVM) -> None:
+    """Refuse to take /dev/kvm from a group other than Ubuntu's default or the VM group."""
+    try:
+        current = grp.getgrgid(device.stat().st_gid).gr_name
+    except KeyError:
+        current = ""
+    if current not in ("kvm", group):
+        raise InstallError(
+            f"/dev/kvm belongs to {current or 'an unknown group'}. Remove the rule that sets it "
+            f"before giving /dev/kvm to {group}."
+        )
+
+
+def check_identities(uid_base: int, group: str) -> list[int]:
+    """Check the group and slot accounts before changing anything. Return the slots to create."""
+    try:
+        entry = grp.getgrnam(group)
+    except KeyError:
+        entry = None
+    names = {vm_launcher.account(slot) for slot in range(vm_network.MAX_SLOTS)}
+    if entry is not None:
+        # Accept an existing group only if this installer made it: a slot account uses it.
+        everyone = pwd.getpwall()
+        if not any(item.pw_name in names and item.pw_gid == entry.gr_gid for item in everyone):
+            raise InstallError(
+                f"The group {group} already exists. Name a new group for ENGSYS_VM_GROUP; "
+                f"the installer creates it."
+            )
+        aliases = [
+            item.gr_name
+            for item in grp.getgrall()
+            if item.gr_gid == entry.gr_gid and item.gr_name != group
+        ]
+        if aliases:
+            raise InstallError(f"The GID of {group} is shared with {', '.join(aliases)}.")
+        primary = {item.pw_name for item in everyone if item.pw_gid == entry.gr_gid}
+        strangers = (set(entry.gr_mem) | primary) - names
+        if strangers:
+            raise InstallError(
+                f"Only VM slot accounts may belong to {group}: {', '.join(sorted(strangers))}."
+            )
+    missing = []
+    for slot in range(vm_network.MAX_SLOTS):
+        uid, name = uid_base + slot, vm_launcher.account(slot)
+        try:
+            account = pwd.getpwnam(name)
+        except KeyError:
+            try:
+                taken = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                missing.append(slot)
+                continue
+            raise InstallError(f"UID {uid} belongs to {taken}, not {name}.") from None
+        if (
+            entry is None
+            or (account.pw_uid, account.pw_gid, account.pw_shell)
+            != (uid, entry.gr_gid, "/usr/sbin/nologin")
+            or set(os.getgrouplist(name, entry.gr_gid)) != {entry.gr_gid}
+        ):
+            raise InstallError(
+                f"The account {name} does not match its VM slot identity. ENGSYS_VM_UID_BASE "
+                f"and ENGSYS_VM_GROUP are fixed once the slot accounts exist."
+            )
+    return missing
+
+
+def create_identities(uid_base: int, group: str, missing: list[int]) -> int:
+    try:
+        gid = grp.getgrnam(group).gr_gid
+    except KeyError:
+        command("groupadd", "--system", group, sudo=True)
+        gid = grp.getgrnam(group).gr_gid
+    for slot in missing:
+        command(
+            "useradd",
+            "--system",
+            "--uid",
+            str(uid_base + slot),
+            "--gid",
+            group,
+            "--home-dir",
+            "/nonexistent",
+            "--no-create-home",
+            "--shell",
+            "/usr/sbin/nologin",
+            vm_launcher.account(slot),
+            sudo=True,
+        )
+    return gid
+
+
+def disable() -> None:
+    """Stop the controller, which stops every VM, then remove the network and its rules."""
+    # Stop the controller and check that every VM stopped before the network goes away.
+    # On a host where the units were never installed, there is nothing to stop.
+    if (SYSTEMD / CONTROLLER_UNIT).exists():
+        command("systemctl", "disable", "--now", CONTROLLER_UNIT, sudo=True)
+    else:
+        if controller_active():
+            # The unit file is gone but the controller still runs: stop it anyway.
+            command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+        # Remove any boot link left behind, so restoring the file cannot start the pool.
+        command("rm", "-f", "--", str(SYSTEMD / WANTS / CONTROLLER_UNIT), sudo=True)
+    require_slots_stopped()
+    if (SYSTEMD / NETWORK_UNIT).exists():
+        command("systemctl", "disable", "--now", NETWORK_UNIT, sudo=True)
+    else:
+        command("rm", "-f", "--", str(SYSTEMD / WANTS / NETWORK_UNIT), sudo=True)
+    # Unload again directly: the unit may already be stopped with the network left behind.
+    # This refuses while a VM's tap remains, so the installer cannot report a false success.
+    if PROGRAM.exists():
+        command("python3", "-I", str(PROGRAM), "network", "unload", sudo=True)
+
+
+def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool = False) -> None:
+    if not enabled(values):
+        print(f"ENGSYS_VM_ENABLED=false: stop and disable {CONTROLLER_UNIT} and {NETWORK_UNIT}.")
+        if apply:
+            print("Stopping the VM pool ends any running VM job.")
+            disable()
+        return
+    chosen = vm_settings(values)
+    exporter = Path(values.get("ENGSYS_METRICS_TEXTFILE_DIR", ""))
+    if not re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", str(exporter)):
+        raise InstallError("Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path.")
+    uid_base, group, _, image = vm_launcher.check_values(chosen)
+    retention = journal_retention(values)
+    print(f"{NETWORK_UNIT} and {CONTROLLER_UNIT}")
+    print(f"Slot accounts {vm_launcher.account(0)}..{vm_launcher.account(15)} from UID {uid_base}")
+    if not apply:
+        return
+    # Check everything before the first change.
+    check_tools()
+    check_include(root_text(NFT_CONFIG))
+    check_kvm_owner(group)
+    check_root(exporter, must_exist=True)
+    for path in (HOME.parent, HOME, LIBRARY.parent, LIBRARY):
+        check_root(path)
+    check_key(chosen["ENGSYS_GITHUB_APP_KEY_FILE"])
+    check_host(chosen)
+    missing = check_identities(uid_base, group)
+    active = controller_active()
+    previous = installed_settings()
+    # Without the running pool's settings, assume every restart-only value changes.
+    changed = [key for key in RESTART_KEYS if not previous or previous.get(key) != chosen.get(key)]
+    # New code can generate different rules for the same settings.
+    if installed_rules() != vm_network.rules(vm_network.parse(chosen)):
+        changed.append("the VM network rules")
+    if active and changed and not restart:
+        raise InstallError(
+            f"Changing {', '.join(changed)} needs a restart, which ends running VM jobs. "
+            f"Let VM jobs finish, then rerun with --restart."
+        )
+    gid = create_identities(uid_base, group, missing)
+    directory(HOME, mode="0700")
+    directory(LIBRARY.parent)
+    directory(LIBRARY)
+    # Set the owner and mode only on a directory this installer creates.
+    if not image.parent.exists():
+        directory(image.parent, group=group, mode="0750")
+    with TemporaryDirectory(prefix="engsys-vm-") as folder:
+        stage = Path(folder)
+        staged = {
+            "settings.env": render(chosen),
+            "kvm.rules": udev_rule(group),
+            NETWORK_UNIT: network_unit(),
+            CONTROLLER_UNIT: controller_unit(exporter),
+        }
+        for name, text in staged.items():
+            (stage / name).write_text(text, encoding="utf-8")
+        (stage / "engsys-vm.pyz").write_bytes(zipapp(source))
+        if active and restart:
+            # Stop the VMs before the network or the code changes under them.
+            command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+        if restart or not active:
+            # A VM can outlive a controller that failed to stop it. Never change the network
+            # under one.
+            require_slots_stopped()
+        publish(stage / "engsys-vm.pyz", PROGRAM)
+        publish(stage / "settings.env", vm_controller.SETTINGS, mode="0600")
+        publish(stage / "kvm.rules", UDEV)
+        publish(stage / NETWORK_UNIT, SYSTEMD / NETWORK_UNIT)
+        publish(stage / CONTROLLER_UNIT, SYSTEMD / CONTROLLER_UNIT)
+        publish_journal(vm_launcher.LOG_NAMESPACE, retention, stage)
+    command("udevadm", "control", "--reload", sudo=True)
+    command("udevadm", "trigger", "--sysname-match=kvm", "--settle", sudo=True)
+    verify_kvm(gid)
+    command("systemctl", "daemon-reload", sudo=True)
+    command("systemctl", "enable", "--now", NETWORK_UNIT, sudo=True)
+    # Without restart-only changes, the network rules are the same and the reload keeps VMs.
+    command("systemctl", "reload", NETWORK_UNIT, sudo=True)
+    command("systemctl", "enable", CONTROLLER_UNIT, sudo=True)
+    if active and not restart:
+        command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
+        print(
+            "Settings reloaded. Running VMs keep the code they started with. To use new code, "
+            "let VM jobs finish, then rerun with --restart."
+        )
+    else:
+        command("systemctl", "start", CONTROLLER_UNIT, sudo=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env-file", required=True, type=Path)
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--restart",
+        action="store_true",
+        help="restart the controller, ending running VM jobs, to apply every change",
+    )
+    args = parser.parse_args(argv)
+    try:
+        guard_operator()
+        require_ubuntu("24.04", "26.04")
+        install(
+            settings(args.env_file),
+            apply=args.apply,
+            source=Path(__file__).resolve().parent,
+            restart=args.restart,
+        )
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"VM runner installer stopped: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

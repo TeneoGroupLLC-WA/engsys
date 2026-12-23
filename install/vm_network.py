@@ -28,6 +28,9 @@ NFT = "/usr/sbin/nft"
 IP = "/usr/sbin/ip"
 IPTABLES = "/usr/sbin/iptables"
 RUN = Path("/run/engsys-vm")
+# The host firewall includes this file, so reloading it restores the VM tables.
+PERSIST = Path("/etc/engsys/vm/network.nft")
+HOST_INCLUDE = 'include "/etc/engsys/vm/*.nft"'
 FORWARDING = Path("/proc/sys/net/ipv4/ip_forward")
 # Keep equal to the host runner policy's set; a test compares them.
 NON_PUBLIC_V4 = (
@@ -264,15 +267,7 @@ def check_unlocked(network: Network, run: Runner, forwarding: Path, state: Path)
             problems.append("IPv4 forwarding is off.")
     except OSError:
         problems.append("IPv4 forwarding could not be read.")
-    shown = run((IP, "-j", "-4", "address", "show", "dev", BRIDGE))
-    addresses = json.loads(shown.stdout or "[]") if not shown.returncode else []
-    present = {
-        (item.get("local"), item.get("prefixlen"))
-        for link in addresses
-        if "UP" in link.get("flags", [])
-        for item in link.get("addr_info", [])
-    }
-    if present != {(str(network.gateway), network.subnet.prefixlen)}:
+    if bridge_addresses(run, up=True) != {(str(network.gateway), network.subnet.prefixlen)}:
         problems.append(f"The bridge {BRIDGE} is down or has the wrong addresses.")
     if docker_present(run):
         for rule in docker_rules():
@@ -280,6 +275,18 @@ def check_unlocked(network: Network, run: Runner, forwarding: Path, state: Path)
                 problems.append("The DOCKER-USER chain does not accept VM bridge traffic.")
                 break
     return problems
+
+
+def bridge_addresses(run: Runner, *, up: bool = False) -> set[tuple[object, object]]:
+    """The bridge's IPv4 addresses, empty when it is missing or, with `up`, down."""
+    shown = run((IP, "-j", "-4", "address", "show", "dev", BRIDGE))
+    links = json.loads(shown.stdout or "[]") if not shown.returncode else []
+    return {
+        (item.get("local"), item.get("prefixlen"))
+        for link in links
+        if not up or "UP" in link.get("flags", [])
+        for item in link.get("addr_info", [])
+    }
 
 
 def link_exists(run: Runner, name: str) -> bool:
@@ -310,7 +317,11 @@ def locked(state: Path, mode: int = fcntl.LOCK_EX) -> Iterator[None]:
 
 
 def load(
-    network: Network, run: Runner = execute, forwarding: Path = FORWARDING, state: Path = RUN
+    network: Network,
+    run: Runner = execute,
+    forwarding: Path = FORWARDING,
+    state: Path = RUN,
+    persist: Path | None = None,
 ) -> None:
     """Create the bridge and load the tables. Safe to repeat.
 
@@ -318,10 +329,12 @@ def load(
     failed load leaves the previous pair, which still describes the live tables.
     """
     with locked(state):
-        load_unlocked(network, run, forwarding, state)
+        load_unlocked(network, run, forwarding, state, persist)
 
 
-def load_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) -> None:
+def load_unlocked(
+    network: Network, run: Runner, forwarding: Path, state: Path, persist: Path | None
+) -> None:
     overlapping = routes_overlap(network, run)
     if overlapping:
         raise NetworkError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
@@ -329,14 +342,20 @@ def load_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) 
     text = state / "network.nft"
     pending = state / "network.nft.new"
     pending.write_text(rules(network), encoding="ascii")
+    # Stage every file before changing the host, so a full disk fails first.
+    copy = None if persist is None else persist.with_name(persist.name + ".new")
+    if copy is not None:
+        copy.write_text(rules(network), encoding="ascii")
     # Validate the rules before changing anything on the host.
     require(run, NFT, "--check", "--file", str(pending))
     if not link_exists(run, BRIDGE):
         require(run, IP, "link", "add", "name", BRIDGE, "type", "bridge")
-    # Remove any address from an earlier subnet before adding the gateway.
-    require(run, IP, "address", "flush", "dev", BRIDGE)
-    gateway = f"{network.gateway}/{network.subnet.prefixlen}"
-    require(run, IP, "address", "add", gateway, "dev", BRIDGE)
+    # Replace the addresses only when they differ, so a reload with the same subnet keeps
+    # running guests' gateway in place.
+    if bridge_addresses(run) != {(str(network.gateway), network.subnet.prefixlen)}:
+        require(run, IP, "address", "flush", "dev", BRIDGE)
+        gateway = f"{network.gateway}/{network.subnet.prefixlen}"
+        require(run, IP, "address", "add", gateway, "dev", BRIDGE)
     require(run, IP, "link", "set", "dev", BRIDGE, "up")
     require(run, NFT, "--file", str(pending))
     forwarding.write_text("1\n", encoding="ascii")
@@ -348,31 +367,37 @@ def load_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) 
     digest = table_digest(run)
     staged = state / "network.sha256.new"
     staged.write_text(digest + "\n", encoding="ascii")
+    if copy is not None and persist is not None:
+        copy.replace(persist)
     pending.replace(text)
     staged.replace(state / "network.sha256")
 
 
-def unload(run: Runner = execute, state: Path = RUN) -> None:
+def unload(run: Runner = execute, state: Path = RUN, persist: Path | None = None) -> None:
     """Remove the VM network under the lock."""
     with locked(state):
-        unload_unlocked(run, state)
+        unload_unlocked(run, state, persist)
 
 
-def unload_unlocked(run: Runner, state: Path) -> None:
+def unload_unlocked(run: Runner, state: Path, persist: Path | None) -> None:
     """Remove the tables, the bridge, and the Docker accepts. Safe to repeat.
 
     Refuses while any VM tap exists, so a running guest never loses its filtering.
     """
+    # List every link, not only the bridge's ports: a tap detached from the bridge still
+    # belongs to a running guest.
+    links = require(run, IP, "-j", "link", "show")
+    taps = [
+        str(link.get("ifname"))
+        for link in json.loads(links or "[]")
+        if str(link.get("ifname", "")).startswith("engsys-vmt")
+    ]
+    if taps:
+        raise NetworkError(f"Stop the VMs first; taps remain: {', '.join(taps)}.")
     present = link_exists(run, BRIDGE)
-    if present:
-        links = require(run, IP, "-j", "link", "show", "master", BRIDGE)
-        taps = [
-            str(link.get("ifname"))
-            for link in json.loads(links or "[]")
-            if str(link.get("ifname", "")).startswith("engsys-vmt")
-        ]
-        if taps:
-            raise NetworkError(f"Stop the VMs first; taps remain: {', '.join(taps)}.")
+    # Remove the persistent copy first, so a firewall reload cannot restore the tables.
+    if persist is not None:
+        persist.unlink(missing_ok=True)
     for family in ("inet", "bridge"):
         require(run, NFT, "destroy", "table", family, TABLE)
     if present:
@@ -406,11 +431,11 @@ def main(argv: list[str] | None = None, run: Runner = execute) -> int:
     arguments = parser.parse_args(argv)
     try:
         if arguments.action == "unload":
-            unload(run)
+            unload(run, persist=PERSIST)
             return 0
         network = parse(read_env(arguments.settings))
         if arguments.action == "load":
-            load(network, run)
+            load(network, run, persist=PERSIST)
             return 0
         problems = check(network, run)
     except (OSError, ValueError) as error:

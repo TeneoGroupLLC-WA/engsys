@@ -1,0 +1,178 @@
+"""Run one job in a single-use VM guest, then power off.
+
+The base image runs this at boot as root through engsys-vm-guest.service. It reads the seed
+disk the launcher attached as the second drive, configures the network, starts the
+just-in-time runner once as the runner account, and powers the guest off when the runner
+exits or anything fails. Standard library only.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import subprocess
+import sys
+import tarfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+SEED = Path("/dev/vdb")
+NET = Path("/sys/class/net")
+RESOLV = Path("/etc/resolv.conf")
+RUNNER = Path("/opt/actions-runner")
+ACCOUNT = "runner"
+IP = "/usr/sbin/ip"
+GROWPART = "/usr/bin/growpart"
+RESIZE2FS = "/usr/sbin/resize2fs"
+SYSTEMCTL = "/usr/bin/systemctl"
+RUNUSER = "/usr/sbin/runuser"
+CONTAINER_UNITS = ("containerd.service", "docker.service")
+TIMEOUT = "/usr/bin/timeout"
+UDEVADM = "/usr/bin/udevadm"
+ENGINE_START_SEC = 300
+DEVICE_WAIT_SEC = 60
+NAME = re.compile(r"engsys-vm-[a-z0-9-]{1,12}_[0-9]{1,2}-[0-9a-f]{1,32}")
+MAC = re.compile(r"52:54:00:e5:00:[0-9a-f]{2}")
+LIMIT = 1 << 20
+
+Runner = Callable[[Sequence[str]], int]
+
+
+class SeedError(Exception):
+    """The seed disk is missing or malformed."""
+
+
+@dataclass(frozen=True)
+class Seed:
+    name: str
+    config: str
+    address: ipaddress.IPv4Interface
+    gateway: ipaddress.IPv4Address
+    resolvers: tuple[ipaddress.IPv4Address, ...]
+    mac: str
+
+
+def read_seed(path: Path = SEED) -> Seed:
+    """Read and validate the three seed files from the tar archive on the seed disk."""
+    files: dict[str, bytes] = {}
+    with path.open("rb") as device, tarfile.open(fileobj=device, mode="r:") as archive:
+        for member in archive:
+            if member.isfile() and member.name.startswith("engsys/") and member.size <= LIMIT:
+                stream = archive.extractfile(member)
+                if stream is not None:
+                    files[member.name] = stream.read()
+    try:
+        name = files["engsys/name"].decode("ascii").strip()
+        config = files["engsys/jitconfig"].decode("ascii").strip()
+        network = json.loads(files["engsys/network.json"])
+    except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SeedError(f"The seed disk is incomplete: {error}") from error
+    if not NAME.fullmatch(name):
+        raise SeedError("The seed disk has an invalid runner name.")
+    if not re.fullmatch(r"[A-Za-z0-9+/=]{1,65536}", config):
+        raise SeedError("The seed disk has an invalid runner configuration.")
+    try:
+        address = ipaddress.IPv4Interface(network["address"])
+        gateway = ipaddress.IPv4Address(network["gateway"])
+        resolvers = tuple(ipaddress.IPv4Address(item) for item in network["resolvers"])
+        mac = str(network["mac"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise SeedError(f"The seed disk has invalid network settings: {error}") from error
+    if gateway not in address.network or not 1 <= len(resolvers) <= 3 or not MAC.fullmatch(mac):
+        raise SeedError("The seed disk has inconsistent network settings.")
+    return Seed(name, config, address, gateway, resolvers, mac)
+
+
+def wait(ready: Callable[[], object], sleep: Callable[[float], None]) -> object:
+    """Retry a device lookup for up to a minute: udev may add the device late."""
+    for _ in range(DEVICE_WAIT_SEC - 1):
+        try:
+            return ready()
+        except (OSError, SeedError):
+            sleep(1)
+    return ready()
+
+
+def interface(mac: str, net: Path = NET) -> str:
+    """The name of the network interface with the seed's MAC address."""
+    for item in sorted(net.iterdir()):
+        try:
+            if (item / "address").read_text(encoding="ascii").strip() == mac:
+                return item.name
+        except OSError:
+            continue
+    raise SeedError(f"No network interface has the MAC address {mac}.")
+
+
+def execute(args: Sequence[str]) -> int:
+    return subprocess.run(args, check=False).returncode
+
+
+def require(run: Runner, *args: str) -> None:
+    if run(args):
+        raise SeedError(f"{' '.join(args)} failed.")
+
+
+def configure(seed: Seed, run: Runner, device: str, resolv: Path = RESOLV) -> None:
+    require(run, IP, "address", "flush", "dev", device)
+    require(run, IP, "address", "add", str(seed.address), "dev", device)
+    require(run, IP, "link", "set", "dev", device, "up")
+    require(run, IP, "route", "replace", "default", "via", str(seed.gateway), "dev", device)
+    # Replace any link to a local stub resolver: the guest may query only these resolvers.
+    resolv.unlink(missing_ok=True)
+    resolv.write_text("".join(f"nameserver {item}\n" for item in seed.resolvers), "ascii")
+
+
+def grow(run: Runner) -> None:
+    """Grow the root file system to the overlay's size. Best effort: the job may not need it."""
+    if run((GROWPART, "/dev/vda", "1")) in (0, 1):
+        run((RESIZE2FS, "/dev/vda1"))
+
+
+def main(
+    argv: list[str] | None = None,
+    run: Runner = execute,
+    seed_path: Path = SEED,
+    net: Path = NET,
+    resolv: Path = RESOLV,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    del argv
+    status = 1
+    try:
+        seed = cast(Seed, wait(lambda: read_seed(seed_path), sleep))
+        # Let udev finish naming devices, so the interface keeps the name found here.
+        run((UDEVADM, "settle", f"--timeout={DEVICE_WAIT_SEC}"))
+        device = cast(str, wait(lambda: interface(seed.mac, net), sleep))
+        grow(run)
+        configure(seed, run, device, resolv)
+        # Start the container engine only now, so it sees the guest's address and resolvers.
+        # Bound the wait: a stalled engine must not keep the guest from powering off.
+        require(run, TIMEOUT, str(ENGINE_START_SEC), SYSTEMCTL, "start", *CONTAINER_UNITS)
+        print(f"Starting runner {seed.name}.", flush=True)
+        status = run(
+            (
+                RUNUSER,
+                "-u",
+                ACCOUNT,
+                "--",
+                str(RUNNER / "run.sh"),
+                "--jitconfig",
+                seed.config,
+            )
+        )
+        print(f"Runner exited with status {status}.", flush=True)
+    except (OSError, tarfile.TarError, SeedError) as error:
+        print(f"Guest setup failed: {error}", file=sys.stderr, flush=True)
+    finally:
+        # A single-use guest never outlives its runner, whatever happened.
+        run((SYSTEMCTL, "poweroff", "--no-block"))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

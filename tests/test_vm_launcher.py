@@ -5,6 +5,7 @@ import os
 import pwd
 import stat
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -40,8 +41,22 @@ def slots(uid):
     raise KeyError(uid)
 
 
-def parse(values=VALUES, users=slots, groups=lambda name: group(), everyone=list):
-    return vl.parse(values, users=users, groups=groups, everyone=everyone)
+def parse(values=VALUES, users=slots, groups=lambda name: group(), everyone=list, memberships=None):
+    return vl.parse(
+        values,
+        users=users,
+        groups=groups,
+        everyone=everyone,
+        memberships=memberships or (lambda name, gid: [gid]),
+    )
+
+
+def test_parse_requires_slot_accounts_without_other_groups():
+    seen = []
+    assert parse(memberships=lambda name, gid: seen.append(name) or [gid, gid]).gid == 990
+    assert seen == [vl.account(slot) for slot in range(16)]
+    with pytest.raises(ValueError, match="engsys-vm-slot0 must belong to engsys-vm alone"):
+        parse(memberships=lambda name, gid: [gid, 27])
 
 
 def test_parse_reads_the_launcher_settings():
@@ -213,7 +228,8 @@ def test_properties_harden_the_unit_and_cap_memory():
         "TimeoutStopSec=30",
     ):
         assert expected in found
-    assert len(found) == 33
+    assert len(found) == 34
+    assert "LogNamespace=engsys-vm" in found
 
 
 def test_qemu_command_uses_kvm_the_sandbox_and_the_slot_devices():
@@ -283,6 +299,9 @@ def make(tmp_path):
 
         shell.replies.setdefault((vl.QEMU_IMG, "create"), create)
         chowned = []
+        checked = []
+        groups = {}
+        accounts = {}
         launcher = vl.QemuLauncher(
             settings,
             shell,
@@ -292,6 +311,12 @@ def make(tmp_path):
             network_check=lambda network: list(problems),
             owner=lambda path: owners.get(path.name, 0),
             readable=lambda path, gid: readable.get(path, True),
+            storage=lambda root: checked.append(root),
+            memberships=lambda name, gid: groups.get(name, [gid]),
+            users=lambda uid: (
+                accounts.get(uid)
+                or pwd.struct_passwd((slots(uid).pw_name, "x", uid, 990, "", "/", "/bin/false"))
+            ),
         )
         return SimpleNamespace(
             launcher=launcher,
@@ -302,9 +327,56 @@ def make(tmp_path):
             shared=shared,
             image=image,
             readable=readable,
+            checked=checked,
+            groups=groups,
+            accounts=accounts,
         )
 
     return build
+
+
+def test_start_checks_slot_groups_and_storage_each_time(make):
+    env = make()
+    env.launcher.start(2, "engsys-vm-host_2-aa", "CONFIG", 4096, 30, env.image)
+    assert env.checked == [env.image.parent / "slots"]
+    env.groups["engsys-vm-slot3"] = [990, 27]
+    with pytest.raises(OSError, match="engsys-vm-slot3 must belong to engsys-vm alone"):
+        env.launcher.start(3, "engsys-vm-host_3-aa", "CONFIG", 4096, 30, env.image)
+    assert not env.launcher.directory(3).exists()
+    env.accounts[50004] = pwd.struct_passwd(("postgres", "x", 50004, 990, "", "/", "/bin/sh"))
+    with pytest.raises(OSError, match="engsys-vm-slot4 must belong"):
+        env.launcher.start(4, "engsys-vm-host_4-aa", "CONFIG", 4096, 30, env.image)
+    env.accounts[50004] = pwd.struct_passwd(("engsys-vm-slot4", "x", 50004, 5, "", "/", "/bin/sh"))
+    with pytest.raises(OSError, match="engsys-vm-slot4 must belong"):
+        env.launcher.start(4, "engsys-vm-host_4-aa", "CONFIG", 4096, 30, env.image)
+
+    def missing(uid):
+        raise KeyError(uid)
+
+    env.launcher.users = missing
+    with pytest.raises(OSError, match="No account has the UID 50005 of engsys-vm-slot5"):
+        env.launcher.start(5, "engsys-vm-host_5-aa", "CONFIG", 4096, 30, env.image)
+
+
+def test_stop_checks_storage_before_deleting(make):
+    env = make({(vl.SYSTEMCTL, "is-active"): (3, "")})
+    env.launcher.directory(2).mkdir(parents=True)
+
+    def refuse(root):
+        raise OSError("link on the way")
+
+    env.launcher.storage = refuse
+    with pytest.raises(OSError, match="link on the way"):
+        env.launcher.stop(2)
+    assert env.launcher.directory(2).exists()
+
+
+def test_check_storage_requires_root_owned_directories(tmp_path):
+    vl.check_storage(Path("/usr/engsys-absent"))
+    with pytest.raises(OSError, match="only root can change"):
+        vl.check_storage(tmp_path / "slots")
+    with pytest.raises(FileNotFoundError):
+        vl.check_storage(Path("/usr/engsys-absent/slots"))
 
 
 def test_start_prepares_private_disks_and_a_tap_then_runs_the_unit(make):
@@ -501,6 +573,19 @@ def test_start_uses_the_image_it_is_given_and_requires_group_read(make, tmp_path
     assert env.shell.calls[0][8] == str(newer)
 
 
+def test_start_checks_readability_of_the_resolved_image(make, tmp_path):
+    env = make()
+    target = tmp_path / "private" / "real.qcow2"
+    target.parent.mkdir()
+    target.write_bytes(b"x")
+    link = tmp_path / "images" / "current.qcow2"
+    link.symlink_to(target)
+    env.readable[target.resolve()] = False
+    with pytest.raises(OSError, match="cannot read"):
+        env.launcher.start(0, "n", "c", 4096, 30, link)
+    assert env.shell.calls == []
+
+
 def test_start_sets_the_slot_root_mode_despite_the_umask(make):
     env = make()
     old = os.umask(0o077)
@@ -592,10 +677,24 @@ def test_start_gives_qemu_the_resolved_image_path(make, tmp_path):
     assert env.shell.calls[0][8] == str(env.image.resolve())
 
 
-def test_slot_root_follows_the_resolved_image_directory(tmp_path):
+def test_slot_root_stays_in_the_configured_directory(tmp_path, monkeypatch):
     real = tmp_path / "real"
     real.mkdir()
     (real / "base.qcow2").write_bytes(b"x")
     (tmp_path / "link").symlink_to(real)
     settings = vl.LaunchSettings(50000, 990, "engsys-vm", 2, tmp_path / "link" / "base.qcow2", None)
-    assert settings.root == real.resolve() / "slots"
+    assert settings.root == tmp_path / "link" / "slots"
+    # A link on the slot path fails the storage check, even when root owns everything.
+    real_lstat = Path.lstat
+
+    def as_root(path):
+        info = real_lstat(path)
+        values = list(info)
+        values[4] = 0
+        values[0] &= ~0o022
+        return os.stat_result(values)
+
+    monkeypatch.setattr(Path, "lstat", as_root)
+    vl.check_storage(real / "slots")
+    with pytest.raises(OSError, match="only root can change"):
+        vl.check_storage(settings.root)

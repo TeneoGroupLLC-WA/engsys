@@ -75,6 +75,12 @@ Before the first `--apply`, use `sudoedit /etc/nftables.conf` to add this final 
 include "/etc/engsys/runners/*/egress.nft"
 ```
 
+On a host that runs [single-use VM runners](vm-runners.md), also add this top-level line after any `flush ruleset`, so that a firewall reload restores the VM tables. The installer checks `/etc/nftables.conf` itself, not the files it includes, so keep any `flush ruleset` out of included files:
+
+```nftables
+include "/etc/engsys/vm/*.nft"
+```
+
 Keep this include after all host rules and any `flush ruleset`. The Ubuntu service already uses one atomic transaction for start and reload. The installer checks the effective load commands and adds a drop-in for the stop transaction so it also preserves the runner tables. The installer checks syntax and reloads systemd's unit definitions. It leaves the host firewall service's enabled and active states under operator control. Do not start an inactive host firewall service just to test parsing. The host ruleset may be shared with other services. [Ubuntu nftables service](https://documentation.ubuntu.com/security/security-features/network/firewall/nftables/)
 
 If the watch stops the runner, inspect its systemd watch journal, then restore the expected mount, identity or firewall configuration before starting the listener. Starting the listener reloads its policy. Drain all runners before any manual full-ruleset operation outside the configured host service.
@@ -200,6 +206,37 @@ GitHub may assign a job while the host is full. The listener holds that assignme
 Edit `ENGSYS_RUNNER_SLOTS` and rerun the apply command to tune the limit. It takes effect for later admissions while active jobs run to completion.
 
 To upgrade installed admission code and units after updating the checkout, drain and stop the listeners, rerun the apply command with `--refresh`, and start the listeners again.
+
+## Install the VM runner pool
+
+Run untrusted jobs in [single-use VMs](vm-runners.md) on a host with `/dev/kvm`. Install `qemu-system-x86` and `qemu-utils`, add the VM include to the host firewall as described in [Prepare the host firewall](#prepare-the-host-firewall), and put the [VM settings](configuration.md#vm-runners-and-pressure) in the host operator's private `.env`. Install the [pressure governor](operations.md) first: the controller starts no VM without its limit. Preview the installer from the engsys checkout.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_vm --env-file .env
+```
+
+The apply step checks the host, the accounts, and the settings before it changes anything. It then creates `ENGSYS_VM_GROUP` and the 16 accounts `engsys-vm-slot0` to `engsys-vm-slot15` from `ENGSYS_VM_UID_BASE`, with no other group memberships. It adds a udev rule that gives the group sole access to `/dev/kvm`, writes `/etc/engsys/vm/settings.env`, installs the controller, launcher, and network modules as `/usr/local/lib/engsys/vm/engsys-vm.pyz`, and starts `engsys-vm-network.service` and `engsys-vm.service`. It creates the image directory, owned by the group, only if the directory is missing.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_vm --env-file .env --apply
+```
+
+Rerun the apply command after changing settings. It reloads the network and the controller, and running VMs keep going. Some changes need a restart, which ends running VM jobs: the organization, the host ID, the image path, the subnet, the DNS resolvers, `ENGSYS_PRIVATE_NETWORKS`, the vCPUs, the metrics directory, and new code that changes the VM network rules. While the controller runs, the installer refuses those changes. Let VM jobs finish, then rerun with `--restart`. The restart stops the controller and checks that every VM has stopped before it changes anything. Use `--restart` also to run other new code after an upgrade. `ENGSYS_VM_GROUP` must name a new group, which the installer creates. `ENGSYS_VM_UID_BASE` and `ENGSYS_VM_GROUP` are fixed once the slot accounts exist. Keep the image in a directory that only root can change, on a path whose every directory only root can change.
+
+To turn the pool off, set `ENGSYS_VM_ENABLED=false` and rerun the apply command. It stops the controller, which stops every VM, then removes the VM network and its firewall rules. If a VM does not stop, the installer reports it. Rerun after the VM stops.
+
+### Build the base image
+
+Install `libguestfs-tools` and `qemu-utils`, and set `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL` and `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` from the Ubuntu cloud image release you choose. Preview, then build:
+
+```bash
+PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env
+PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env --apply
+```
+
+The builder checks both downloads against their digests and writes `base-<UTC time>.qcow2` next to `ENGSYS_VM_IMAGE`, readable by `ENGSYS_VM_GROUP`. It prints the new `ENGSYS_VM_IMAGE` and `ENGSYS_VM_IMAGE_SHA256`. Put them in `.env`, let VM jobs finish, and rerun the VM installer with `--apply --restart`. Keep the previous image until the new one has run jobs, so you can roll back by restoring its two settings. Never replace or edit an image file in place: running VMs read it as their backing file, and the controller verifies a file only before it boots it.
+
+Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/engsys-vm.pyz network check`.
 
 ## Propose a repository's gate installation
 

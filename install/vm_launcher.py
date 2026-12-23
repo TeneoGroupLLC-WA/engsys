@@ -33,6 +33,8 @@ PROC = Path("/proc")
 # Shared writable places a slot UID could leave files in between jobs.
 SHARED = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))  # nosec B108
 OVERHEAD_MIB = 512
+# The controller, the network unit, and every VM's console share one bounded journal.
+LOG_NAMESPACE = "engsys-vm"
 SEED_NAME = "seed.tar"
 DISK_NAME = "disk.qcow2"
 
@@ -62,21 +64,16 @@ class LaunchSettings:
 
     @property
     def root(self) -> Path:
-        # Resolve the image's directory, so no symlink leads QEMU through a hidden tree.
-        return self.image.resolve().parent / "slots"
+        # Use the configured directory, not the image's resolved one, so retargeting an image
+        # link never moves running VMs' storage. check_storage refuses links on this path.
+        return self.image.parent / "slots"
 
     def uid(self, slot: int) -> int:
         return self.uid_base + slot
 
 
-def parse(
-    values: dict[str, str],
-    *,
-    users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
-    groups: Callable[[str], grp.struct_group] = grp.getgrnam,
-    everyone: Callable[[], list[pwd.struct_passwd]] = pwd.getpwall,
-) -> LaunchSettings:
-    """Read the launcher settings and check the reserved UIDs and group."""
+def check_values(values: dict[str, str]) -> tuple[int, str, int, Path]:
+    """Check the launcher values alone: UID base, group, vCPUs, and image path."""
     uid_text = values.get("ENGSYS_VM_UID_BASE", "")
     group = values.get("ENGSYS_VM_GROUP", "")
     vcpus_text = values.get("ENGSYS_VM_VCPUS", "4")
@@ -92,6 +89,19 @@ def parse(
         raise ValueError("Set ENGSYS_VM_IMAGE to an absolute path outside home directories.")
     if uid_base + vm_network.MAX_SLOTS > 60000:
         raise ValueError("ENGSYS_VM_UID_BASE leaves no room for the VM slot UIDs.")
+    return uid_base, group, int(vcpus_text), image
+
+
+def parse(
+    values: dict[str, str],
+    *,
+    users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
+    groups: Callable[[str], grp.struct_group] = grp.getgrnam,
+    everyone: Callable[[], list[pwd.struct_passwd]] = pwd.getpwall,
+    memberships: Callable[[str, int], list[int]] = os.getgrouplist,
+) -> LaunchSettings:
+    """Read the launcher settings and check the reserved UIDs and group."""
+    uid_base, group, vcpus, image = check_values(values)
     for slot in range(vm_network.MAX_SLOTS):
         # systemd needs an account to run a unit under a UID.
         try:
@@ -115,11 +125,15 @@ def parse(
         raise ValueError(
             f"Only VM slot accounts may belong to {group}: {', '.join(sorted(strangers))}."
         )
+    # QEMU runs with each account's supplementary groups, so allow none.
+    for slot in range(vm_network.MAX_SLOTS):
+        if set(memberships(account(slot), entry.gr_gid)) != {entry.gr_gid}:
+            raise ValueError(f"The account {account(slot)} must belong to {group} alone.")
     return LaunchSettings(
         uid_base=uid_base,
         gid=entry.gr_gid,
         group=group,
-        vcpus=int(vcpus_text),
+        vcpus=vcpus,
         image=image,
         network=vm_network.parse(values),
     )
@@ -180,6 +194,7 @@ def properties(settings: LaunchSettings, slot: int, memory_mib: int, directory: 
         f"Description=engsys VM slot {slot}",
         "PrivateTmp=yes",
         "RemoveIPC=yes",
+        f"LogNamespace={LOG_NAMESPACE}",
         "NoNewPrivileges=yes",
         "ProtectSystem=strict",
         "ProtectHome=yes",
@@ -250,6 +265,23 @@ def qemu(settings: LaunchSettings, slot: int, memory_mib: int, directory: Path) 
     ]
 
 
+def check_storage(root: Path) -> None:
+    """Require the slot directory and every ancestor to be root-owned and root-writable only.
+
+    The launcher runs as root and deletes slot directories, so nobody else may plant a link
+    or rename a directory on the way.
+    """
+    for path in (root, *root.parents):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path == root:
+                continue
+            raise
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise OSError(f"Expected a directory that only root can change: {path}.")
+
+
 class QemuLauncher:
     """The VM controller's launcher: one QEMU unit per slot."""
 
@@ -264,6 +296,9 @@ class QemuLauncher:
         network_check: Callable[[Network], list[str]] = vm_network.check,
         owner: Callable[[Path], int] = lambda path: path.lstat().st_uid,
         readable: Callable[[Path, int], bool] = group_readable,
+        storage: Callable[[Path], None] = check_storage,
+        memberships: Callable[[str, int], list[int]] = os.getgrouplist,
+        users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
     ) -> None:
         self.settings = settings
         self.run = run
@@ -273,6 +308,9 @@ class QemuLauncher:
         self.network_check = network_check
         self.owner = owner
         self.readable = readable
+        self.storage = storage
+        self.memberships = memberships
+        self.users = users
 
     def directory(self, slot: int) -> Path:
         return self.settings.root / str(slot)
@@ -319,14 +357,30 @@ class QemuLauncher:
         problems = self.network_problems()
         if problems:
             raise NetworkError("The VM network has drifted: " + " ".join(problems))
-        if hidden(image) or not self.readable(image, self.settings.gid):
+        # QEMU opens the resolved path, so check that path: no symlink on the way can lead
+        # through a hidden tree or a directory the group cannot reach.
+        if hidden(image) or not self.readable(image.resolve(), self.settings.gid):
             raise OSError(f"The VM group {self.settings.group} cannot read {image} outside home.")
-        # QEMU opens the resolved path, so no symlink on the way can lead through a hidden tree.
         image = image.resolve()
         leftovers = self.leftovers(slot)
         if leftovers:
             raise OSError(f"Slot {slot} UID still owns: {', '.join(leftovers[:5])}")
         uid, gid = self.settings.uid(slot), self.settings.gid
+        # systemd runs QEMU as whichever account has the UID now, with that account's groups,
+        # so check the account behind the UID at every start.
+        try:
+            entry = self.users(uid)
+        except KeyError:
+            raise OSError(f"No account has the UID {uid} of {account(slot)}.") from None
+        if (
+            entry.pw_name != account(slot)
+            or entry.pw_gid != gid
+            or set(self.memberships(entry.pw_name, gid)) != {gid}
+        ):
+            raise OSError(
+                f"The account {account(slot)} must belong to {self.settings.group} alone."
+            )
+        self.storage(self.settings.root)
         directory = self.directory(slot)
         self.settings.root.mkdir(exist_ok=True)
         # Set the mode explicitly: the controller's umask may be stricter.
@@ -412,6 +466,8 @@ class QemuLauncher:
         device = vm_network.tap(slot)
         if vm_network.link_exists(self.run, device):
             self.require(vm_network.IP, "link", "delete", "dev", device)
+        # Check before deleting as root: a link on the way could lead the deletion elsewhere.
+        self.storage(self.settings.root)
         directory = self.directory(slot)
         if directory.exists():
             shutil.rmtree(directory)
