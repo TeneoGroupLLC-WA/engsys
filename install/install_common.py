@@ -50,7 +50,36 @@ def setting(values: dict[str, str], key: str, pattern: str) -> str:
     return value
 
 
-def command(*args: str, sudo: bool = False, capture: bool = False, stdin: str | None = None) -> str:
+def journal_retention(values: dict[str, str]) -> str:
+    """A journal namespace's limits from the deployment's log settings, as for host runners."""
+
+    def number(key: str, pattern: str, default: str) -> int:
+        return int(setting({key: values.get(key, default)}, key, pattern))
+
+    days = number("ENGSYS_LOG_RETENTION_DAYS", r"[1-9][0-9]{0,2}", "7")
+    size = number("ENGSYS_LOG_MAX_BYTES", r"[1-9][0-9]{0,9}", "10485760") * (
+        number("ENGSYS_LOG_BACKUP_COUNT", r"[1-9][0-9]?", "5") + 1
+    )
+    # Rotate daily, so retention can remove old entries even from a quiet journal: vacuuming
+    # skips the file being written.
+    return (
+        f"[Journal]\nSystemMaxUse={size}\nRuntimeMaxUse={size}\nMaxRetentionSec={days}day\n"
+        "MaxFileSec=1day\n"
+    )
+
+
+def journal_config(namespace: str) -> Path:
+    return Path(f"/etc/systemd/journald@{namespace}.conf.d/retention.conf")
+
+
+def command(
+    *args: str,
+    sudo: bool = False,
+    capture: bool = False,
+    stdin: str | None = None,
+    quiet: bool = False,
+) -> str:
+    """Run a command and fail on a nonzero exit. `quiet` hides an expected error message."""
     argv = ("sudo", "--", *args) if sudo else args
     return (
         subprocess.run(
@@ -59,6 +88,7 @@ def command(*args: str, sudo: bool = False, capture: bool = False, stdin: str | 
             text=True,
             input=stdin,
             stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.DEVNULL if quiet else None,
         ).stdout
         or ""
     )

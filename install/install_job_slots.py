@@ -12,12 +12,21 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import job_slots, runtime
-from .install_common import InstallError, command, guard_operator, require_ubuntu, settings
-from .install_runner import CONTROL, SYSTEMD, check_root, directory, put
+from .install_common import (
+    InstallError,
+    command,
+    guard_operator,
+    journal_config,
+    journal_retention,
+    require_ubuntu,
+    settings,
+)
+from .install_runner import CONTROL, SYSTEMD, check_root, directory, put, root_text
 
 LIMIT = job_slots.LIMIT
 SOCKET = "engsys-job-slots.socket"
 SERVICE = "engsys-job-slots@.service"
+NAMESPACE = "engsys-job-slots"
 
 
 def installed_runners() -> dict[Path, runtime.Runtime]:
@@ -94,6 +103,7 @@ Type=exec
 StandardInput=socket
 StandardOutput=journal
 StandardError=journal
+LogNamespace={NAMESPACE}
 ExecStart=/usr/bin/python3 -I {program}
 RuntimeDirectory=engsys-job-slots
 RuntimeDirectoryMode=0700
@@ -120,7 +130,24 @@ def publish(source: Path, target: Path, mode: str = "0644", group: str = "root")
         command("rm", "-f", "--", pending, sudo=True)
 
 
-def install(number: int, *, apply: bool, refresh: bool = False) -> None:
+def publish_journal(namespace: str, retention: str, stage: Path) -> None:
+    """Bound a journal namespace by size and age, and apply a change to a running one."""
+    config = journal_config(namespace)
+    check_root(config.parent.parent)
+    check_root(config.parent)
+    # Restarting a journal can drop lines in flight, so do nothing when the limits stand.
+    if config.is_file() and root_text(config) == retention:
+        return
+    directory(config.parent)
+    source = stage / f"{namespace}-retention.conf"
+    source.write_text(retention, encoding="utf-8")
+    publish(source, config)
+    command("systemctl", "try-restart", f"systemd-journald@{namespace}.service", sudo=True)
+
+
+def install(
+    number: int, *, apply: bool, refresh: bool = False, retention: str | None = None
+) -> None:
     if number < 1:
         raise InstallError("Expected a positive integer for ENGSYS_RUNNER_SLOTS.")
     check_root(LIMIT.parent.parent)
@@ -152,6 +179,8 @@ def install(number: int, *, apply: bool, refresh: bool = False) -> None:
             command("systemctl", "enable", SOCKET, sudo=True)
             command("systemctl", "restart", SOCKET, sudo=True)
         publish(limit, LIMIT)
+        # Journal limits apply without a drain, so publish them on every apply.
+        publish_journal(NAMESPACE, retention or journal_retention({}), stage)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -163,10 +192,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         guard_operator()
         require_ubuntu("24.04", "26.04")
-        value = settings(args.env_file).get("ENGSYS_RUNNER_SLOTS", "1")
+        values = settings(args.env_file)
+        value = values.get("ENGSYS_RUNNER_SLOTS", "1")
         if not re.fullmatch(r"[1-9][0-9]*", value):
             raise InstallError("Expected a positive integer for ENGSYS_RUNNER_SLOTS.")
-        install(int(value), apply=args.apply, refresh=args.refresh)
+        install(
+            int(value),
+            apply=args.apply,
+            refresh=args.refresh,
+            retention=journal_retention(values),
+        )
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Host job slots installer stopped: {error}", file=sys.stderr)
         return 1

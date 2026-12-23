@@ -1,0 +1,39 @@
+name: Promotion source
+
+# GitHub loads pull_request_target workflows from the default branch, which accepts changes
+# only through reviewed pull requests, so a promotion pull request cannot edit this check.
+# The job reads event metadata only and never checks out or runs pull request code.
+on:
+  pull_request_target:
+    branches: [prod]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  source:
+    name: Promotion source
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    steps:
+      - name: Require main from this repository
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          BASE_REPO_ID: ${{ github.event.repository.id }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+          import sys
+
+          # Expressions compare strings without case, so compare exactly here.
+          head, head_repo, base_repo = (
+              os.environ["HEAD_REF"],
+              os.environ["HEAD_REPO_ID"],
+              os.environ["BASE_REPO_ID"],
+          )
+          if head != "main" or not head_repo or head_repo != base_repo:
+              print("::error::Promote only from main in this repository.")
+              sys.exit(1)
+          print("Promotion source: main in this repository.")
+          PYTHON

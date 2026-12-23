@@ -1,6 +1,6 @@
 # Install the host runner
 
-The pilot runs on an existing Ubuntu host. Use a repository-scoped registration for an approved private repository or a dedicated organization runner group for an approved public pilot. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. Install `libarchive-tools` on Ubuntu 26.04.
+The pilot runs on an existing Ubuntu host. Use a repository-scoped registration for an approved private repository. Public repositories use the [VM runner pool](vm-runners.md), which costs more for each job but gives each one its own kernel. A public repository can also run default-branch jobs on a host listener in a dedicated organization runner group. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. Install `libarchive-tools` on Ubuntu 26.04.
 
 On Ubuntu 26.04, the installer puts `bsdtar` first on the executable search path used by the listener and its jobs. Systemd's `RestrictSUIDSGID` blocks `openat2`, which Ubuntu 26.04's GNU tar uses to extract nested files. Use options supported by `bsdtar` when a job uses `tar` on that release. The sandbox probe extracts a nested archive with the runner's search path and checks that the pinned runner and scanner start. [systemd documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RestrictSUIDSGID=)
 
@@ -22,6 +22,8 @@ sudo ln -sT /usr/bin/bsdtar /etc/engsys/runners/example-org/tar
 ```
 
 ## Enroll a public repository through an organization group
+
+Prefer the [VM runner pool](vm-runners.md) for public repositories. Use a host listener only for default-branch jobs, when the VM overhead matters more than a separate kernel.
 
 Create a dedicated organization runner group. Select just the enrolled repository and allow public access on that group. Restrict workflows to `OWNER/REPO/.github/workflows/pilot-ci.yml@refs/heads/DEFAULT-BRANCH` and verify the default branch is protected. Keep pull request workflows on GitHub-hosted runners or, when enabled, on the separate [VM runner pool](vm-runners.md#routing-for-a-public-repository). [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
@@ -71,6 +73,12 @@ Before the first `--apply`, use `sudoedit /etc/nftables.conf` to add this final 
 
 ```nftables
 include "/etc/engsys/runners/*/egress.nft"
+```
+
+On a host that runs [single-use VM runners](vm-runners.md), also add this top-level line after any `flush ruleset`, so that a firewall reload restores the VM tables. The installer checks `/etc/nftables.conf` itself, not the files it includes, so keep any `flush ruleset` out of included files:
+
+```nftables
+include "/etc/engsys/vm/*.nft"
 ```
 
 Keep this include after all host rules and any `flush ruleset`. The Ubuntu service already uses one atomic transaction for start and reload. The installer checks the effective load commands and adds a drop-in for the stop transaction so it also preserves the runner tables. The installer checks syntax and reloads systemd's unit definitions. It leaves the host firewall service's enabled and active states under operator control. Do not start an inactive host firewall service just to test parsing. The host ruleset may be shared with other services. [Ubuntu nftables service](https://documentation.ubuntu.com/security/security-features/network/firewall/nftables/)
@@ -177,7 +185,7 @@ uv sync --locked
 engsys-loopback -- uv run --frozen --no-sync pytest tests/integration
 ```
 
-Every invocation lets its own processes use `127.0.0.1`, `::1`, and the non-loopback test address `198.18.0.1`, which appears on interface label `lo:1` of the loopback device. Only the namespace's own addresses are routed. The address is IPv4 only. Use this on commands that can run with loopback-only networking. The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
+Every invocation lets its own processes use `127.0.0.1`, `::1`, and the non-loopback test address `198.18.0.1`, which appears on interface label `lo:1` of the loopback device. Only the namespace's own addresses are routed. The address is IPv4 only. Use this on commands that can run with loopback-only networking. Commands can connect to these addresses but cannot enumerate interfaces through netlink, as `getifaddrs` and `if_nameindex` do, because the runner unit blocks netlink sockets. Route jobs that list interfaces that way to the [VM pool](vm-runners.md). The command sees its own UID and primary GID, and ownership outside those mappings appears as overflow IDs.
 
 ## Limit concurrent jobs across the host
 
@@ -198,6 +206,39 @@ GitHub may assign a job while the host is full. The listener holds that assignme
 Edit `ENGSYS_RUNNER_SLOTS` and rerun the apply command to tune the limit. It takes effect for later admissions while active jobs run to completion.
 
 To upgrade installed admission code and units after updating the checkout, drain and stop the listeners, rerun the apply command with `--refresh`, and start the listeners again.
+
+## Install the VM runner pool
+
+Run untrusted jobs in [single-use VMs](vm-runners.md) on a host with `/dev/kvm`. Install `qemu-system-x86`, `qemu-utils`, and `acl`, add the VM include to the host firewall as described in [Prepare the host firewall](#prepare-the-host-firewall), and put the [VM settings](configuration.md#vm-runners-and-pressure) in the host operator's private `.env`. Install the [pressure governor](operations.md) first: the controller starts no VM without its limit. Preview the installer from the engsys checkout.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_vm --env-file .env
+```
+
+The apply step checks the host, the accounts, and the settings before it changes anything. It then creates `ENGSYS_VM_GROUP` and the 16 accounts `engsys-vm-slot0` to `engsys-vm-slot15` from `ENGSYS_VM_UID_BASE`, with no other group memberships. It adds a udev rule that gives the group sole access to `/dev/kvm`. On a desktop host the rule also stops the console user from getting access, and the installer clears any access list already on the device. It refuses to finish if another rule still gives the device the `uaccess` tag, and the controller starts no VM while the device has an access list. The installer also checks that the image directory, and the directory the image path leads to, are root's, support direct I/O, which QEMU uses for VM disks, and are not on tmpfs, which would charge VM disk writes to the VMs' memory. It writes `/etc/engsys/vm/settings.env`, installs the controller, launcher, and network modules as `/usr/local/lib/engsys/vm/engsys-vm.pyz`, and starts `engsys-vm-network.service` and `engsys-vm.service`. It creates the image directory, owned by the group, only if the directory is missing.
+
+The image builder needs the VM group, which the installer creates, so on a new host install the pool before building the first image. Set `ENGSYS_VM_IMAGE` to the path the image will have and `ENGSYS_VM_IMAGE_SHA256` to 64 zeros. The controller boots no VM until the image matches, so no job runs on it. Then [build the base image](#build-the-base-image) and switch to it.
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_vm --env-file .env --apply
+```
+
+Rerun the apply command after changing settings. It reloads the network and the controller, and running VMs keep going. Some changes need a restart: the organization, the host ID, the image path, the subnet, the DNS resolvers, `ENGSYS_PRIVATE_NETWORKS`, the vCPUs, the memory overhead, the metrics directory, and new code that changes the VM network rules. While the controller runs, the installer refuses those changes until you rerun with `--restart`. The restart first drains the pool. The installer writes a fresh token to `/run/engsys-vm-drain`. After a whole pass that starts no VM, the controller writes the token back to `/run/engsys-vm-drain.ack`, so no start is in flight. The installer then waits for running and waiting VMs to end, for up to the longest lifetime cap a running VM started with. It then stops the controller and checks that every VM has stopped before it changes anything. If you interrupt the wait, or it runs out, the installer removes the file, the pool takes jobs again, and nothing changes. If the installer is killed while it waits, the controller ignores the request once it is older than the longest lifetime cap and ten minutes, or you can remove the file. If it is killed after it stopped the controller, rerun it: systemd does not restart a controller that was stopped on purpose. A controller that predates draining cannot confirm, so upgrade from one with `--restart --now`. `--restart --now` skips the drain and ends running VM jobs. GitHub then counts those jobs as running for about ten minutes before it fails them. Use `--restart` also to run other new code after an upgrade. `ENGSYS_VM_GROUP` must name a new group, which the installer creates. `ENGSYS_VM_UID_BASE` and `ENGSYS_VM_GROUP` are fixed once the slot accounts exist. Keep the image in a directory that only root can change, on a path whose every directory only root can change.
+
+To turn the pool off, set `ENGSYS_VM_ENABLED=false` and rerun the apply command. It stops the controller, which stops every VM, then removes the VM network and its firewall rules. If a VM does not stop, the installer reports it. Rerun after the VM stops.
+
+### Build the base image
+
+Install `libguestfs-tools` and `qemu-utils`, and set `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL` and `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` from the Ubuntu cloud image release you choose. Preview, then build:
+
+```bash
+PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env
+PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env --apply
+```
+
+The builder checks both downloads against their digests and writes `base-<UTC time>.qcow2` next to `ENGSYS_VM_IMAGE`, readable by `ENGSYS_VM_GROUP`. It prints the new `ENGSYS_VM_IMAGE` and `ENGSYS_VM_IMAGE_SHA256`. Put them in `.env` and rerun the VM installer with `--apply --restart`, which waits for running VM jobs to finish. Keep the previous image until the new one has run jobs, so you can roll back by restoring its two settings. Never replace or edit an image file in place: running VMs read it as their backing file, and the controller verifies a file only before it boots it.
+
+Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/engsys-vm.pyz network check`.
 
 ## Propose a repository's gate installation
 

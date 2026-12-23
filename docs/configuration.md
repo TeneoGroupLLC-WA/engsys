@@ -46,14 +46,18 @@ These host settings apply when `ENGSYS_VM_ENABLED=true`, which is off by default
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `ENGSYS_VM_ENABLED` | `false` | Install and run the VM controller. |
-| `ENGSYS_VM_UID_BASE`, `ENGSYS_VM_GROUP` | none | First of the `ENGSYS_VM_MAX` reserved UIDs, one per VM slot, that run QEMU, and the group of those UIDs that alone can open `/dev/kvm`. |
+| `ENGSYS_VM_UID_BASE`, `ENGSYS_VM_GROUP` | none | First of 16 reserved UIDs, one per VM slot, that run QEMU, and the group of those UIDs that alone can open `/dev/kvm`. Each UID in the range belongs to the account `engsys-vm-slot<N>`, and no other account belongs to the group. |
 | `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | none | Label and runner group for single-use VM runners. Use a pool label starting with `engsys-`, separate from the host pool's. |
 | `ENGSYS_VM_ORGANIZATION`, `ENGSYS_VM_REPOSITORIES` | none | Organization that registers the VM runners, and the comma-separated enrolled repositories in it whose queued VM jobs the controller serves. |
+| `ENGSYS_VM_HOST_ID` | short host name | 1–12 lowercase letters, digits, and hyphens that start this host's VM runner names. Set it explicitly to a neutral ID, such as `vm1`, and differently on each host that runs a VM controller in the same organization. Runner names appear in CI logs, which are public for a public repository, so the default would publish the host's name. If the host is renamed while the ID is unset, the controller no longer recognizes its earlier registrations. |
 | `ENGSYS_VM_MAX` | `2` | Most VMs running at once. This is also the `vm` pool's ladder maximum. |
-| `ENGSYS_VM_MEMORY_MIB`, `ENGSYS_VM_VCPUS`, `ENGSYS_VM_DISK_GIB` | `8192`, `4`, `40` | Fixed memory, virtual CPUs, and largest overlay for each VM. |
-| `ENGSYS_VM_HOST_RESERVE_MIB` | `6144` | Memory that must stay available to the host after a VM's full size is counted. |
-| `ENGSYS_VM_IMAGE`, `ENGSYS_VM_IMAGE_SHA256` | none | Base image path on the data mount and its expected checksum. |
-| `ENGSYS_VM_SUBNET`, `ENGSYS_VM_DNS_RESOLVERS` | none | Private IPv4 subnet for the isolated bridge and the resolvers that guests may query. |
+| `ENGSYS_VM_MEMORY_MIB`, `ENGSYS_VM_VCPUS`, `ENGSYS_VM_DISK_GIB` | `8192`, `4`, `40` | Fixed memory, virtual CPUs, and largest overlay for each VM. The overlay is at least 16 GiB, the size of the built base image. |
+| `ENGSYS_VM_MEMORY_OVERHEAD_MIB` | `1024` | Memory each VM may use on the host above its guest memory, for QEMU and the kernel. The VM's memory cap is `ENGSYS_VM_MEMORY_MIB` plus this, and admission counts both. From 256 to 16384; it takes effect on a restart. |
+| `ENGSYS_VM_HOST_RESERVE_MIB` | `6144` | Memory that must stay available to the host after a VM's full size, guest memory plus overhead, is counted. |
+| `ENGSYS_VM_IMAGE`, `ENGSYS_VM_IMAGE_SHA256` | none | Base image path on the data mount, outside home directories and readable by `ENGSYS_VM_GROUP`, and its expected checksum. |
+| `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL`, `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` | none | HTTPS URL of the Ubuntu cloud image the image builder starts from, and its SHA-256 digest from the release's checksum file. Only the builder reads `ENGSYS_VM_BUILD_` settings. |
+| `ENGSYS_VM_BUILD_PACKAGES` | none | Extra Ubuntu packages, separated by spaces or commas, that the builder adds to the base image, such as the toolchains adopting workflows need. |
+| `ENGSYS_VM_SUBNET`, `ENGSYS_VM_DNS_RESOLVERS` | none | Private IPv4 subnet, /16 to /27, for the isolated bridge, and one to three IPv4 resolvers outside it that guests may query. |
 | `ENGSYS_VM_POLL_SEC`, `ENGSYS_VM_IDLE_MIN`, `ENGSYS_VM_MAX_LIFETIME_MIN` | `15`, `10`, `360` | Demand polling interval, how long a guest waits for a job, and the hard lifetime cap from boot. Set VM jobs' `timeout-minutes` below the cap minus the idle time. |
 | `ENGSYS_PRESSURE_POOLS` | `vm` | Pools under the governor. Add `host` only when host admission adopts it. |
 | `ENGSYS_PRESSURE_SAMPLE_SEC` | `5` | Signal sampling interval. |
