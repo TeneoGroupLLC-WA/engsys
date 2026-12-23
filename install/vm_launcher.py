@@ -142,7 +142,20 @@ def parse(
     )
 
 
-def check_kvm(settings: LaunchSettings, device: Path = KVM) -> None:
+ACL = "system.posix_acl_access"
+
+
+def attributes(path: Path) -> list[str]:
+    """List a file's extended attributes. Linux only, like the launcher."""
+    names: list[str] = os.listxattr(path)  # type: ignore[attr-defined,unused-ignore]
+    return names
+
+
+def check_kvm(
+    settings: LaunchSettings,
+    device: Path = KVM,
+    listing: Callable[[Path], list[str]] = attributes,
+) -> None:
     """Require /dev/kvm to be open to the VM group and no one else."""
     try:
         info = device.stat()
@@ -156,6 +169,12 @@ def check_kvm(settings: LaunchSettings, device: Path = KVM) -> None:
     ):
         raise ValueError(
             f"/dev/kvm must give {settings.group} read and write, and others no access."
+        )
+    # With an access list, the group bits are its mask, so the mode check above can pass while
+    # a named user still has access.
+    if ACL in listing(device):
+        raise ValueError(
+            "/dev/kvm has an access control list: rerun the VM installer, which removes it."
         )
 
 

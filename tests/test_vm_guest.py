@@ -166,12 +166,13 @@ def make_proc(tmp_path, available_kib, stalled_us=2_500_000, kills=1):
 
 
 def test_memory_watch_reports_the_lowest_available_memory(tmp_path):
-    proc = make_proc(tmp_path, 4_096_000)
+    # Boot already stalled 1 s and killed one process; the report counts only the job.
+    proc = make_proc(tmp_path, 4_096_000, stalled_us=1_000_000, kills=1)
     watch = guest.MemoryWatch(proc, interval=3600)
     watch.start()
     make_proc(tmp_path, 1_024_000)
     watch.sample()
-    make_proc(tmp_path, 6_144_000)
+    make_proc(tmp_path, 6_144_000, stalled_us=3_500_000, kills=2)
     assert watch.report() == (
         "Guest memory: lowest available 1000 MiB of 7812 MiB; stalled on memory 2.5 s; OOM kills 1."
     )

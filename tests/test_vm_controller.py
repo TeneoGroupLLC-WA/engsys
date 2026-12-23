@@ -559,6 +559,7 @@ def make(settings, tmp_path):
         options = {
             "state": state,
             "limits": limits,
+            "drain": tmp_path / "drain",
             "clock": lambda: START,
             "memory": lambda: 64 * GIB,
             "free_disk": lambda path: 1000 * GIB,
@@ -914,17 +915,55 @@ def test_teardown_frees_the_slot_while_github_keeps_the_runner(make):
     # The VM is gone, so the slot is free at once; the registration waits for GitHub.
     assert controller.slots == {} and launcher.stopped == [0]
     assert vm.load_state(controller.state) == {}
+    # The runner ID is kept, so the removal survives a restart with a new host ID.
+    assert vm.load_orphans(controller.state) == {5: controller.settings.organization}
     assert logs[-2] == (
         f"Slot 0 is free; reconciliation removes runner {name} once GitHub allows it: remove down"
     )
     assert logs[-1] == "Slot 0 torn down: idle."
     assert controller.counters.teardowns == {"idle": 1}
-    # Reconciliation then removes it as a stray.
-    github.fail = set()
-    github.remote = {5: name}
-    controller.swept = True
+    # Reconciliation retries it until GitHub allows it.
     controller.reconcile()
-    assert github.removed == [5]
+    assert logs[-1] == "Runner 5 remains registered: remove down"
+    assert controller.orphans == {5: controller.settings.organization}
+    github.fail = set()
+    controller.reconcile()
+    assert github.removed == [5] and controller.orphans == {}
+    assert vm.load_orphans(controller.state) == {}
+
+
+def test_reconcile_drops_an_orphan_from_another_organization(make):
+    controller, github, launcher, logs = make()
+    controller.orphans = {9: "old-org"}
+    controller.reconcile()
+    assert github.removed == [] and controller.orphans == {}
+    assert "Runner 9 belongs to old-org; remove it there by hand." in logs
+    assert vm.load_orphans(controller.state) == {}
+
+
+@pytest.mark.parametrize(
+    "orphans",
+    [["5"], {"x": "org"}, {"0": "org"}, {"5": 7}, {"5": "bad owner!"}],
+)
+def test_load_orphans_refuses_an_invalid_list(tmp_path, orphans):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"slots": {}, "orphans": orphans}))
+    with pytest.raises(ValueError, match="invalid orphan list"):
+        vm.load_orphans(path)
+
+
+def test_load_orphans_reads_a_missing_or_old_state_as_empty(tmp_path):
+    path = tmp_path / "state.json"
+    assert vm.load_orphans(path) == {}
+    path.write_text(json.dumps({"slots": {}}))
+    assert vm.load_orphans(path) == {}
+
+
+def test_an_unusable_orphan_list_is_ignored(make, tmp_path):
+    (tmp_path / "state.json").write_text(json.dumps({"slots": {}, "orphans": ["5"]}))
+    controller, github, launcher, logs = make()
+    assert controller.orphans == {}
+    assert logs[0].startswith("Ignored an unusable orphan list:")
 
 
 def test_observe_reports_a_vm_that_died(make):
@@ -943,6 +982,21 @@ def test_observe_reports_a_vm_that_died(make):
     assert controller.counters.teardowns == {"exited": 3} and controller.slots == {}
 
 
+def test_a_death_is_reported_once_while_its_teardown_retries(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5, assigned=True)
+    launcher.running.clear()
+    launcher.results = {0: "oom-kill"}
+    launcher.fail = {"stop"}
+    controller.observe(START + 60)
+    controller.observe(START + 75)
+    assert controller.counters.deaths == {"oom-kill": 1}
+    assert sum("died during a job" in line for line in logs) == 1
+    launcher.fail = set()
+    controller.observe(START + 90)
+    assert controller.slots == {} and controller.reported == set()
+
+
 def test_observe_tears_down_an_exited_vm_whose_result_is_unknown(make):
     controller, github, launcher, logs = make()
     running(controller, launcher, 0, 5)
@@ -953,31 +1007,40 @@ def test_observe_tears_down_an_exited_vm_whose_result_is_unknown(make):
     assert controller.counters.deaths == {} and controller.slots == {}
 
 
-def test_draining_ends_idle_vms_keeps_busy_ones_and_starts_none(make):
+def test_draining_starts_no_vm_and_leaves_running_ones(make):
     controller, github, launcher, logs = make()
     publish(controller.limits, 5, START)
     running(controller, launcher, 0, 5)
     running(controller, launcher, 1, 6, assigned=True)
     github.status = {5: False, 6: True}
     github.jobs = {1: None, 2: None, 3: None}
-    controller.swept = True
-    controller.draining = True
+    controller.drain.touch()
     controller.tick(START + 30)
-    assert sorted(controller.slots) == [1] and launcher.stopped == [0]
-    assert controller.counters.teardowns == {"drain": 1}
+    # An idle VM is not cut short: GitHub could hand it a job as it stops.
+    assert sorted(controller.slots) == [0, 1] and launcher.stopped == []
     assert github.registered == [] and controller.counters.deferrals == {"draining": 1}
-    # A drain that began while a runner registered cancels the boot.
-    controller.draining = False
+    assert logs.count("Draining: no new VMs; running and waiting VMs finish.") == 1
+    controller.tick(START + 45)
+    assert logs.count("Draining: no new VMs; running and waiting VMs finish.") == 1
+    controller.drain.unlink()
+    controller.tick(START + 60)
+    # With the drain over, only the pool's own limit holds the start back.
+    assert "Drain ended: starting VMs again." in logs
+    assert controller.counters.deferrals == {"draining": 2, "limit": 1}
+
+
+def test_a_drain_that_begins_during_registration_cancels_the_boot(make):
+    controller, github, launcher, logs = make()
     original = github.register
 
     def register(name):
-        controller.draining = True
+        controller.drain.touch()
         return original(name)
 
     github.register = register
     assert controller.start() is False
-    assert controller.counters.deferrals["draining"] == 2
-    assert controller.counters.teardowns["cancelled"] == 1
+    assert controller.counters.deferrals == {"draining": 1}
+    assert controller.counters.teardowns == {"cancelled": 1}
 
 
 def test_teardown_keeps_the_slot_when_the_vm_does_not_stop(make):
@@ -1267,6 +1330,7 @@ def loop(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(vm, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(vm, "LIMITS", tmp_path / "limits.json")
+    monkeypatch.setattr(vm, "DRAIN", tmp_path / "drain")
     clients = []
 
     def client(settings):
@@ -1314,24 +1378,32 @@ def test_run_polls_publishes_metrics_and_reloads(loop):
     assert oct((loop.tmp / "out.prom").stat().st_mode & 0o777) == "0o644"
 
 
-def test_run_drains_on_sigusr1_and_a_reload_ends_the_drain(loop, capsys):
+def test_run_reports_the_drain_in_its_metrics(loop):
     seen = []
 
     def sleep(seconds):
         seen.append("engsys_vm_draining 1" in (loop.tmp / "out.prom").read_text().splitlines())
         if len(seen) == 1:
-            loop.handlers[signal.SIGUSR1]()
+            (loop.tmp / "drain").touch()
         if len(seen) == 2:
-            loop.handlers[signal.SIGUSR1]()
-        if len(seen) == 3:
+            # A reload does not end a drain the installer owns.
             loop.handlers[signal.SIGHUP]()
+        if len(seen) == 3:
+            (loop.tmp / "drain").unlink()
 
     loop.go(sleep, passes=4)
     assert seen == [False, True, True, False]
-    errors = capsys.readouterr().err
-    # Each change is logged once, however often the signal arrives.
-    assert errors.count("Draining: no new VMs; idle VMs stop and jobs finish.") == 1
-    assert errors.count("Drain ended: starting VMs again.") == 1
+    assert signal.SIGUSR1 not in loop.handlers
+
+
+def test_reload_keeps_the_memory_overhead(loop, capsys):
+    def sleep(seconds):
+        write_settings(loop.path, VALUES | {"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "2048"})
+        loop.handlers[signal.SIGHUP]()
+
+    loop.go(sleep, passes=2)
+    assert loop.clients[-1].settings.overhead_mib == 1024
+    assert "Kept the memory overhead: it changes only on a restart." in capsys.readouterr().err
 
 
 def test_run_keeps_the_client_when_reloaded_settings_are_unchanged(loop):

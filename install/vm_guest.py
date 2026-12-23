@@ -139,6 +139,8 @@ class MemoryWatch:
         self.interval = interval
         self.lowest: int | None = None
         self.total: int | None = None
+        # Counters at the start, so the report covers the job and not the boot.
+        self.base: dict[str, float] = {}
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
 
@@ -159,26 +161,38 @@ class MemoryWatch:
         while not self.done.wait(self.interval):
             self.sample()
 
+    def counters(self) -> dict[str, float]:
+        found: dict[str, float] = {}
+        try:
+            some = self.fields("pressure/memory")["some"]
+            found["stalled"] = int(some.rsplit("total=", 1)[1]) / 1e6
+        except (OSError, KeyError, ValueError, IndexError):
+            pass
+        try:
+            found["oom"] = int(self.fields("vmstat")["oom_kill"])
+        except (OSError, KeyError, ValueError):
+            pass
+        return found
+
     def start(self) -> None:
+        self.base = self.counters()
         self.sample()
         self.thread.start()
 
     def report(self) -> str:
+        # Stop the sampler first, so the last reading is not racing it.
         self.done.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=5)
         self.sample()
         parts = []
         if self.lowest is not None:
             parts.append(f"lowest available {self.lowest} MiB of {self.total} MiB")
-        try:
-            some = self.fields("pressure/memory")["some"]
-            stalled = int(some.rsplit("total=", 1)[1]) / 1e6
-            parts.append(f"stalled on memory {stalled:.1f} s")
-        except (OSError, KeyError, ValueError, IndexError):
-            pass
-        try:
-            parts.append(f"OOM kills {int(self.fields('vmstat')['oom_kill'])}")
-        except (OSError, KeyError, ValueError):
-            pass
+        now = self.counters()
+        if "stalled" in now:
+            parts.append(f"stalled on memory {now['stalled'] - self.base.get('stalled', 0):.1f} s")
+        if "oom" in now:
+            parts.append(f"OOM kills {int(now['oom'] - self.base.get('oom', 0))}")
         return "Guest memory: " + ("; ".join(parts) or "unavailable") + "."
 
 

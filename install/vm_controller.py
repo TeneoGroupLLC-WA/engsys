@@ -29,7 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,6 +38,9 @@ from typing import Any, Protocol
 SETTINGS = Path("/etc/engsys/vm/settings.env")
 STATE = Path("/var/lib/engsys-vm/state.json")
 LIMITS = Path("/run/engsys-pressure/limits.json")
+# The installer creates this file to drain the pool before a restart. It lives under /run, so a
+# reboot never leaves the pool drained.
+DRAIN = Path("/run/engsys-vm-drain")
 PROC = Path("/proc")
 API = "https://api.github.com"
 POOL = "vm"
@@ -518,6 +521,19 @@ def write_atomic(path: Path, content: str, mode: int = 0o600) -> None:
         os.close(folder)
 
 
+def load_orphans(path: Path) -> dict[int, str]:
+    """Read the registrations whose deletion GitHub refused, by runner ID and organization."""
+    if not path.exists():
+        return {}
+    saved = json.loads(path.read_text(encoding="utf-8")).get("orphans", {})
+    if not isinstance(saved, dict) or not all(
+        re.fullmatch(r"[1-9][0-9]{0,18}", key) and isinstance(value, str) and OWNER.fullmatch(value)
+        for key, value in saved.items()
+    ):
+        raise ValueError("The VM state file has an invalid orphan list.")
+    return {int(key): value for key, value in saved.items()}
+
+
 def load_state(path: Path) -> dict[int, Slot]:
     """Read the slots the controller started. Each record is written before its VM boots."""
     if not path.exists():
@@ -637,6 +653,7 @@ class Controller:
         *,
         state: Path = STATE,
         limits: Path = LIMITS,
+        drain: Path = DRAIN,
         clock: Callable[[], float] = time.time,
         memory: Callable[[], int] = available_bytes,
         free_disk: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free,
@@ -648,6 +665,7 @@ class Controller:
         self.launcher = launcher
         self.state = state
         self.limits = limits
+        self.drain = drain
         self.clock = clock
         self.memory = memory
         self.free_disk = free_disk
@@ -659,6 +677,11 @@ class Controller:
             # Reconciliation then stops every VM and removes every registration.
             log(f"Ignored an unusable VM state file: {error}")
             self.slots = {}
+        try:
+            self.orphans = load_orphans(state)
+        except (OSError, ValueError, AttributeError) as error:
+            log(f"Ignored an unusable orphan list: {error}")
+            self.orphans = {}
         self.counters = Counters()
         self.demand = 0
         self.oldest: float | None = None
@@ -667,12 +690,28 @@ class Controller:
         self.swept = False
         self.drift: list[str] = []
         self.stopping = False
-        # Draining starts no VM and ends idle ones, so running jobs finish before a restart.
+        # Draining starts no VM, so running and waiting VMs finish before a restart. Idle VMs
+        # are not cut short: GitHub could assign one a job just as it is torn down.
         self.draining = False
+        # Runners whose abnormal end is already reported, so a retried teardown counts it once.
+        self.reported: set[str] = set()
 
     def save(self) -> None:
         records = {str(index): asdict(slot) for index, slot in sorted(self.slots.items())}
-        write_atomic(self.state, json.dumps({"slots": records}, sort_keys=True))
+        orphans = {str(runner): owner for runner, owner in sorted(self.orphans.items())}
+        write_atomic(self.state, json.dumps({"slots": records, "orphans": orphans}, sort_keys=True))
+
+    def drain_requested(self) -> bool:
+        """Read the installer's drain request, and log when it begins or ends."""
+        requested = self.drain.exists()
+        if requested != self.draining:
+            self.draining = requested
+            self.log(
+                "Draining: no new VMs; running and waiting VMs finish."
+                if requested
+                else "Drain ended: starting VMs again."
+            )
+        return requested
 
     def halt(self, index: int) -> None:
         """Stop the slot's VM and delete its disks, and record that it is stopped."""
@@ -699,11 +738,14 @@ class Controller:
             try:
                 self.github.remove(slot.runner)
             except ApiError as error:
+                # Keep the ID, so the removal is retried even after a host ID change.
+                self.orphans[slot.runner] = self.settings.organization
                 self.log(
                     f"Slot {index} is free; reconciliation removes runner {slot.name} "
                     f"once GitHub allows it: {error}"
                 )
         del self.slots[index]
+        self.reported.discard(slot.name)
         self.save()
         Counters.bump(self.counters.teardowns, reason)
         self.log(f"Slot {index} torn down: {reason}.")
@@ -746,8 +788,6 @@ class Controller:
                 self.inspect(index)
             elif age >= slot.lifetime_sec:
                 reason = "lifetime"
-            elif known and not slot.assigned and self.draining:
-                reason = "drain"
             elif known and not slot.assigned and age >= slot.idle_sec:
                 reason = "idle"
             elif slot.removed_at is not None and now - slot.removed_at >= FINISH_GRACE_SEC:
@@ -759,11 +799,15 @@ class Controller:
 
     def inspect(self, index: int) -> None:
         """Report a VM that ended abnormally, for example killed for exceeding its memory."""
+        name = self.slots[index].name
+        if name in self.reported:
+            return
         try:
             result = self.launcher.outcome(index)
         except (OSError, subprocess.SubprocessError) as error:
             self.log(f"How slot {index} ended is unknown: {error}")
             return
+        self.reported.add(name)
         if result != "success":
             Counters.bump(self.counters.deaths, result)
             during = " during a job" if self.slots[index].assigned else ""
@@ -773,6 +817,9 @@ class Controller:
         """Return why another VM cannot start now, or None when it can."""
         if not self.swept:
             return "reconcile"
+        # Read the request again: a drain can begin during a slow image check or registration.
+        if self.drain_requested():
+            return "draining"
         if self.drift:
             return "network"
         limit = read_limit(self.limits, now, 3 * self.settings.sample_sec)
@@ -854,8 +901,6 @@ class Controller:
         reason = self.admit(self.clock(), exclude=index)
         if self.stopping:
             reason = "stopping"
-        elif self.draining:
-            reason = "draining"
         if reason:
             Counters.bump(self.counters.deferrals, reason)
             self.teardown(index, "cancelled")
@@ -908,6 +953,19 @@ class Controller:
                     self.log(f"Stray runner registration {name} remains: {error}")
                 else:
                     self.log(f"Removed stray runner registration {name}.")
+        for runner, owner in sorted(self.orphans.items()):
+            if owner != self.settings.organization:
+                del self.orphans[runner]
+                changed = True
+                self.log(f"Runner {runner} belongs to {owner}; remove it there by hand.")
+                continue
+            try:
+                self.github.remove(runner)
+            except ApiError as error:
+                self.log(f"Runner {runner} remains registered: {error}")
+            else:
+                del self.orphans[runner]
+                changed = True
         if changed:
             self.save()
         for name, index in pending.items():
@@ -941,6 +999,7 @@ class Controller:
 
     def tick(self, now: float) -> None:
         self.passes += 1
+        self.drain_requested()
         periodic = self.passes % RECONCILE_EVERY == 1
         if periodic or not self.swept:
             self.sweep()
@@ -1049,6 +1108,10 @@ def reload_settings(
     if owner and controller.slots:
         controller.log("Kept the previous settings: drain the VMs before changing the owner.")
         return
+    if fresh.overhead_mib != current.overhead_mib:
+        # The launcher caps memory with the overhead it started with; admission must match.
+        controller.log("Kept the memory overhead: it changes only on a restart.")
+        fresh = replace(fresh, overhead_mib=current.overhead_mib)
     if fresh != current:
         controller.github = client(fresh)
     controller.settings = fresh
@@ -1067,16 +1130,13 @@ def run(
 ) -> None:
     settings = load_settings(settings_path, total)
     controller = Controller(
-        settings, client(settings), launcher, state=STATE, limits=LIMITS, clock=clock
+        settings, client(settings), launcher, state=STATE, limits=LIMITS, drain=DRAIN, clock=clock
     )
-    reload = sleeping = announced = False
+    reload = sleeping = False
 
     def request_reload(*_: object) -> None:
         nonlocal reload
         reload = True
-
-    def request_drain(*_: object) -> None:
-        controller.draining = True
 
     def request_stop(*_: object) -> None:
         nonlocal sleeping
@@ -1087,21 +1147,12 @@ def run(
             raise Stopping
 
     signal.signal(signal.SIGHUP, request_reload)
-    signal.signal(signal.SIGUSR1, request_drain)
     signal.signal(signal.SIGTERM, request_stop)
     try:
         while not controller.stopping and (passes is None or passes > 0):
             if reload:
                 reload = False
-                # A reload also ends a drain, so an abandoned restart cannot idle the pool.
-                if controller.draining:
-                    controller.draining = False
-                    controller.log("Drain ended: starting VMs again.")
                 reload_settings(controller, settings_path, total, client)
-            if controller.draining != announced:
-                announced = controller.draining
-                if announced:
-                    controller.log("Draining: no new VMs; idle VMs stop and jobs finish.")
             now = clock()
             try:
                 controller.tick(now)

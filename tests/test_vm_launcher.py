@@ -149,10 +149,13 @@ def device(mode, gid=990, kind=stat.S_IFCHR):
     return SimpleNamespace(stat=lambda: SimpleNamespace(st_mode=kind | mode, st_gid=gid))
 
 
-def test_check_kvm_requires_the_vm_group_only():
+def test_check_kvm_requires_the_vm_group_only(monkeypatch):
+    monkeypatch.setattr(vl, "attributes", lambda path: [])
     settings = parse()
-    vl.check_kvm(settings, device(0o660))
-    vl.check_kvm(settings, device(0o060))
+    vl.check_kvm(settings, device(0o660), listing=lambda path: [])
+    vl.check_kvm(settings, device(0o060), listing=lambda path: ["user.other"])
+    with pytest.raises(ValueError, match="has an access control list"):
+        vl.check_kvm(settings, device(0o660), listing=lambda path: [vl.ACL])
     for bad in (
         device(0o600),
         device(0o640),
@@ -164,13 +167,18 @@ def test_check_kvm_requires_the_vm_group_only():
         device(0o660, kind=stat.S_IFREG),
     ):
         with pytest.raises(ValueError, match="must give engsys-vm read and write"):
-            vl.check_kvm(settings, bad)
+            vl.check_kvm(settings, bad, listing=lambda path: [])
 
     def gone():
         raise FileNotFoundError("/dev/kvm")
 
     with pytest.raises(ValueError, match="/dev/kvm is missing"):
         vl.check_kvm(settings, SimpleNamespace(stat=gone))
+
+
+def test_attributes_lists_the_extended_attributes(monkeypatch):
+    monkeypatch.setattr(vl.os, "listxattr", lambda path: [str(path)], raising=False)
+    assert vl.attributes(Path("/dev/kvm")) == ["/dev/kvm"]
 
 
 def test_seed_is_a_padded_tar_archive_with_private_members():

@@ -18,6 +18,7 @@ import sys
 import time
 import zipfile
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -33,7 +34,6 @@ from .install_common import (
 from .install_job_slots import publish, publish_journal
 from .install_runner import NFT_CONFIG, SYSTEMD, check_root, directory, root_text
 
-ACL = "system.posix_acl_access"
 SETFACL = "/usr/bin/setfacl"
 HOME = vm_controller.SETTINGS.parent
 LIBRARY = Path("/usr/local/lib/engsys/vm")
@@ -43,6 +43,8 @@ PROGRAM = LIBRARY / "engsys-vm.pyz"
 UDEV = Path("/etc/udev/rules.d/71-engsys-vm-kvm.rules")
 LEGACY_UDEV = Path("/etc/udev/rules.d/60-engsys-vm-kvm.rules")
 DRAIN_POLL_SEC = 15
+# How long the controller may take to confirm a drain: a few of its passes.
+DRAIN_ACK_SEC = 120
 NETWORK_UNIT = "engsys-vm-network.service"
 CONTROLLER_UNIT = "engsys-vm.service"
 WANTS = "multi-user.target.wants"
@@ -163,27 +165,59 @@ def check_key(path: str) -> None:
     command("test", "-f", resolved, "-a", "-s", resolved, sudo=True)
 
 
+def draining(metrics: Path) -> bool:
+    """Whether the controller reports that it has seen the drain request."""
+    try:
+        text = metrics.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return "engsys_vm_draining 1" in text.splitlines()
+
+
+def end_drain() -> None:
+    command("rm", "-f", "--", str(vm_controller.DRAIN), sudo=True)
+
+
 def drain(
     limit_sec: float,
+    metrics: Path,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Have the controller start no VM and end idle ones, then wait for running jobs to end.
+    """Have the controller start no VM, then wait for its running VMs to end.
 
-    An interrupted or timed-out drain resumes the pool before the installer stops.
+    The controller confirms the request in its metrics after a full pass, so no start is in
+    flight once the confirmation appears. An interrupted, refused, or timed-out drain resumes
+    the pool before the installer stops.
     """
-    command("systemctl", "kill", "--kill-whom=main", "--signal=SIGUSR1", CONTROLLER_UNIT, sudo=True)
     deadline = clock() + limit_sec
+    acknowledged = clock() + DRAIN_ACK_SEC
     try:
+        command("touch", "--", str(vm_controller.DRAIN), sudo=True)
+        while not draining(metrics):
+            if clock() >= acknowledged:
+                raise InstallError(
+                    "The running controller did not confirm the drain, so it predates draining. "
+                    "Rerun with --restart --now, which ends running VM jobs."
+                )
+            sleep(DRAIN_POLL_SEC)
         while units := running_slots():
             if clock() >= deadline:
                 raise InstallError(f"VMs still run after the drain limit: {', '.join(units)}.")
             print(f"Draining: waiting for {len(units)} VM job(s) to finish.", flush=True)
             sleep(DRAIN_POLL_SEC)
-    except (InstallError, KeyboardInterrupt) as error:
-        # A reload ends the drain, so the pool takes jobs again.
-        command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
+        if not draining(metrics):
+            raise InstallError("The drain ended before the restart.")
+    except (Exception, KeyboardInterrupt) as error:
+        # Whatever stopped the wait, end the drain so the pool takes jobs again.
         reason = str(error) or "Interrupted."
+        try:
+            end_drain()
+        except (OSError, subprocess.CalledProcessError) as failure:
+            raise InstallError(
+                f"{reason} The drain could not be ended ({failure}): run "
+                f"sudo rm -f {vm_controller.DRAIN}."
+            ) from None
         raise InstallError(f"{reason} The pool takes jobs again; nothing was changed.") from None
 
 
@@ -335,22 +369,55 @@ def check_tools(paths: tuple[Path, ...] = (vm_launcher.KVM,)) -> None:
         raise InstallError(f"{SETFACL} is missing: install acl.")
 
 
-def attributes(path: Path) -> list[str]:
-    names: list[str] = os.listxattr(path)  # type: ignore[attr-defined,unused-ignore]
-    return names
-
-
 def verify_kvm(
     gid: int,
     device: Path = vm_launcher.KVM,
-    listing: Callable[[Path], list[str]] = attributes,
+    listing: Callable[[Path], list[str]] = vm_launcher.attributes,
+    tags: Callable[[], str] | None = None,
 ) -> None:
     info = device.stat()
     if info.st_gid != gid or info.st_mode & 0o077 != 0o060:
         raise InstallError("/dev/kvm did not take the VM group's rule. Check other udev rules.")
     # An access control list would let others open the device despite its group.
-    if ACL in listing(device):
+    if vm_launcher.ACL in listing(device):
         raise InstallError("/dev/kvm still has an access control list. Check other udev rules.")
+    # logind grants a console user access to a device that still carries the uaccess tag, for
+    # example after a seat switch, so another rule must not restore it.
+    current = (tags or kvm_tags)()
+    if "uaccess" in current.split(":"):
+        raise InstallError("Another udev rule gives /dev/kvm the uaccess tag. Remove that rule.")
+
+
+def kvm_tags() -> str:
+    """The udev tags /dev/kvm currently carries."""
+    info = command("udevadm", "info", "--query=property", f"--name={vm_launcher.KVM}", capture=True)
+    for line in info.splitlines():
+        if line.startswith("CURRENT_TAGS="):
+            return line.removeprefix("CURRENT_TAGS=")
+    return ""
+
+
+def check_direct_io(folder: Path) -> None:
+    """QEMU opens VM disks with direct I/O, which some file systems such as tmpfs refuse."""
+    probe = folder / ".engsys-direct-io-check"
+    try:
+        command(
+            "dd",
+            "if=/dev/zero",
+            f"of={probe}",
+            "bs=4096",
+            "count=1",
+            "oflag=direct",
+            "status=none",
+            sudo=True,
+            quiet=True,
+        )
+    except subprocess.CalledProcessError:
+        raise InstallError(
+            f"{folder} does not support direct I/O. Keep the VM image on ext4 or XFS."
+        ) from None
+    finally:
+        command("rm", "-f", "--", str(probe), sudo=True)
 
 
 def check_kvm_owner(group: str, device: Path = vm_launcher.KVM) -> None:
@@ -520,6 +587,7 @@ def install(
     # Set the owner and mode only on a directory this installer creates.
     if not image.parent.exists():
         directory(image.parent, group=group, mode="0750")
+    check_direct_io(image.parent)
     with TemporaryDirectory(prefix="engsys-vm-") as folder:
         stage = Path(folder)
         staged = {
@@ -533,11 +601,17 @@ def install(
         (stage / "engsys-vm.pyz").write_bytes(zipapp(source))
         if active and restart:
             if not now:
-                # Let running jobs finish first. Allow a VM's whole lifetime and a margin.
-                lifetime = vm_controller.parse(chosen).lifetime_sec
-                drain(lifetime + 10 * DRAIN_POLL_SEC)
+                # Let running jobs finish first. Running VMs keep the lifetime they started
+                # with, so allow the longer of the two and a margin.
+                lifetimes = [vm_controller.parse(chosen).lifetime_sec]
+                with suppress(ValueError):
+                    lifetimes.append(vm_controller.parse(previous).lifetime_sec)
+                metrics = Path(previous.get("ENGSYS_METRICS_TEXTFILE_DIR", str(exporter)))
+                drain(max(lifetimes) + 10 * DRAIN_POLL_SEC, metrics / "engsys-vm.prom")
             # Stop the VMs before the network or the code changes under them.
             command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+            # The new controller starts with the pool open.
+            end_drain()
         if restart or not active:
             # A VM can outlive a controller that failed to stop it. Never change the network
             # under one.
