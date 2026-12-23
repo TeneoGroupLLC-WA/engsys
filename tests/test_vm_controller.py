@@ -47,6 +47,7 @@ def test_parse_reads_required_values_and_defaults(settings):
         app_key=Path("/etc/engsys/vm/app.pem"),
         maximum=2,
         memory_mib=8192,
+        overhead_mib=1024,
         disk_gib=40,
         reserve_mib=6144,
         poll_sec=15,
@@ -75,7 +76,7 @@ def test_host_id_defaults_to_the_short_host_name(monkeypatch):
 
 
 def test_check_host_requires_the_pool_to_fit_in_memory(settings):
-    need = (2 * 8192 + 6144) * MIB
+    need = (2 * (8192 + 1024) + 6144) * MIB
     vm.check_host(settings, need)
     with pytest.raises(vm.SettingsError, match="exceeds memory"):
         vm.check_host(settings, need - 1)
@@ -367,8 +368,10 @@ def test_register_creates_a_single_use_runner_in_the_group(settings):
 def test_register_requires_the_runner_group(settings):
     url = "https://api.github.com/orgs/example-org/actions/runner-groups?per_page=100&page=1"
     github, _, _, _ = client(settings, {("GET", url): {"runner_groups": []}})
-    with pytest.raises(vm.ApiError, match="Runner group engsys vm pool does not exist"):
+    with pytest.raises(vm.ApiError, match="Runner group engsys vm pool does not exist") as caught:
         github.register("engsys-vm-0-aa")
+    # A missing group is a definite refusal, not an unknown outcome.
+    assert caught.value.status == 404
 
 
 @pytest.mark.parametrize(
@@ -502,6 +505,7 @@ class FakeLauncher:
         self.resident = {}
         self.disk = {}
         self.fail = set()
+        self.results = {}
 
     def start(self, slot, name, config, memory_mib=8192, disk_gib=40, image=None):
         if "start" in self.fail:
@@ -520,6 +524,11 @@ class FakeLauncher:
 
     def active(self, slot):
         return slot in self.running
+
+    def outcome(self, slot):
+        if "outcome" in self.fail:
+            raise OSError("unit query failed")
+        return self.results.get(slot, "success")
 
     def stop(self, slot):
         if "stop" in self.fail:
@@ -550,6 +559,7 @@ def make(settings, tmp_path):
         options = {
             "state": state,
             "limits": limits,
+            "drain": tmp_path / "drain",
             "clock": lambda: START,
             "memory": lambda: 64 * GIB,
             "free_disk": lambda path: 1000 * GIB,
@@ -714,7 +724,8 @@ def test_admission_applies_the_governor_limit_to_live_vms(make):
 
 
 def test_admission_counts_live_vms_unused_memory(make):
-    need = (8192 + 6144) * MIB + (4096 * MIB - 3 * GIB)
+    # Each VM counts its guest memory and the 1 GiB overhead.
+    need = (8192 + 1024 + 6144) * MIB + (5120 * MIB - 3 * GIB)
     available = [need]
     controller, _, launcher, _ = make(memory=lambda: available[0])
     running(controller, launcher, 0, 1, memory_mib=4096)
@@ -726,7 +737,7 @@ def test_admission_counts_live_vms_unused_memory(make):
     available[0] -= 1
     assert controller.admit(START) == "memory"
     launcher.resident[0] = 9 * GIB
-    available[0] = (8192 + 6144) * MIB
+    available[0] = (8192 + 1024 + 6144) * MIB
     assert controller.admit(START) is None
 
 
@@ -894,20 +905,197 @@ def test_admission_with_exclude_ignores_the_slot_being_started(make):
     assert controller.admit(START, exclude=0) is None
 
 
-def test_teardown_retries_only_what_failed(make):
+def test_teardown_frees_the_slot_while_github_keeps_the_runner(make):
     controller, github, launcher, logs = make()
     running(controller, launcher, 0, 5)
+    name = controller.slots[0].name
     controller.save()
     github.fail = {"remove"}
     controller.teardown(0, "idle")
-    assert controller.slots[0].stopped and launcher.stopped == [0]
-    assert vm.load_state(controller.state)[0].stopped
-    assert logs[-1] == "Teardown of slot 0 (idle) will be retried: remove down"
-    assert controller.counters.teardowns == {}
-    github.fail = set()
-    controller.observe(START + 1)
+    # The VM is gone, so the slot is free at once; the registration waits for GitHub.
     assert controller.slots == {} and launcher.stopped == [0]
-    assert controller.counters.teardowns == {"retry": 1}
+    assert vm.load_state(controller.state) == {}
+    # The runner ID is kept, so the removal survives a restart with a new host ID.
+    assert vm.load_orphans(controller.state) == {5: controller.settings.organization}
+    assert logs[-2] == (
+        f"Slot 0 is free; reconciliation removes runner {name} once GitHub allows it: remove down"
+    )
+    assert logs[-1] == "Slot 0 torn down: idle."
+    assert controller.counters.teardowns == {"idle": 1}
+    # Reconciliation retries it until GitHub allows it.
+    controller.reconcile()
+    assert logs[-1] == "Runner 5 remains registered: remove down"
+    assert controller.orphans == {5: controller.settings.organization}
+    # A listed orphan is not tried a second time as a stray in the same pass.
+    github.remote = {5: name}
+    controller.reconcile()
+    assert logs.count("Runner 5 remains registered: remove down") == 2
+    assert not [line for line in logs if line.startswith("Stray runner registration")]
+    github.fail = set()
+    github.remote = {}
+    controller.reconcile()
+    assert github.removed == [5] and controller.orphans == {}
+    assert vm.load_orphans(controller.state) == {}
+
+
+def test_orphans_of_another_organization_or_a_live_slot_wait(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 7)
+    controller.orphans = {9: "old-org", 7: controller.settings.organization.upper()}
+    controller.reconcile()
+    # Kept for when the pool serves that organization again; a live runner is never removed.
+    assert github.removed == [] and controller.orphans == {9: "old-org", 7: "EXAMPLE-ORG"}
+
+
+def test_orphans_are_retried_when_the_runner_listing_fails(make):
+    controller, github, launcher, logs = make()
+    controller.orphans = {5: controller.settings.organization}
+    github.fail = {"runners"}
+    with pytest.raises(vm.ApiError):
+        controller.reconcile()
+    assert github.removed == [5] and controller.orphans == {}
+
+
+def test_load_orphans_skips_bad_entries_and_refuses_a_bad_list(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps({"orphans": {"5": "org", "x": "org", "0": "org", "6": 7, "8": "bad owner!"}})
+    )
+    assert vm.load_orphans(path) == {5: "org"}
+    for bad in (["5"], {"orphans": ["5"]}):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError, match="invalid orphan list"):
+            vm.load_orphans(path)
+
+
+def test_load_orphans_reads_a_missing_or_old_state_as_empty(tmp_path):
+    path = tmp_path / "state.json"
+    assert vm.load_orphans(path) == {}
+    path.write_text(json.dumps({"slots": {}}))
+    assert vm.load_orphans(path) == {}
+
+
+def test_an_unusable_orphan_list_is_ignored(make, tmp_path):
+    (tmp_path / "state.json").write_text(json.dumps({"slots": {}, "orphans": ["5"]}))
+    controller, github, launcher, logs = make()
+    assert controller.orphans == {}
+    assert logs[0].startswith("Ignored an unusable orphan list:")
+
+
+def test_observe_reports_a_vm_that_died(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5, assigned=True)
+    running(controller, launcher, 1, 6)
+    running(controller, launcher, 2, 7)
+    launcher.running.clear()
+    launcher.results = {0: "oom-kill", 1: "exit-code"}
+    github.status = {5: True, 6: False, 7: False}
+    controller.observe(START + 60)
+    assert "The VM in slot 0 died during a job: oom-kill." in logs
+    assert "The VM in slot 1 died: exit-code." in logs
+    assert not [line for line in logs if "slot 2 died" in line]
+    assert controller.counters.deaths == {"oom-kill": 1, "exit-code": 1}
+    assert controller.counters.teardowns == {"exited": 3} and controller.slots == {}
+
+
+def test_a_death_is_reported_once_while_its_teardown_retries(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5, assigned=True)
+    launcher.running.clear()
+    launcher.results = {0: "oom-kill"}
+    launcher.fail = {"stop"}
+    controller.observe(START + 60)
+    controller.observe(START + 75)
+    assert controller.counters.deaths == {"oom-kill": 1}
+    assert sum("died during a job" in line for line in logs) == 1
+    launcher.fail = set()
+    controller.observe(START + 90)
+    assert controller.slots == {} and controller.reported == set()
+
+
+def test_observe_tears_down_an_exited_vm_whose_result_is_unknown(make):
+    controller, github, launcher, logs = make()
+    running(controller, launcher, 0, 5)
+    launcher.running.clear()
+    launcher.fail = {"outcome"}
+    controller.observe(START + 60)
+    assert "How slot 0 ended is unknown: unit query failed" in logs
+    assert controller.counters.deaths == {} and controller.slots == {}
+
+
+def test_draining_starts_no_vm_and_leaves_running_ones(make):
+    controller, github, launcher, logs = make()
+    publish(controller.limits, 5, START)
+    running(controller, launcher, 0, 5)
+    running(controller, launcher, 1, 6, assigned=True)
+    github.status = {5: False, 6: True}
+    github.jobs = {1: None, 2: None, 3: None}
+    controller.drain.touch()
+    controller.tick(START + 30)
+    # An idle VM is not cut short: GitHub could hand it a job as it stops.
+    assert sorted(controller.slots) == [0, 1] and launcher.stopped == []
+    assert github.registered == [] and controller.counters.deferrals == {"draining": 1}
+    assert logs.count("Draining: no new VMs; running and waiting VMs finish.") == 1
+    controller.tick(START + 45)
+    assert logs.count("Draining: no new VMs; running and waiting VMs finish.") == 1
+    controller.drain.unlink()
+    controller.tick(START + 60)
+    # With the drain over, only the pool's own limit holds the start back.
+    assert "Drain ended: starting VMs again." in logs
+    assert controller.counters.deferrals == {"draining": 2, "limit": 1}
+
+
+def test_a_stale_drain_request_is_ignored(make):
+    controller, github, launcher, logs = make()
+    controller.drain.write_text("tok")
+    old = START - controller.settings.lifetime_sec - vm.DRAIN_STALE_SEC - 1
+    os.utime(controller.drain, (old, old))
+    assert controller.drain_requested() is False
+    assert controller.drain_requested() is False
+    assert logs.count(f"Ignored a stale drain request; remove {controller.drain}.") == 1
+    # A VM that started with a longer lifetime keeps the request in force.
+    ack = controller.drain.with_name("drain.ack")
+    ack.write_text("tok")
+    running(controller, launcher, 0, 5)
+    controller.slots[0].lifetime_sec = controller.settings.lifetime_sec * 2
+    assert controller.drain_requested() is True and ack.exists()
+    del controller.slots[0]
+    # Once stale, the confirmation is withdrawn before any start.
+    assert controller.drain_requested() is False and not ack.exists()
+    os.utime(controller.drain, (START, START))
+    assert controller.drain_requested() is True and controller.drain_token == "tok"
+
+
+def test_acknowledge_writes_the_token_only_while_draining(make, tmp_path):
+    controller, github, launcher, logs = make()
+    ack = tmp_path / "ack"
+    controller.drain.write_text("tok\n")
+    controller.drain_requested()
+    vm.acknowledge(controller, ack)
+    assert ack.read_text() == "tok"
+    controller.drain.unlink()
+    controller.drain_requested()
+    vm.acknowledge(controller, ack)
+    assert not ack.exists()
+    vm.acknowledge(controller, tmp_path / "missing" / "ack")
+    controller.drain.write_text("tok")
+    controller.drain_requested()
+    vm.acknowledge(controller, tmp_path / "missing" / "ack")
+    assert logs[-1].startswith("The drain was not confirmed:")
+
+
+def test_a_drain_that_begins_during_registration_cancels_the_boot(make):
+    controller, github, launcher, logs = make()
+    original = github.register
+
+    def register(name):
+        controller.drain.touch()
+        return original(name)
+
+    github.register = register
+    assert controller.start() is False
+    assert controller.counters.deferrals == {"draining": 1}
+    assert controller.counters.teardowns == {"cancelled": 1}
 
 
 def test_teardown_keeps_the_slot_when_the_vm_does_not_stop(make):
@@ -1141,29 +1329,37 @@ def test_metrics_report_demand_outcomes_and_image_age(make, tmp_path, settings):
     os.utime(image, (START - 100, START - 100))
     controller, *_ = make()
     controller.settings = replace(settings, image=image)
-    controller.slots[0] = slot(1)
+    controller.slots[0] = slot(1, assigned=True)
+    controller.slots[1] = slot(2)
+    # A stopped slot waits only for its teardown: it is neither running nor busy.
+    controller.slots[2] = slot(3, assigned=True, stopped=True)
     controller.demand, controller.oldest = 3, START + 0.25
+    controller.draining = True
     controller.counters.starts = {"started": 2, "boot": 1}
     controller.counters.deferrals = {"memory": 4}
     controller.counters.teardowns = {"idle": 1}
+    controller.counters.deaths = {"oom-kill": 1}
     controller.counters.poll_errors = 2
     text = controller.metrics(START + 0.5)
     samples = [line for line in text.splitlines() if not line.startswith("#")]
     assert samples == [
         "engsys_vm_generated_timestamp_seconds 1797897600.5",
-        "engsys_vm_running 1",
+        "engsys_vm_running 2",
+        "engsys_vm_busy 1",
+        "engsys_vm_draining 1",
         "engsys_vm_demand 3",
         "engsys_vm_oldest_demand_timestamp_seconds 1797897600.25",
         'engsys_vm_starts_total{outcome="boot"} 1',
         'engsys_vm_starts_total{outcome="started"} 2',
         'engsys_vm_deferrals_total{reason="memory"} 4',
         'engsys_vm_teardowns_total{reason="idle"} 1',
+        'engsys_vm_deaths_total{result="oom-kill"} 1',
         "engsys_vm_poll_errors_total 2",
         "engsys_vm_image_age_seconds 100.5",
     ]
     assert "# TYPE engsys_vm_starts_total counter" in text
     assert "# TYPE engsys_vm_demand gauge" in text
-    assert "# HELP engsys_vm_running VMs the controller is tracking." in text
+    assert "# HELP engsys_vm_running VMs that are booting or running." in text
     controller.oldest = None
     image.unlink()
     names = [line.split()[0] for line in controller.metrics(START).splitlines() if line[0] != "#"]
@@ -1189,6 +1385,8 @@ def loop(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(vm, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(vm, "LIMITS", tmp_path / "limits.json")
+    monkeypatch.setattr(vm, "DRAIN", tmp_path / "drain")
+    monkeypatch.setattr(vm, "DRAIN_ACK", tmp_path / "drain.ack")
     clients = []
 
     def client(settings):
@@ -1234,6 +1432,38 @@ def test_run_polls_publishes_metrics_and_reloads(loop):
     text = (loop.tmp / "out.prom").read_text()
     assert "engsys_vm_poll_errors_total 1" in text
     assert oct((loop.tmp / "out.prom").stat().st_mode & 0o777) == "0o644"
+
+
+def test_run_reports_the_drain_in_its_metrics(loop):
+    seen = []
+    acks = []
+
+    def sleep(seconds):
+        seen.append("engsys_vm_draining 1" in (loop.tmp / "out.prom").read_text().splitlines())
+        ack = loop.tmp / "drain.ack"
+        acks.append(ack.read_text() if ack.exists() else None)
+        if len(seen) == 1:
+            (loop.tmp / "drain").write_text("tok")
+        if len(seen) == 2:
+            # A reload does not end a drain the installer owns.
+            loop.handlers[signal.SIGHUP]()
+        if len(seen) == 3:
+            (loop.tmp / "drain").unlink()
+
+    loop.go(sleep, passes=4)
+    assert seen == [False, True, True, False]
+    assert acks == [None, "tok", "tok", None]
+    assert signal.SIGUSR1 not in loop.handlers
+
+
+def test_reload_keeps_the_memory_overhead(loop, capsys):
+    def sleep(seconds):
+        write_settings(loop.path, VALUES | {"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "2048"})
+        loop.handlers[signal.SIGHUP]()
+
+    loop.go(sleep, passes=2)
+    assert loop.clients[-1].settings.overhead_mib == 1024
+    assert "Kept the memory overhead: it changes only on a restart." in capsys.readouterr().err
 
 
 def test_run_keeps_the_client_when_reloaded_settings_are_unchanged(loop):
@@ -1500,7 +1730,8 @@ def test_guard_treats_a_failed_check_as_drift_and_skips_stopped_slots(make):
     github.fail = {"remove"}
     controller.guard()
     assert controller.drift == ["The VM network could not be checked: nft missing"]
-    assert launcher.stopped == [] and list(controller.slots) == [0]
+    # The stopped slot is not stopped again, and its registration is left to reconciliation.
+    assert launcher.stopped == [] and controller.slots == {}
 
 
 def test_guard_ignores_a_single_transient_failure(make):

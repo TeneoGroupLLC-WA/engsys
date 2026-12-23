@@ -10,12 +10,17 @@ from __future__ import annotations
 import argparse
 import grp
 import io
+import json
 import os
 import pwd
 import re
+import secrets
 import subprocess
 import sys
+import time
 import zipfile
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -31,10 +36,17 @@ from .install_common import (
 from .install_job_slots import publish, publish_journal
 from .install_runner import NFT_CONFIG, SYSTEMD, check_root, directory, root_text
 
+SETFACL = "/usr/bin/setfacl"
 HOME = vm_controller.SETTINGS.parent
 LIBRARY = Path("/usr/local/lib/engsys/vm")
 PROGRAM = LIBRARY / "engsys-vm.pyz"
-UDEV = Path("/etc/udev/rules.d/60-engsys-vm-kvm.rules")
+# Numbered after systemd's 70-uaccess.rules, so this rule can drop the uaccess tag that would
+# let a desktop's console user open /dev/kvm.
+UDEV = Path("/etc/udev/rules.d/71-engsys-vm-kvm.rules")
+LEGACY_UDEV = Path("/etc/udev/rules.d/60-engsys-vm-kvm.rules")
+DRAIN_POLL_SEC = 15
+# How long the controller may take to confirm a drain: a few of its passes.
+DRAIN_ACK_SEC = 120
 NETWORK_UNIT = "engsys-vm-network.service"
 CONTROLLER_UNIT = "engsys-vm.service"
 WANTS = "multi-user.target.wants"
@@ -51,6 +63,7 @@ RESTART_KEYS = (
     "ENGSYS_VM_GROUP",
     "ENGSYS_VM_HOST_ID",
     "ENGSYS_VM_IMAGE",
+    "ENGSYS_VM_MEMORY_OVERHEAD_MIB",
     "ENGSYS_VM_ORGANIZATION",
     "ENGSYS_VM_SUBNET",
     "ENGSYS_VM_UID_BASE",
@@ -101,21 +114,22 @@ def parse_env(text: str) -> dict[str, str]:
 def installed_settings() -> dict[str, str]:
     """The settings the running pool was given, or none on a first install."""
     try:
-        return parse_env(command("cat", "--", str(vm_controller.SETTINGS), sudo=True, capture=True))
+        return parse_env(
+            command("cat", "--", str(vm_controller.SETTINGS), sudo=True, capture=True, quiet=True)
+        )
     except subprocess.CalledProcessError:
         return {}
 
 
 def installed_rules() -> str:
     try:
-        return command("cat", "--", str(vm_network.PERSIST), sudo=True, capture=True)
+        return command("cat", "--", str(vm_network.PERSIST), sudo=True, capture=True, quiet=True)
     except subprocess.CalledProcessError:
         return ""
 
 
-def require_slots_stopped() -> None:
-    """Refuse to go on while any VM's unit still runs, so no guest outlives its network."""
-    running = command(
+def running_slots() -> list[str]:
+    listed = command(
         "systemctl",
         "list-units",
         "--plain",
@@ -124,7 +138,12 @@ def require_slots_stopped() -> None:
         "engsys-vm-slot*.service",
         capture=True,
     ).split()
-    units = [word for word in running if word.endswith(".service")]
+    return [word for word in listed if word.endswith(".service")]
+
+
+def require_slots_stopped() -> None:
+    """Refuse to go on while any VM's unit still runs, so no guest outlives its network."""
+    units = running_slots()
     if units:
         raise InstallError(f"VMs are still running: {', '.join(units)}. Rerun once they stop.")
 
@@ -146,6 +165,74 @@ def check_key(path: str) -> None:
     if vm_launcher.hidden(Path(resolved)):
         raise InstallError("ENGSYS_GITHUB_APP_KEY_FILE leads into a home directory.")
     command("test", "-f", resolved, "-a", "-s", resolved, sudo=True)
+
+
+def confirmed(token: str) -> bool:
+    """Whether the controller has confirmed this drain request after a whole pass."""
+    try:
+        return vm_controller.DRAIN_ACK.read_text(encoding="ascii").strip() == token
+    except OSError:
+        return False
+
+
+def end_drain() -> None:
+    command("rm", "-f", "--", str(vm_controller.DRAIN), sudo=True)
+
+
+def slot_lifetimes() -> list[int]:
+    """The lifetime caps running VMs started with, from the controller's state."""
+    try:
+        text = command("cat", "--", str(vm_controller.STATE), sudo=True, capture=True, quiet=True)
+        slots = json.loads(text).get("slots", {})
+        return [int(record["lifetime_sec"]) for record in slots.values()]
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def drain(
+    limit_sec: float,
+    ack_sec: float,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    token: str | None = None,
+) -> None:
+    """Have the controller start no VM, then wait for its running VMs to end.
+
+    The request carries a fresh token. The controller writes it back after a whole pass that
+    honored the request, so no start is in flight once it appears. An interrupted, refused, or
+    timed-out drain resumes the pool before the installer stops.
+    """
+    token = token or secrets.token_hex(16)
+    deadline = clock() + limit_sec
+    acknowledged = clock() + ack_sec
+    try:
+        command("tee", "--", str(vm_controller.DRAIN), stdin=token, sudo=True, capture=True)
+        while not confirmed(token):
+            if clock() >= acknowledged:
+                raise InstallError(
+                    "The controller did not confirm the drain. It may predate draining: then "
+                    "rerun with --restart --now, which ends running VM jobs. Otherwise check "
+                    "its journal and rerun."
+                )
+            sleep(DRAIN_POLL_SEC)
+        while units := running_slots():
+            if clock() >= deadline:
+                raise InstallError(f"VMs still run after the drain limit: {', '.join(units)}.")
+            print(f"Draining: waiting for {len(units)} VM job(s) to finish.", flush=True)
+            sleep(DRAIN_POLL_SEC)
+        if not confirmed(token):
+            raise InstallError("The drain ended before the restart.")
+    except (Exception, KeyboardInterrupt) as error:
+        # Whatever stopped the wait, end the drain so the pool takes jobs again.
+        reason = str(error) or "Interrupted."
+        try:
+            end_drain()
+        except (OSError, subprocess.CalledProcessError) as failure:
+            raise InstallError(
+                f"{reason} The drain could not be ended ({failure}): run "
+                f"sudo rm -f {vm_controller.DRAIN}."
+            ) from None
+        raise InstallError(f"{reason} The pool takes jobs again; nothing was changed.") from None
 
 
 def controller_active() -> bool:
@@ -177,7 +264,7 @@ def zipapp(source: Path) -> bytes:
 
 
 def udev_rule(group: str) -> str:
-    return f'KERNEL=="kvm", GROUP="{group}", MODE="0660"\n'
+    return f'KERNEL=="kvm", GROUP="{group}", MODE="0660", TAG-="uaccess"\n'
 
 
 def network_unit() -> str:
@@ -292,12 +379,66 @@ def check_tools(paths: tuple[Path, ...] = (vm_launcher.KVM,)) -> None:
     for tool in (vm_launcher.QEMU, vm_launcher.QEMU_IMG):
         if not Path(tool).is_file():
             raise InstallError(f"{tool} is missing: install qemu-system-x86 and qemu-utils.")
+    if not Path(SETFACL).is_file():
+        raise InstallError(f"{SETFACL} is missing: install acl.")
 
 
-def verify_kvm(gid: int, device: Path = vm_launcher.KVM) -> None:
+def verify_kvm(
+    gid: int,
+    device: Path = vm_launcher.KVM,
+    listing: Callable[[Path], list[str]] = vm_launcher.attributes,
+    tags: Callable[[], str] | None = None,
+) -> None:
     info = device.stat()
     if info.st_gid != gid or info.st_mode & 0o077 != 0o060:
         raise InstallError("/dev/kvm did not take the VM group's rule. Check other udev rules.")
+    # An access control list would let others open the device despite its group.
+    if vm_launcher.ACL in listing(device):
+        raise InstallError("/dev/kvm still has an access control list. Check other udev rules.")
+    # logind grants a console user access to a device that still carries the uaccess tag, for
+    # example after a seat switch, so another rule must not restore it.
+    current = (tags or kvm_tags)()
+    if "uaccess" in current.split(":"):
+        raise InstallError("Another udev rule gives /dev/kvm the uaccess tag. Remove that rule.")
+
+
+def kvm_tags() -> str:
+    """The udev tags /dev/kvm currently carries."""
+    info = command("udevadm", "info", "--query=property", f"--name={vm_launcher.KVM}", capture=True)
+    for line in info.splitlines():
+        if line.startswith("CURRENT_TAGS="):
+            return line.removeprefix("CURRENT_TAGS=")
+    return ""
+
+
+def check_direct_io(folder: Path) -> None:
+    """QEMU opens VM disks with direct I/O, which some file systems such as tmpfs refuse."""
+    kind = command("stat", "-f", "-c", "%T", "--", str(folder), capture=True).strip()
+    # A memory-backed file system would charge the VM's disk writes to its memory cap.
+    if kind in ("tmpfs", "ramfs"):
+        raise InstallError(f"{folder} is on {kind}. Keep the VM image on ext4 or XFS.")
+    # A fresh directory of its own, so the probe cannot overwrite an existing file.
+    scratch = command(
+        "mktemp", "-d", f"--tmpdir={folder}", "engsys-io.XXXXXX", sudo=True, capture=True
+    ).strip()
+    try:
+        command(
+            "dd",
+            "if=/dev/zero",
+            f"of={scratch}/probe",
+            "bs=4096",
+            "count=1",
+            "oflag=direct",
+            "status=none",
+            sudo=True,
+            quiet=True,
+        )
+    except subprocess.CalledProcessError:
+        raise InstallError(
+            f"{folder} does not support direct I/O. Keep the VM image on ext4 or XFS."
+        ) from None
+    finally:
+        command("rm", "-rf", "--", scratch, sudo=True)
 
 
 def check_kvm_owner(group: str, device: Path = vm_launcher.KVM) -> None:
@@ -414,7 +555,14 @@ def disable() -> None:
         command("python3", "-I", str(PROGRAM), "network", "unload", sudo=True)
 
 
-def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool = False) -> None:
+def install(
+    values: dict[str, str],
+    *,
+    apply: bool,
+    source: Path,
+    restart: bool = False,
+    now: bool = False,
+) -> None:
     if not enabled(values):
         print(f"ENGSYS_VM_ENABLED=false: stop and disable {CONTROLLER_UNIT} and {NETWORK_UNIT}.")
         if apply:
@@ -450,8 +598,8 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
         changed.append("the VM network rules")
     if active and changed and not restart:
         raise InstallError(
-            f"Changing {', '.join(changed)} needs a restart, which ends running VM jobs. "
-            f"Let VM jobs finish, then rerun with --restart."
+            f"Changing {', '.join(changed)} needs a restart. Rerun with --restart, which waits "
+            f"for running VM jobs to finish."
         )
     gid = create_identities(uid_base, group, missing)
     directory(HOME, mode="0700")
@@ -460,6 +608,11 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
     # Set the owner and mode only on a directory this installer creates.
     if not image.parent.exists():
         directory(image.parent, group=group, mode="0750")
+    # QEMU also opens the backing image with direct I/O, wherever a symlink leads.
+    for place in dict.fromkeys((image.parent, image.resolve().parent)):
+        # Probe as root only where no other account can swap the probe's path.
+        check_root(place, must_exist=True)
+        check_direct_io(place)
     with TemporaryDirectory(prefix="engsys-vm-") as folder:
         stage = Path(folder)
         staged = {
@@ -472,8 +625,25 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
             (stage / name).write_text(text, encoding="utf-8")
         (stage / "engsys-vm.pyz").write_bytes(zipapp(source))
         if active and restart:
-            # Stop the VMs before the network or the code changes under them.
-            command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+            if not now:
+                # Let running jobs finish first. Running VMs keep the lifetime they started
+                # with, so allow the longest one and a margin.
+                lifetimes = [vm_controller.parse(chosen).lifetime_sec, *slot_lifetimes()]
+                polls = [vm_controller.parse(chosen).poll_sec]
+                with suppress(ValueError):
+                    lifetimes.append(vm_controller.parse(previous).lifetime_sec)
+                    polls.append(vm_controller.parse(previous).poll_sec)
+                # A pass can take a whole poll interval to see the request, and another to end.
+                drain(
+                    max(lifetimes) + 10 * DRAIN_POLL_SEC,
+                    max(DRAIN_ACK_SEC, 3 * max(polls)),
+                )
+            # Stop the VMs before the network or the code changes under them. Whether the stop
+            # works or not, a new controller must start with the pool open.
+            try:
+                command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+            finally:
+                end_drain()
         if restart or not active:
             # A VM can outlive a controller that failed to stop it. Never change the network
             # under one.
@@ -481,17 +651,23 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
         publish(stage / "engsys-vm.pyz", PROGRAM)
         publish(stage / "settings.env", vm_controller.SETTINGS, mode="0600")
         publish(stage / "kvm.rules", UDEV)
+        command("rm", "-f", "--", str(LEGACY_UDEV), sudo=True)
         publish(stage / NETWORK_UNIT, SYSTEMD / NETWORK_UNIT)
         publish(stage / CONTROLLER_UNIT, SYSTEMD / CONTROLLER_UNIT)
         publish_journal(vm_launcher.LOG_NAMESPACE, retention, stage)
     command("udevadm", "control", "--reload", sudo=True)
     command("udevadm", "trigger", "--sysname-match=kvm", "--settle", sudo=True)
+    # Without the uaccess tag nothing re-adds a console user's entry, so clear the list once.
+    command(SETFACL, "--remove-all", "--", str(vm_launcher.KVM), sudo=True)
     verify_kvm(gid)
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "enable", "--now", NETWORK_UNIT, sudo=True)
     # Without restart-only changes, the network rules are the same and the reload keeps VMs.
     command("systemctl", "reload", NETWORK_UNIT, sudo=True)
     command("systemctl", "enable", CONTROLLER_UNIT, sudo=True)
+    if not active:
+        # A request an interrupted installer left behind would hold the new controller.
+        end_drain()
     if active and not restart:
         command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
         print(
@@ -509,9 +685,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--restart",
         action="store_true",
-        help="restart the controller, ending running VM jobs, to apply every change",
+        help="apply every change: wait for running VM jobs to finish, then restart the pool",
+    )
+    parser.add_argument(
+        "--now",
+        action="store_true",
+        help="with --restart, restart at once, ending running VM jobs",
     )
     args = parser.parse_args(argv)
+    if args.now and not args.restart:
+        parser.error("--now applies only with --restart")
     try:
         guard_operator()
         require_ubuntu("24.04", "26.04")
@@ -520,6 +703,7 @@ def main(argv: list[str] | None = None) -> int:
             apply=args.apply,
             source=Path(__file__).resolve().parent,
             restart=args.restart,
+            now=args.now,
         )
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"VM runner installer stopped: {error}", file=sys.stderr)

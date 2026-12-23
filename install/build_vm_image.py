@@ -107,10 +107,11 @@ def customize(stage: Path, packages: tuple[str, ...]) -> list[str]:
     runner = "/opt/actions-runner"
     return [
         VIRT_CUSTOMIZE,
-        "--add",
-        str(stage / "work.qcow2"),
+        # virt-customize applies --format only to disks added after it.
         "--format",
         "qcow2",
+        "--add",
+        str(stage / "work.qcow2"),
         "--run-command",
         "growpart /dev/sda 1 && resize2fs /dev/sda1",
         "--update",

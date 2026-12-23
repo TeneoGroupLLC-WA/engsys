@@ -74,6 +74,9 @@ def test_parse_reads_the_launcher_settings():
     assert parse({k: v for k, v in VALUES.items() if k != "ENGSYS_VM_VCPUS"}).vcpus == 4
     assert parse(VALUES | {"ENGSYS_VM_VCPUS": "64", "ENGSYS_VM_UID_BASE": "1000"}).vcpus == 64
     assert parse(VALUES | {"ENGSYS_VM_UID_BASE": str(60000 - 16)}).uid_base == 59984
+    assert settings.overhead_mib == 1024
+    assert parse(VALUES | {"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "256"}).overhead_mib == 256
+    assert parse(VALUES | {"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "16384"}).overhead_mib == 16384
 
 
 @pytest.mark.parametrize(
@@ -88,6 +91,8 @@ def test_parse_reads_the_launcher_settings():
         ({"ENGSYS_VM_VCPUS": "0"}, "VCPUS from 1 to 64"),
         ({"ENGSYS_VM_VCPUS": "65"}, "VCPUS from 1 to 64"),
         ({"ENGSYS_VM_VCPUS": "100"}, "VCPUS from 1 to 64"),
+        ({"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "255"}, "OVERHEAD_MIB to a whole number from 256"),
+        ({"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "16385"}, "OVERHEAD_MIB to a whole number from 256"),
         ({"ENGSYS_VM_SUBNET": "bad"}, "valid VM subnet"),
         ({"ENGSYS_VM_IMAGE": ""}, "absolute path outside home"),
         ({"ENGSYS_VM_IMAGE": "images/base.qcow2"}, "absolute path outside home"),
@@ -140,14 +145,19 @@ def test_parse_requires_reserved_uids_and_a_dedicated_group():
         parse(groups=missing)
 
 
-def device(mode, gid=990, kind=stat.S_IFCHR):
-    return SimpleNamespace(stat=lambda: SimpleNamespace(st_mode=kind | mode, st_gid=gid))
+def device(mode, gid=990, kind=stat.S_IFCHR, uid=0):
+    return SimpleNamespace(
+        stat=lambda: SimpleNamespace(st_mode=kind | mode, st_gid=gid, st_uid=uid)
+    )
 
 
-def test_check_kvm_requires_the_vm_group_only():
+def test_check_kvm_requires_the_vm_group_only(monkeypatch):
+    monkeypatch.setattr(vl, "attributes", lambda path: [])
     settings = parse()
-    vl.check_kvm(settings, device(0o660))
-    vl.check_kvm(settings, device(0o060))
+    vl.check_kvm(settings, device(0o660), listing=lambda path: [])
+    vl.check_kvm(settings, device(0o060), listing=lambda path: ["user.other"])
+    with pytest.raises(ValueError, match="has an access control list"):
+        vl.check_kvm(settings, device(0o660), listing=lambda path: [vl.ACL])
     for bad in (
         device(0o600),
         device(0o640),
@@ -157,15 +167,21 @@ def test_check_kvm_requires_the_vm_group_only():
         device(0o661),
         device(0o660, gid=36),
         device(0o660, kind=stat.S_IFREG),
+        device(0o660, uid=1000),
     ):
-        with pytest.raises(ValueError, match="must give engsys-vm read and write"):
-            vl.check_kvm(settings, bad)
+        with pytest.raises(ValueError, match="must be root's and give engsys-vm read and write"):
+            vl.check_kvm(settings, bad, listing=lambda path: [])
 
     def gone():
         raise FileNotFoundError("/dev/kvm")
 
     with pytest.raises(ValueError, match="/dev/kvm is missing"):
         vl.check_kvm(settings, SimpleNamespace(stat=gone))
+
+
+def test_attributes_lists_the_extended_attributes(monkeypatch):
+    monkeypatch.setattr(vl.os, "listxattr", lambda path: [str(path)], raising=False)
+    assert vl.attributes(Path("/dev/kvm")) == ["/dev/kvm"]
 
 
 def test_seed_is_a_padded_tar_archive_with_private_members():
@@ -221,7 +237,7 @@ def test_properties_harden_the_unit_and_cap_memory():
         "RestrictAddressFamilies=AF_UNIX",
         "IPAddressDeny=any",
         "SystemCallArchitectures=native",
-        f"MemoryMax={(4096 + 512) << 20}",
+        f"MemoryMax={(4096 + 1024) << 20}",
         "MemorySwapMax=0",
         "TasksMax=256",
         "CPUWeight=50",
@@ -255,7 +271,7 @@ def test_qemu_command_uses_kvm_the_sandbox_and_the_slot_devices():
     assert command[command.index("-monitor") + 1] == "none"
     drives = [command[i + 1] for i, item in enumerate(command) if item == "-drive"]
     assert drives == [
-        "file=/srv/slots/3/disk.qcow2,if=virtio,format=qcow2,discard=unmap",
+        "file=/srv/slots/3/disk.qcow2,if=virtio,format=qcow2,discard=unmap,cache=none,aio=native",
         "file=/srv/slots/3/seed.tar,if=virtio,format=raw,readonly=on",
     ]
     assert (
@@ -292,6 +308,11 @@ def make(tmp_path):
         owners = {}
         readable = {}
         shell = Shell(replies or {})
+        kvm = []
+
+        def device_check(settings):
+            if kvm:
+                raise ValueError(kvm[0])
 
         def create(args):
             vl.Path(args[-2]).write_bytes(b"overlay")
@@ -317,9 +338,11 @@ def make(tmp_path):
                 accounts.get(uid)
                 or pwd.struct_passwd((slots(uid).pw_name, "x", uid, 990, "", "/", "/bin/false"))
             ),
+            device_check=device_check,
         )
         return SimpleNamespace(
             launcher=launcher,
+            kvm=kvm,
             shell=shell,
             chowned=chowned,
             owners=owners,
@@ -417,9 +440,10 @@ def test_start_prepares_private_disks_and_a_tap_then_runs_the_unit(make):
         (vl.SYSTEMCTL, "reset-failed", "engsys-vm-slot2.service"),
     ]
     run = calls[8]
-    assert run[:4] == (vl.SYSTEMD_RUN, "--unit=engsys-vm-slot2.service", "--collect", "--quiet")
+    # Not --collect: a failed unit must stay loaded so the controller can read its result.
+    assert run[:3] == (vl.SYSTEMD_RUN, "--unit=engsys-vm-slot2.service", "--quiet")
     split = run.index("--")
-    assert list(run[4:split]) == [
+    assert list(run[3:split]) == [
         f"--property={item}" for item in vl.properties(env.launcher.settings, 2, 4096, directory)
     ]
     assert list(run[split + 1 :]) == vl.qemu(env.launcher.settings, 2, 4096, directory)
@@ -438,6 +462,14 @@ def test_start_replaces_an_old_slot_directory(make):
 def test_start_refuses_when_the_network_drifted(make):
     env = make(problems=["IPv4 forwarding is off.", "Tables changed."])
     with pytest.raises(net.NetworkError, match="drifted: IPv4 forwarding is off. Tables changed."):
+        env.launcher.start(0, "n", "c", 4096, 30, env.image)
+    assert env.shell.calls == []
+
+
+def test_start_refuses_when_kvm_is_open_to_others(make):
+    env = make()
+    env.kvm.append("/dev/kvm has an access control list.")
+    with pytest.raises(OSError, match="/dev/kvm has an access control list"):
         env.launcher.start(0, "n", "c", 4096, 30, env.image)
     assert env.shell.calls == []
 
@@ -599,6 +631,22 @@ def test_start_sets_the_slot_root_mode_despite_the_umask(make):
 def test_network_problems_checks_the_launchers_network(make):
     env = make(problems=["IPv4 forwarding is off."])
     assert env.launcher.network_problems() == ["IPv4 forwarding is off."]
+
+
+def test_outcome_reads_how_the_unit_ended(make):
+    env = make({(vl.SYSTEMCTL, "show"): (0, "oom-kill\n")})
+    assert env.launcher.outcome(1) == "oom-kill"
+    assert env.shell.calls[-1] == (
+        vl.SYSTEMCTL,
+        "show",
+        "--property=Result",
+        "--value",
+        "engsys-vm-slot1.service",
+    )
+    # An unloaded unit shows success, and so does an empty answer.
+    assert make({(vl.SYSTEMCTL, "show"): (0, "\n")}).launcher.outcome(1) == "success"
+    with pytest.raises(OSError, match="result of engsys-vm-slot1.service is unknown: bus down"):
+        make({(vl.SYSTEMCTL, "show"): (1, "", "bus down")}).launcher.outcome(1)
 
 
 def test_active_and_stop_report_systemd_errors(make):

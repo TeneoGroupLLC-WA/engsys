@@ -68,10 +68,10 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     args = builder.customize(tmp_path, ("docker.io", "git"))
     assert args[:5] == [
         builder.VIRT_CUSTOMIZE,
-        "--add",
-        str(tmp_path / "work.qcow2"),
         "--format",
         "qcow2",
+        "--add",
+        str(tmp_path / "work.qcow2"),
     ]
     pairs = list(zip(args, args[1:], strict=False))
     assert ("--install", "docker.io,git") in pairs
@@ -147,7 +147,7 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
     assert [call[0][:2] for call in calls] == [
         (qemu, "convert"),
         (qemu, "resize"),
-        (builder.VIRT_CUSTOMIZE, "--add"),
+        (builder.VIRT_CUSTOMIZE, "--format"),
         ("install", "-m"),
     ]
     assert calls[1][0][-1] == "16G"

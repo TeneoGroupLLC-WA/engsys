@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ from pathlib import Path
 from typing import cast
 
 SEED = Path("/dev/vdb")
+PROC = Path("/proc")
+MEMORY_SAMPLE_SEC = 2.0
 NET = Path("/sys/class/net")
 RESOLV = Path("/etc/resolv.conf")
 RUNNER = Path("/opt/actions-runner")
@@ -127,6 +130,73 @@ def configure(seed: Seed, run: Runner, device: str, resolv: Path = RESOLV) -> No
     resolv.write_text("".join(f"nameserver {item}\n" for item in seed.resolvers), "ascii")
 
 
+class MemoryWatch:
+    """Track the guest's lowest available memory while the job runs, so the console shows
+    how much of the VM's memory the job needed."""
+
+    def __init__(self, proc: Path = PROC, interval: float = MEMORY_SAMPLE_SEC) -> None:
+        self.proc = proc
+        self.interval = interval
+        self.lowest: int | None = None
+        self.total: int | None = None
+        # Counters at the start, so the report covers the job and not the boot.
+        self.base: dict[str, float] = {}
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+
+    def fields(self, name: str) -> dict[str, str]:
+        lines = (self.proc / name).read_text("ascii").splitlines()
+        return dict(line.split(maxsplit=1) for line in lines if " " in line)
+
+    def sample(self) -> None:
+        try:
+            info = self.fields("meminfo")
+            available = int(info["MemAvailable:"].split()[0]) >> 10
+            self.total = int(info["MemTotal:"].split()[0]) >> 10
+        except (OSError, KeyError, ValueError, IndexError):
+            return
+        self.lowest = available if self.lowest is None else min(self.lowest, available)
+
+    def loop(self) -> None:
+        while not self.done.wait(self.interval):
+            self.sample()
+
+    def counters(self) -> dict[str, float]:
+        found: dict[str, float] = {}
+        try:
+            some = self.fields("pressure/memory")["some"]
+            found["stalled"] = int(some.rsplit("total=", 1)[1]) / 1e6
+        except (OSError, KeyError, ValueError, IndexError):
+            pass
+        try:
+            found["oom"] = int(self.fields("vmstat")["oom_kill"])
+        except (OSError, KeyError, ValueError):
+            pass
+        return found
+
+    def start(self) -> None:
+        self.base = self.counters()
+        self.sample()
+        self.thread.start()
+
+    def report(self) -> str:
+        # Stop the sampler first, so the last reading is not racing it.
+        self.done.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=5)
+        self.sample()
+        parts = []
+        if self.lowest is not None:
+            parts.append(f"lowest available {self.lowest} MiB of {self.total} MiB")
+        now = self.counters()
+        # Without a reading at the start, a total would include the boot, so leave it out.
+        if "stalled" in now and "stalled" in self.base:
+            parts.append(f"stalled on memory {now['stalled'] - self.base['stalled']:.1f} s")
+        if "oom" in now and "oom" in self.base:
+            parts.append(f"OOM kills {int(now['oom'] - self.base['oom'])}")
+        return "Guest memory: " + ("; ".join(parts) or "unavailable") + "."
+
+
 def grow(run: Runner) -> None:
     """Grow the root file system to the overlay's size. Best effort: the job may not need it."""
     if run((GROWPART, "/dev/vda", "1")) in (0, 1):
@@ -140,9 +210,11 @@ def main(
     net: Path = NET,
     resolv: Path = RESOLV,
     sleep: Callable[[float], None] = time.sleep,
+    watch: MemoryWatch | None = None,
 ) -> int:
     del argv
     status = 1
+    watch = watch or MemoryWatch()
     try:
         seed = cast(Seed, wait(lambda: read_seed(seed_path), sleep))
         # Let udev finish naming devices, so the interface keeps the name found here.
@@ -154,6 +226,7 @@ def main(
         # Bound the wait: a stalled engine must not keep the guest from powering off.
         require(run, TIMEOUT, str(ENGINE_START_SEC), SYSTEMCTL, "start", *CONTAINER_UNITS)
         print(f"Starting runner {seed.name}.", flush=True)
+        watch.start()
         status = run(
             (
                 RUNUSER,
@@ -166,6 +239,7 @@ def main(
             )
         )
         print(f"Runner exited with status {status}.", flush=True)
+        print(watch.report(), flush=True)
     except (OSError, tarfile.TarError, SeedError) as error:
         print(f"Guest setup failed: {error}", file=sys.stderr, flush=True)
     finally:
