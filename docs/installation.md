@@ -227,7 +227,7 @@ To turn the pool off, set `ENGSYS_VM_ENABLED=false` and rerun the apply command.
 
 ### Build the base image
 
-Install `libguestfs-tools` and `qemu-utils`, and set `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL` and `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` from an Ubuntu cloud image of the host's own release. Guests run the same Ubuntu release as their host, so one release needs patching and support, and the builder refuses a cloud image of any other release. After upgrading the host to a new release, build a new image from that release's cloud image. Preview, then build:
+Install `libguestfs-tools` and `qemu-utils`, and set `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL` and `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` from the Ubuntu cloud image release you choose. Preview, then build:
 
 ```bash
 PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env

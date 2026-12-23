@@ -10,53 +10,17 @@ from tests.test_install_vm import VALUES as INSTALL_VALUES
 SOURCE = Path(builder.__file__).resolve().parent
 NOW = datetime(2026, 12, 22, 9, 5, tzinfo=UTC)
 VALUES = INSTALL_VALUES | {
-    "ENGSYS_VM_BUILD_CLOUD_IMAGE_URL": (
-        "https://cloud-images.example/releases/noble/r1/ubuntu-24.04-server-cloudimg-amd64.img"
-    ),
+    "ENGSYS_VM_BUILD_CLOUD_IMAGE_URL": "https://cloud-images.example/noble.img",
     "ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256": "b" * 64,
     "ENGSYS_VM_BUILD_PACKAGES": "golang-go, nodejs make",
 }
 
 
-NOBLE = ("24.04", "noble")
-HOST_RELEASE = builder.host_release
-
-
-@pytest.fixture(autouse=True)
-def noble_host(monkeypatch):
-    monkeypatch.setattr(builder, "host_release", lambda: NOBLE)
-
-
 def test_build_settings_merge_packages_and_validate():
     url, digest, packages, image, group = builder.build_settings(VALUES)
-    assert url == VALUES["ENGSYS_VM_BUILD_CLOUD_IMAGE_URL"] and digest == "b" * 64
+    assert url == "https://cloud-images.example/noble.img" and digest == "b" * 64
     assert packages == tuple(sorted({*builder.PACKAGES, "golang-go", "nodejs", "make"}))
     assert image == Path("/srv/engsys/vm/base.qcow2") and group == "engsys-vm"
-
-
-def test_build_settings_require_the_hosts_release():
-    daily = {
-        "ENGSYS_VM_BUILD_CLOUD_IMAGE_URL": "https://x/noble/current/noble-server-cloudimg-amd64.img"
-    }
-    assert builder.build_settings(VALUES | daily, NOBLE)[0].endswith(
-        "/noble-server-cloudimg-amd64.img"
-    )
-    for url in (
-        "https://x/releases/resolute/r1/ubuntu-26.04-server-cloudimg-amd64.img",
-        "https://x/noble/ubuntu-24.04.img",
-        "https://x/resolute-server-cloudimg-amd64.img",
-    ):
-        with pytest.raises(builder.InstallError, match=r"Ubuntu 24\.04 \(noble\) cloud image"):
-            builder.build_settings(VALUES | {"ENGSYS_VM_BUILD_CLOUD_IMAGE_URL": url}, NOBLE)
-
-
-def test_host_release_reads_os_release(tmp_path):
-    path = tmp_path / "os-release"
-    path.write_text('NAME="Ubuntu"\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\n')
-    assert HOST_RELEASE(path) == ("26.04", "resolute")
-    path.write_text('NAME="Ubuntu"\n')
-    with pytest.raises(builder.InstallError, match="does not name the host's release"):
-        HOST_RELEASE(path)
 
 
 @pytest.mark.parametrize(
