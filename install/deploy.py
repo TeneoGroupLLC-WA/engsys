@@ -46,6 +46,8 @@ RELEASES = STATE_DIR / "releases"
 STATE = STATE_DIR / "state.json"
 # The deploy key lives here, where only root can write and the service can see it.
 KEY_ROOT = "/etc"
+# `--retry` leaves this request and starts the service, so the retry runs under systemd.
+RETRY = STATE_DIR / "retry"
 # The settings one run hashes and applies, copied so an edit during the run cannot split them.
 SNAPSHOT = STATE_DIR / "settings"
 LOCK = STATE_DIR / "lock"
@@ -431,6 +433,9 @@ def deploy(
     except (subprocess.SubprocessError, OSError) as error:
         print(f"Holding {candidate[:12]}: its apply failed: {error}", file=sys.stderr)
         state.held, state.held_settings = candidate, digest
+        # A partial apply leaves the host matching no recorded settings, so any settings,
+        # even the ones deployed before, apply again.
+        state.settings = None
         return "failed"
     state.deployed, state.settings = candidate, digest
     state.held = state.held_settings = None
@@ -439,7 +444,7 @@ def deploy(
     return "deployed"
 
 
-def run(*, retry: bool = False, now: Callable[[], float] = time.time) -> int:
+def run(*, now: Callable[[], float] = time.time) -> int:
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     STATE_DIR.chmod(0o700)
     with locked(LOCK) as owner:
@@ -450,8 +455,9 @@ def run(*, retry: bool = False, now: Callable[[], float] = time.time) -> int:
         digest = snapshot(SETTINGS_DIR, SNAPSHOT)
         config = parse(read_env(SNAPSHOT / "deploy.env"))
         state = load_state(STATE)
-        if retry:
+        if RETRY.exists():
             state.held = state.held_settings = None
+            RETRY.unlink(missing_ok=True)
         git = Git(config)
         try:
             check_private(config.key_file)
@@ -487,7 +493,14 @@ def main(argv: list[str] | None = None) -> int:
         print("Run the deploy service as root.", file=sys.stderr)
         return 1
     try:
-        return run(retry=args.retry)
+        if args.retry:
+            # Run the retry as the service, so maintenance checks and the lock see it.
+            STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_atomic(RETRY, "", 0o600)
+            return subprocess.run(
+                ("systemctl", "start", "engsys-deploy.service"), check=False
+            ).returncode
+        return run()
     except (DeployError, EvidenceError, OSError, ValueError) as error:
         print(f"Deploy stopped: {error}", file=sys.stderr)
         return 1

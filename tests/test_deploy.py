@@ -547,6 +547,7 @@ def test_deploy_holds_a_release_whose_apply_fails(monkeypatch, capsys):
     outcome, _ = run_deploy(state, apply=apply, monkeypatch=monkeypatch)
     assert outcome == "failed"
     assert (state.deployed, state.held) == ("b" * 40, EXAMPLE)
+    assert state.settings is None
     assert "its apply failed" in capsys.readouterr().err
 
 
@@ -590,6 +591,7 @@ def paths(monkeypatch, tmp_path):
         "RELEASES": state / "releases",
         "SNAPSHOT": state / "settings",
         "KEY_ROOT": str(tmp_path),
+        "RETRY": state / "retry",
     }.items():
         monkeypatch.setattr(deploy, name, value)
     return SimpleNamespace(root=tmp_path, settings=settings, state=state)
@@ -609,7 +611,9 @@ def test_run_saves_counts_prunes_and_writes_metrics(monkeypatch, paths):
     paths.state.mkdir()
     deploy.save_state(paths.state / "state.json", deploy.State(None, None, "b" * 40, "x"))
     (paths.state / "releases").mkdir()
-    assert deploy.run(retry=True, now=lambda: 50.0) == 0
+    deploy.write_atomic(paths.state / "retry", "", 0o600)
+    assert deploy.run(now=lambda: 50.0) == 0
+    assert not (paths.state / "retry").exists()
     assert seen["held"] is None
     assert isinstance(seen["git"], deploy.Git)
     saved = deploy.load_state(paths.state / "state.json")
@@ -762,15 +766,27 @@ def test_main_requires_root(monkeypatch, capsys):
     assert "as root" in capsys.readouterr().err
 
 
-def test_main_passes_retry_and_reports_errors(monkeypatch, capsys):
+def test_main_retries_through_the_service_and_reports_errors(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(deploy.os, "geteuid", lambda: 0)
-    seen = []
-    monkeypatch.setattr(deploy, "run", lambda retry: seen.append(retry) or 0)
-    assert deploy.main(["--retry"]) == 0
+    monkeypatch.setattr(deploy, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(deploy, "RETRY", tmp_path / "state" / "retry")
+    started = []
+    monkeypatch.setattr(
+        deploy.subprocess,
+        "run",
+        lambda argv, check: started.append((argv, check)) or SimpleNamespace(returncode=3),
+    )
+    ran = []
+    monkeypatch.setattr(deploy, "run", lambda: ran.append(True) or 0)
+    assert deploy.main(["--retry"]) == 3
+    assert started == [(("systemctl", "start", "engsys-deploy.service"), False)]
+    assert (tmp_path / "state" / "retry").stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "state").stat().st_mode & 0o777 == 0o700
+    assert ran == []
     assert deploy.main([]) == 0
-    assert seen == [True, False]
+    assert ran == [True]
 
-    def fail(retry):
+    def fail():
         raise deploy.DeployError("bad settings")
 
     monkeypatch.setattr(deploy, "run", fail)

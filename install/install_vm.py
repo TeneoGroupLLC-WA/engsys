@@ -643,7 +643,9 @@ def install(
         changed.append("the VM network rules")
     # A reload keeps the running code and unit, so a change to either waits for a restart.
     # The files on disk then always match a running controller.
-    if installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest():
+    # Build the program once, so the bundle checked is the bundle published.
+    bundle = zipapp(source)
+    if installed_digest(PROGRAM) != hashlib.sha256(bundle).hexdigest():
         changed.append("the VM program")
     for name, text in (
         (NETWORK_UNIT, network_unit()),
@@ -678,7 +680,7 @@ def install(
         }
         for name, text in staged.items():
             (stage / name).write_text(text, encoding="utf-8")
-        (stage / "engsys-vm.pyz").write_bytes(zipapp(source))
+        (stage / "engsys-vm.pyz").write_bytes(bundle)
         if active and restart:
             if not now:
                 # Let running jobs finish first. Running VMs keep the lifetime they started
