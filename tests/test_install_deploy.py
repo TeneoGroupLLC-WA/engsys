@@ -1,5 +1,4 @@
 import os
-import stat
 import subprocess
 import sys
 import zipfile
@@ -55,33 +54,27 @@ def test_units_run_the_installed_deployer_on_a_timer():
         assert f"\n{line}\n" in timer
 
 
-def info(mode, uid=0):
-    return SimpleNamespace(st_mode=mode, st_uid=uid)
+def test_check_key_uses_the_deploy_run_rule(monkeypatch):
+    seen = []
+    monkeypatch.setattr(deploy, "check_private", seen.append)
+    install_deploy.check_key(Path("/etc/engsys/deploy/key"))
+    assert seen == [Path("/etc/engsys/deploy/key")]
 
 
 @pytest.mark.parametrize(
-    ("result", "message"),
+    ("error", "message"),
     [
         (FileNotFoundError(), "Put the read-only deploy key"),
-        (info(stat.S_IFREG | 0o640), "mode 0600"),
-        (info(stat.S_IFREG | 0o600, uid=1000), "mode 0600"),
-        (info(stat.S_IFLNK | 0o600), "mode 0600"),
+        (deploy.DeployError("must be root's"), "must be root's"),
     ],
 )
-def test_check_key_requires_a_root_only_file(monkeypatch, result, message):
-    def lstat(self):
-        if isinstance(result, Exception):
-            raise result
-        return result
+def test_check_key_reports_a_missing_or_unsafe_key(monkeypatch, error, message):
+    def fail(path):
+        raise error
 
-    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(deploy, "check_private", fail)
     with pytest.raises(install_deploy.InstallError, match=message):
         install_deploy.check_key(Path("/etc/engsys/deploy/key"))
-
-
-def test_check_key_accepts_a_root_only_file(monkeypatch):
-    monkeypatch.setattr(Path, "lstat", lambda self: info(stat.S_IFREG | 0o600))
-    install_deploy.check_key(Path("/etc/engsys/deploy/key"))
 
 
 @pytest.fixture
@@ -216,7 +209,9 @@ def components(monkeypatch, tmp_path):
     monkeypatch.setattr(
         deploy_apply.install_pressure,
         "install",
-        lambda values, exporter, total, apply: calls.append(("pressure", values, apply)),
+        lambda values, exporter, total, apply, restart: calls.append(
+            ("pressure", values, apply and restart)
+        ),
     )
     monkeypatch.setattr(deploy_apply.pressure, "total_memory_mib", lambda proc: 4096)
     monkeypatch.setattr(

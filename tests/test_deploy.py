@@ -176,7 +176,10 @@ def test_fetch_creates_the_repository_then_fetches_both_branches(monkeypatch, tm
     git.fetch()
     assert calls[0] == (("git", f"--git-dir={repository}", "init", "--quiet", "--bare"), 60)
     attributes = repository / "info" / "attributes"
-    assert attributes.read_text() == "* -export-subst -export-ignore\n"
+    assert attributes.read_text() == deploy.ATTRIBUTES
+    assert deploy.ATTRIBUTES == (
+        "* -export-subst -export-ignore -text -eol -ident -filter -working-tree-encoding\n"
+    )
     assert calls[1] == (
         (
             "git",
@@ -359,7 +362,12 @@ def test_stage_unpacks_install_and_src_once(history, tmp_path):
 
 
 def test_stage_ignores_archive_attributes_in_the_tree(history, tmp_path):
-    commit(history.work, ".gitattributes", "install/* export-subst\nsrc/* export-ignore\n")
+    commit(
+        history.work,
+        ".gitattributes",
+        "install/* export-subst\nsrc/* export-ignore\ninstall/c.py text eol=crlf\n",
+    )
+    commit(history.work, "install/c.py", "line\n")
     commit(history.work, "install/a.py", "$Format:%H$\n")
     head = git(history.work, "rev-parse", "HEAD")
     changed = deploy.stage(history.git, head, tmp_path / "changed")
@@ -371,6 +379,8 @@ def test_stage_ignores_archive_attributes_in_the_tree(history, tmp_path):
     exact = deploy.stage(history.git, head, tmp_path / "exact")
     assert (exact / "install" / "a.py").read_text() == "$Format:%H$\n"
     assert (exact / "src" / "b.py").read_text() == "two\n"
+    assert (exact / "install" / "c.py").read_bytes() == b"line\n"
+    assert (changed / "install" / "c.py").read_bytes() == b"line\r\n"
 
 
 def test_stage_refuses_unsafe_archive_members(monkeypatch, tmp_path):
@@ -707,6 +717,18 @@ def test_check_private_refuses_a_writable_folder_higher_up(monkeypatch, tmp_path
     with pytest.raises(deploy.DeployError, match="under folders only root can change"):
         deploy.check_private(key)
     outer.chmod(0o700)
+
+
+def test_check_private_accepts_a_sticky_shared_folder_above(monkeypatch, tmp_path):
+    monkeypatch.setattr(deploy, "OWNER", os.geteuid())
+    shared = tmp_path / "shared"
+    folder = shared / "deploy"
+    folder.mkdir(parents=True, mode=0o700)
+    key = folder / "key"
+    private(key, "key")
+    shared.chmod(0o1777)
+    deploy.check_private(key)
+    shared.chmod(0o700)
 
 
 def test_run_counts_an_unusable_key_as_an_error_and_writes_metrics(monkeypatch, paths, capsys):

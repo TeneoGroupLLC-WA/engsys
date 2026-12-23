@@ -78,7 +78,12 @@ WantedBy=multi-user.target
 """
 
 
-def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bool) -> None:
+def install(
+    values: dict[str, str], exporter: Path, total_mib: int, *, apply: bool, restart: bool = False
+) -> None:
+    """Install or update the governor. `restart` restarts it even when only settings changed:
+    the deploy service uses it so an interrupted earlier apply cannot leave old code running.
+    The governor resumes from its saved state."""
     if not re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", str(exporter)):
         raise InstallError("Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path.")
     if exporter.resolve() != exporter:
@@ -117,7 +122,8 @@ def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bo
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "enable", SERVICE, sudo=True)
     # A settings-only change keeps the running governor. Its state survives a restart too.
-    command("systemctl", "reload" if current and active else "restart", SERVICE, sudo=True)
+    reload = current and active and not restart
+    command("systemctl", "reload" if reload else "restart", SERVICE, sudo=True)
 
 
 def main(argv: list[str] | None = None) -> int:

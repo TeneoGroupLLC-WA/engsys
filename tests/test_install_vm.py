@@ -583,6 +583,7 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ("install", "-d", "-m", "0750", "-o", "root", "-g", "engsys-vm", str(host.image.parent)),
         ("direct io", str(host.image.parent)),
         ("slots stopped",),
+        ("sha256sum", "--", "/usr/local/lib/engsys/vm/engsys-vm.pyz"),
         ("rm", "-f", "--", "/etc/udev/rules.d/60-engsys-vm-kvm.rules"),
         (
             "journal",
@@ -599,6 +600,13 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ("rm", "-f", "--", "/run/engsys-vm-drain"),
         ("systemctl", "start", "engsys-vm.service"),
     ]
+
+
+def test_install_keeps_an_identical_program_so_its_time_stays_put(host, monkeypatch):
+    digest = installer.hashlib.sha256(installer.zipapp(SOURCE)).hexdigest()
+    monkeypatch.setattr(installer, "installed_digest", lambda path: digest)
+    installer.install(host.values, apply=True, source=SOURCE)
+    assert "/usr/local/lib/engsys/vm/engsys-vm.pyz" not in host.published
 
 
 def test_install_leaves_an_existing_image_directory_alone(host):
@@ -1098,7 +1106,7 @@ def test_pending_restarts_a_controller_still_running_older_code(installed):
     ("started", "changed", "stale"),
     [
         ("@1000\n", "999\n", False),
-        ("@1000", "1000", True),
+        ("@1000", "1000", False),
         ("@1000", "1001", True),
         ("", "999", True),
         ("n/a", "999", True),

@@ -50,9 +50,9 @@ LOCK = STATE_DIR / "lock"
 METRICS = "engsys-deploy.prom"
 KEEP_RELEASES = 3
 FETCH_TIMEOUT_SEC = 300
-# Archive exactly the committed files: ignore export-subst and export-ignore attributes in
-# the tree, which would change or drop files after the tree check.
-ATTRIBUTES = "* -export-subst -export-ignore\n"
+# Archive exactly the committed files: ignore attributes in the tree that would change, drop
+# or convert files after the tree check.
+ATTRIBUTES = "* -export-subst -export-ignore -text -eol -ident -filter -working-tree-encoding\n"
 # GitHub's published SSH host key. https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
 GITHUB_HOST_KEY = (
     "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
@@ -116,7 +116,8 @@ def check_private(key: Path) -> None:
         or any(
             not stat.S_ISDIR(folder.st_mode)
             or folder.st_uid not in (0, OWNER)
-            or folder.st_mode & 0o022
+            # Others may write to a sticky folder such as /tmp, but not move what root owns.
+            or (folder.st_mode & 0o022 and not folder.st_mode & stat.S_ISVTX)
             for folder in folders
         )
     ):

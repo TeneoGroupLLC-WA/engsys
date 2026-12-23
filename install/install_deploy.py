@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import io
 import os
-import stat
 import subprocess
 import sys
 import zipfile
@@ -96,12 +95,13 @@ WantedBy=timers.target
 
 
 def check_key(path: Path) -> None:
+    """Check the key as every deploy run will."""
     try:
-        info = path.lstat()
+        deploy.check_private(path)
     except FileNotFoundError as error:
         raise InstallError(f"Put the read-only deploy key at {path}.") from error
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
-        raise InstallError(f"The deploy key must be a root-owned file with mode 0600: {path}.")
+    except deploy.DeployError as error:
+        raise InstallError(str(error)) from error
 
 
 def smoke_test(program: Path) -> None:

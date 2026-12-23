@@ -262,7 +262,9 @@ def installed_digest(path: Path) -> str:
 
 def controller_stale() -> bool:
     """Whether the program changed after the running controller started. A reload keeps the
-    old code, so a manual apply without --restart leaves it running. Unknown counts as stale."""
+    old code, so a manual apply without --restart leaves it running. The installer replaces
+    the program only when it changes, and before it starts the controller, so a change in the
+    same second as the start predates it. Unknown counts as stale."""
     try:
         started = command(
             "systemctl",
@@ -283,7 +285,7 @@ def controller_stale() -> bool:
         return True
     if not re.fullmatch(r"@[0-9]+", started) or not re.fullmatch(r"[0-9]+", changed):
         return True
-    return int(changed) >= int(started[1:])
+    return int(changed) > int(started[1:])
 
 
 def pending(values: dict[str, str], source: Path) -> str:
@@ -720,7 +722,10 @@ def install(
             # A VM can outlive a controller that failed to stop it. Never change the network
             # under one.
             require_slots_stopped()
-        publish(stage / "engsys-vm.pyz", PROGRAM)
+        # Replace the program only when it changes: its time tells whether the running
+        # controller predates it.
+        if installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest():
+            publish(stage / "engsys-vm.pyz", PROGRAM)
         publish(stage / "settings.env", vm_controller.SETTINGS, mode="0600")
         publish(stage / "kvm.rules", UDEV)
         command("rm", "-f", "--", str(LEGACY_UDEV), sudo=True)
