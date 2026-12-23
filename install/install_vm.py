@@ -210,8 +210,9 @@ def drain(
         while not confirmed(token):
             if clock() >= acknowledged:
                 raise InstallError(
-                    "The running controller did not confirm the drain, so it predates draining. "
-                    "Rerun with --restart --now, which ends running VM jobs."
+                    "The controller did not confirm the drain. It may predate draining: then "
+                    "rerun with --restart --now, which ends running VM jobs. Otherwise check "
+                    "its journal and rerun."
                 )
             sleep(DRAIN_POLL_SEC)
         while units := running_slots():
@@ -412,6 +413,10 @@ def kvm_tags() -> str:
 
 def check_direct_io(folder: Path) -> None:
     """QEMU opens VM disks with direct I/O, which some file systems such as tmpfs refuse."""
+    kind = command("stat", "-f", "-c", "%T", "--", str(folder), capture=True).strip()
+    # A memory-backed file system would charge the VM's disk writes to its memory cap.
+    if kind in ("tmpfs", "ramfs"):
+        raise InstallError(f"{folder} is on {kind}. Keep the VM image on ext4 or XFS.")
     # A fresh directory of its own, so the probe cannot overwrite an existing file.
     scratch = command(
         "mktemp", "-d", f"--tmpdir={folder}", "engsys-io.XXXXXX", sudo=True, capture=True
@@ -605,6 +610,8 @@ def install(
         directory(image.parent, group=group, mode="0750")
     # QEMU also opens the backing image with direct I/O, wherever a symlink leads.
     for place in dict.fromkeys((image.parent, image.resolve().parent)):
+        # Probe as root only where no other account can swap the probe's path.
+        check_root(place, must_exist=True)
         check_direct_io(place)
     with TemporaryDirectory(prefix="engsys-vm-") as folder:
         stage = Path(folder)

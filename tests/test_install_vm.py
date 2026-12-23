@@ -240,12 +240,14 @@ def test_check_direct_io_probes_in_its_own_directory(monkeypatch, tmp_path):
 
     def command(*args, **kw):
         calls.append((args, kw))
-        return f"{tmp_path}/engsys-io.abc123\n" if args[0] == "mktemp" else ""
+        replies = {"mktemp": f"{tmp_path}/engsys-io.abc123\n", "stat": "ext2/ext3\n"}
+        return replies.get(args[0], "")
 
     monkeypatch.setattr(installer, "command", command)
     installer.check_direct_io(tmp_path)
     scratch = f"{tmp_path}/engsys-io.abc123"
     assert calls == [
+        (("stat", "-f", "-c", "%T", "--", str(tmp_path)), {"capture": True}),
         (
             ("mktemp", "-d", f"--tmpdir={tmp_path}", "engsys-io.XXXXXX"),
             {"sudo": True, "capture": True},
@@ -278,7 +280,16 @@ def test_check_direct_io_refuses_a_file_system_without_it(monkeypatch, tmp_path)
     monkeypatch.setattr(installer, "command", command)
     with pytest.raises(installer.InstallError, match="does not support direct I/O"):
         installer.check_direct_io(tmp_path)
-    assert calls == ["mktemp", "dd", "rm"]
+    assert calls == ["stat", "mktemp", "dd", "rm"]
+
+
+@pytest.mark.parametrize("kind", ["tmpfs", "ramfs"])
+def test_check_direct_io_refuses_memory_file_systems(monkeypatch, tmp_path, kind):
+    calls = []
+    monkeypatch.setattr(installer, "command", lambda *a, **kw: calls.append(a[0]) or kind + "\n")
+    with pytest.raises(installer.InstallError, match=f"is on {kind}"):
+        installer.check_direct_io(tmp_path)
+    assert calls == ["stat"]
 
 
 @pytest.fixture
@@ -492,7 +503,6 @@ def host(monkeypatch, tmp_path, commands):
         ),
     )
     monkeypatch.setattr(installer, "root_text", lambda path: vm_network.HOST_INCLUDE + "\n")
-    monkeypatch.setattr(installer, "check_root", lambda path, must_exist=False: None)
     monkeypatch.setattr(
         installer,
         "directory",
@@ -504,6 +514,7 @@ def host(monkeypatch, tmp_path, commands):
     monkeypatch.setattr(
         installer, "check_direct_io", lambda place: commands.append(("direct io", str(place)))
     )
+    monkeypatch.setattr(installer, "check_root", lambda path, must_exist=False: None)
     monkeypatch.setattr(
         installer,
         "publish_journal",
@@ -708,7 +719,7 @@ def test_drain_refuses_a_controller_that_cannot_drain(monkeypatch, ack):
     calls = []
     monkeypatch.setattr(installer, "command", lambda *a, **kw: calls.append(a) or "")
     times = iter([0, 0, 0, 30, 60])
-    with pytest.raises(installer.InstallError, match="predates draining") as caught:
+    with pytest.raises(installer.InstallError, match="may predate draining") as caught:
         installer.drain(1000, 60, sleep=lambda s: None, clock=lambda: next(times), token=TOKEN)
     assert "--restart --now" in str(caught.value)
     assert calls == [REQUEST, END_DRAIN]

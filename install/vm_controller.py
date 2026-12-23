@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -43,7 +44,7 @@ LIMITS = Path("/run/engsys-pressure/limits.json")
 DRAIN = Path("/run/engsys-vm-drain")
 # The controller writes the drain request's token here after a pass that saw it, so the
 # installer knows no start is in flight.
-DRAIN_ACK = Path("/run/engsys-vm-drain.ack")
+DRAIN_ACK = DRAIN.with_name(DRAIN.name + ".ack")
 # A request older than a VM's lifetime and this margin was abandoned by its installer.
 DRAIN_STALE_SEC = 600
 PROC = Path("/proc")
@@ -720,10 +721,15 @@ class Controller:
         except (OSError, ValueError):
             info, token = None, ""
         requested = info is not None
-        if info is not None and self.clock() - info.st_mtime > (
-            self.settings.lifetime_sec + DRAIN_STALE_SEC
-        ):
+        # The installer waits for the longest lifetime a running VM started with.
+        lifetime = max(
+            [self.settings.lifetime_sec, *(slot.lifetime_sec for slot in self.slots.values())]
+        )
+        if info is not None and self.clock() - info.st_mtime > lifetime + DRAIN_STALE_SEC:
             # The installer that asked gave up long ago, so its request must not idle the pool.
+            # Withdraw the confirmation before any start, so it cannot authorize a restart.
+            with suppress(OSError):
+                self.drain.with_name(self.drain.name + ".ack").unlink(missing_ok=True)
             if self.drain_token != "stale":
                 self.log(f"Ignored a stale drain request; remove {self.drain}.")
             requested, token = False, "stale"
@@ -971,7 +977,7 @@ class Controller:
         for runner, name in remote.items():
             if name in pending:
                 self.slots[pending[name]].runner, changed = runner, True
-            elif name not in tracked and self.swept:
+            elif name not in tracked and self.swept and runner not in self.orphans:
                 try:
                     self.github.remove(runner)
                 except ApiError as error:

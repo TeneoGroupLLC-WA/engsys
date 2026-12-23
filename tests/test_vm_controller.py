@@ -926,7 +926,13 @@ def test_teardown_frees_the_slot_while_github_keeps_the_runner(make):
     controller.reconcile()
     assert logs[-1] == "Runner 5 remains registered: remove down"
     assert controller.orphans == {5: controller.settings.organization}
+    # A listed orphan is not tried a second time as a stray in the same pass.
+    github.remote = {5: name}
+    controller.reconcile()
+    assert logs.count("Runner 5 remains registered: remove down") == 2
+    assert not [line for line in logs if line.startswith("Stray runner registration")]
     github.fail = set()
+    github.remote = {}
     controller.reconcile()
     assert github.removed == [5] and controller.orphans == {}
     assert vm.load_orphans(controller.state) == {}
@@ -1047,6 +1053,15 @@ def test_a_stale_drain_request_is_ignored(make):
     assert controller.drain_requested() is False
     assert controller.drain_requested() is False
     assert logs.count(f"Ignored a stale drain request; remove {controller.drain}.") == 1
+    # A VM that started with a longer lifetime keeps the request in force.
+    ack = controller.drain.with_name("drain.ack")
+    ack.write_text("tok")
+    running(controller, launcher, 0, 5)
+    controller.slots[0].lifetime_sec = controller.settings.lifetime_sec * 2
+    assert controller.drain_requested() is True and ack.exists()
+    del controller.slots[0]
+    # Once stale, the confirmation is withdrawn before any start.
+    assert controller.drain_requested() is False and not ack.exists()
     os.utime(controller.drain, (START, START))
     assert controller.drain_requested() is True and controller.drain_token == "tok"
 

@@ -145,8 +145,10 @@ def test_parse_requires_reserved_uids_and_a_dedicated_group():
         parse(groups=missing)
 
 
-def device(mode, gid=990, kind=stat.S_IFCHR):
-    return SimpleNamespace(stat=lambda: SimpleNamespace(st_mode=kind | mode, st_gid=gid))
+def device(mode, gid=990, kind=stat.S_IFCHR, uid=0):
+    return SimpleNamespace(
+        stat=lambda: SimpleNamespace(st_mode=kind | mode, st_gid=gid, st_uid=uid)
+    )
 
 
 def test_check_kvm_requires_the_vm_group_only(monkeypatch):
@@ -165,8 +167,9 @@ def test_check_kvm_requires_the_vm_group_only(monkeypatch):
         device(0o661),
         device(0o660, gid=36),
         device(0o660, kind=stat.S_IFREG),
+        device(0o660, uid=1000),
     ):
-        with pytest.raises(ValueError, match="must give engsys-vm read and write"):
+        with pytest.raises(ValueError, match="must be root's and give engsys-vm read and write"):
             vl.check_kvm(settings, bad, listing=lambda path: [])
 
     def gone():

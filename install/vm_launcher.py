@@ -163,12 +163,14 @@ def check_kvm(
         raise ValueError("/dev/kvm is missing: enable hardware virtualization.") from error
     if (
         not stat.S_ISCHR(info.st_mode)
+        or info.st_uid != 0
         or info.st_gid != settings.gid
         or info.st_mode & 0o060 != 0o060
         or info.st_mode & 0o007
     ):
         raise ValueError(
-            f"/dev/kvm must give {settings.group} read and write, and others no access."
+            f"/dev/kvm must be root's and give {settings.group} read and write, and others "
+            "no access."
         )
     # With an access list, the group bits are its mask, so the mode check above can pass while
     # a named user still has access.
