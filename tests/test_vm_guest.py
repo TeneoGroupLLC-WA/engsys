@@ -2,6 +2,7 @@ import io
 import ipaddress
 import json
 import tarfile
+import time
 
 import pytest
 
@@ -150,11 +151,68 @@ def test_grow_resizes_only_after_growpart_succeeds_or_has_nothing_to_do():
         assert run.calls[0] == (guest.GROWPART, "/dev/vda", "1")
 
 
+def make_proc(tmp_path, available_kib, stalled_us=2_500_000, kills=1):
+    proc = tmp_path / "proc"
+    (proc / "pressure").mkdir(parents=True, exist_ok=True)
+    (proc / "meminfo").write_text(
+        f"MemTotal:        8000000 kB\nMemAvailable:    {available_kib} kB\nShmem: 0 kB\n"
+    )
+    (proc / "pressure" / "memory").write_text(
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=" + str(stalled_us) + "\n"
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n"
+    )
+    (proc / "vmstat").write_text(f"nr_free_pages 10\noom_kill {kills}\n")
+    return proc
+
+
+def test_memory_watch_reports_the_lowest_available_memory(tmp_path):
+    proc = make_proc(tmp_path, 4_096_000)
+    watch = guest.MemoryWatch(proc, interval=3600)
+    watch.start()
+    make_proc(tmp_path, 1_024_000)
+    watch.sample()
+    make_proc(tmp_path, 6_144_000)
+    assert watch.report() == (
+        "Guest memory: lowest available 1000 MiB of 7812 MiB; stalled on memory 2.5 s; OOM kills 1."
+    )
+    assert watch.done.is_set()
+    watch.thread.join(timeout=5)
+    assert not watch.thread.is_alive()
+
+
+def test_memory_watch_samples_in_the_background(tmp_path):
+    proc = make_proc(tmp_path, 4_096_000)
+    watch = guest.MemoryWatch(proc, interval=0.01)
+    watch.start()
+    make_proc(tmp_path, 512_000)
+    for _ in range(500):
+        if watch.lowest == 500:
+            break
+        time.sleep(0.01)
+    assert watch.lowest == 500
+    watch.report()
+
+
+def test_memory_watch_reports_what_it_can(tmp_path):
+    assert guest.MemoryWatch(tmp_path / "none").report() == "Guest memory: unavailable."
+    proc = make_proc(tmp_path, 2048)
+    (proc / "pressure" / "memory").write_text("some broken\n")
+    (proc / "vmstat").write_text("nr_free_pages 1\n")
+    assert guest.MemoryWatch(proc).report() == "Guest memory: lowest available 2 MiB of 7812 MiB."
+
+
 def test_main_runs_the_runner_once_then_powers_off(tmp_path, capsys):
     net = make_net(tmp_path, {"ens3": "52:54:00:e5:00:03"})
     run = Calls({(guest.RUNUSER,): 7})
+    watch = guest.MemoryWatch(make_proc(tmp_path, 4_096_000), interval=3600)
     status = guest.main(
-        [], run, write_seed(tmp_path), net, tmp_path / "resolv.conf", sleep=NAPS.append
+        [],
+        run,
+        write_seed(tmp_path),
+        net,
+        tmp_path / "resolv.conf",
+        sleep=NAPS.append,
+        watch=watch,
     )
     assert status == 7
     assert (
@@ -182,6 +240,8 @@ def test_main_runs_the_runner_once_then_powers_off(tmp_path, capsys):
     assert route < engine < next(i for i, c in enumerate(run.calls) if c[0] == guest.RUNUSER)
     out = capsys.readouterr().out
     assert f"Starting runner {NAME}." in out and "Runner exited with status 7." in out
+    assert "Guest memory: lowest available 4000 MiB of 7812 MiB" in out
+    assert watch.done.is_set()
     assert "Q09ORklH" not in out
 
 

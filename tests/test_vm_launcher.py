@@ -74,6 +74,9 @@ def test_parse_reads_the_launcher_settings():
     assert parse({k: v for k, v in VALUES.items() if k != "ENGSYS_VM_VCPUS"}).vcpus == 4
     assert parse(VALUES | {"ENGSYS_VM_VCPUS": "64", "ENGSYS_VM_UID_BASE": "1000"}).vcpus == 64
     assert parse(VALUES | {"ENGSYS_VM_UID_BASE": str(60000 - 16)}).uid_base == 59984
+    assert settings.overhead_mib == 1024
+    assert parse(VALUES | {"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "256"}).overhead_mib == 256
+    assert parse(VALUES | {"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "16384"}).overhead_mib == 16384
 
 
 @pytest.mark.parametrize(
@@ -88,6 +91,8 @@ def test_parse_reads_the_launcher_settings():
         ({"ENGSYS_VM_VCPUS": "0"}, "VCPUS from 1 to 64"),
         ({"ENGSYS_VM_VCPUS": "65"}, "VCPUS from 1 to 64"),
         ({"ENGSYS_VM_VCPUS": "100"}, "VCPUS from 1 to 64"),
+        ({"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "255"}, "OVERHEAD_MIB to a whole number from 256"),
+        ({"ENGSYS_VM_MEMORY_OVERHEAD_MIB": "16385"}, "OVERHEAD_MIB to a whole number from 256"),
         ({"ENGSYS_VM_SUBNET": "bad"}, "valid VM subnet"),
         ({"ENGSYS_VM_IMAGE": ""}, "absolute path outside home"),
         ({"ENGSYS_VM_IMAGE": "images/base.qcow2"}, "absolute path outside home"),
@@ -221,7 +226,7 @@ def test_properties_harden_the_unit_and_cap_memory():
         "RestrictAddressFamilies=AF_UNIX",
         "IPAddressDeny=any",
         "SystemCallArchitectures=native",
-        f"MemoryMax={(4096 + 512) << 20}",
+        f"MemoryMax={(4096 + 1024) << 20}",
         "MemorySwapMax=0",
         "TasksMax=256",
         "CPUWeight=50",
@@ -255,7 +260,7 @@ def test_qemu_command_uses_kvm_the_sandbox_and_the_slot_devices():
     assert command[command.index("-monitor") + 1] == "none"
     drives = [command[i + 1] for i, item in enumerate(command) if item == "-drive"]
     assert drives == [
-        "file=/srv/slots/3/disk.qcow2,if=virtio,format=qcow2,discard=unmap",
+        "file=/srv/slots/3/disk.qcow2,if=virtio,format=qcow2,discard=unmap,cache=none,aio=native",
         "file=/srv/slots/3/seed.tar,if=virtio,format=raw,readonly=on",
     ]
     assert (
@@ -417,9 +422,10 @@ def test_start_prepares_private_disks_and_a_tap_then_runs_the_unit(make):
         (vl.SYSTEMCTL, "reset-failed", "engsys-vm-slot2.service"),
     ]
     run = calls[8]
-    assert run[:4] == (vl.SYSTEMD_RUN, "--unit=engsys-vm-slot2.service", "--collect", "--quiet")
+    # Not --collect: a failed unit must stay loaded so the controller can read its result.
+    assert run[:3] == (vl.SYSTEMD_RUN, "--unit=engsys-vm-slot2.service", "--quiet")
     split = run.index("--")
-    assert list(run[4:split]) == [
+    assert list(run[3:split]) == [
         f"--property={item}" for item in vl.properties(env.launcher.settings, 2, 4096, directory)
     ]
     assert list(run[split + 1 :]) == vl.qemu(env.launcher.settings, 2, 4096, directory)
@@ -599,6 +605,22 @@ def test_start_sets_the_slot_root_mode_despite_the_umask(make):
 def test_network_problems_checks_the_launchers_network(make):
     env = make(problems=["IPv4 forwarding is off."])
     assert env.launcher.network_problems() == ["IPv4 forwarding is off."]
+
+
+def test_outcome_reads_how_the_unit_ended(make):
+    env = make({(vl.SYSTEMCTL, "show"): (0, "oom-kill\n")})
+    assert env.launcher.outcome(1) == "oom-kill"
+    assert env.shell.calls[-1] == (
+        vl.SYSTEMCTL,
+        "show",
+        "--property=Result",
+        "--value",
+        "engsys-vm-slot1.service",
+    )
+    # An unloaded unit shows success, and so does an empty answer.
+    assert make({(vl.SYSTEMCTL, "show"): (0, "\n")}).launcher.outcome(1) == "success"
+    with pytest.raises(OSError, match="result of engsys-vm-slot1.service is unknown: bus down"):
+        make({(vl.SYSTEMCTL, "show"): (1, "", "bus down")}).launcher.outcome(1)
 
 
 def test_active_and_stop_report_systemd_errors(make):

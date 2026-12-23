@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from install import vm_network
+from install import vm_controller, vm_network
 from install.vm_network import Network, NetworkError, Runner, execute
 
 QEMU = "/usr/bin/qemu-system-x86_64"
@@ -32,7 +32,6 @@ KVM = Path("/dev/kvm")
 PROC = Path("/proc")
 # Shared writable places a slot UID could leave files in between jobs.
 SHARED = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))  # nosec B108
-OVERHEAD_MIB = 512
 # The controller, the network unit, and every VM's console share one bounded journal.
 LOG_NAMESPACE = "engsys-vm"
 SEED_NAME = "seed.tar"
@@ -61,6 +60,7 @@ class LaunchSettings:
     vcpus: int
     image: Path
     network: Network
+    overhead_mib: int = int(vm_controller.DEFAULTS["ENGSYS_VM_MEMORY_OVERHEAD_MIB"])
 
     @property
     def root(self) -> Path:
@@ -136,6 +136,9 @@ def parse(
         vcpus=vcpus,
         image=image,
         network=vm_network.parse(values),
+        overhead_mib=vm_controller.bounded(
+            values, "ENGSYS_VM_MEMORY_OVERHEAD_MIB", *vm_controller.OVERHEAD_RANGE
+        ),
     )
 
 
@@ -218,7 +221,7 @@ def properties(settings: LaunchSettings, slot: int, memory_mib: int, directory: 
         "RestrictAddressFamilies=AF_UNIX",
         "IPAddressDeny=any",
         "SystemCallArchitectures=native",
-        f"MemoryMax={(memory_mib + OVERHEAD_MIB) << 20}",
+        f"MemoryMax={(memory_mib + settings.overhead_mib) << 20}",
         "MemorySwapMax=0",
         "TasksMax=256",
         "CPUWeight=50",
@@ -251,7 +254,9 @@ def qemu(settings: LaunchSettings, slot: int, memory_mib: int, directory: Path) 
         "-sandbox",
         "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-drive",
-        f"file={directory / DISK_NAME},if=virtio,format=qcow2,discard=unmap",
+        # Bypass the host page cache: the slot's memory limit counts cached disk writes, and
+        # a write-heavy job could otherwise push QEMU over it while they wait for the disk.
+        f"file={directory / DISK_NAME},if=virtio,format=qcow2,discard=unmap,cache=none,aio=native",
         "-drive",
         f"file={directory / SEED_NAME},if=virtio,format=raw,readonly=on",
         "-netdev",
@@ -441,7 +446,9 @@ class QemuLauncher:
         )
         self.require(vm_network.IP, "link", "set", "dev", device, "up")
         self.run((SYSTEMCTL, "reset-failed", unit(slot)))
-        arguments = [SYSTEMD_RUN, f"--unit={unit(slot)}", "--collect", "--quiet"]
+        # Without --collect, a failed unit stays loaded until stop() resets it, so the
+        # controller can read how the VM ended.
+        arguments = [SYSTEMD_RUN, f"--unit={unit(slot)}", "--quiet"]
         arguments += [
             f"--property={item}" for item in properties(self.settings, slot, memory_mib, directory)
         ]
@@ -453,6 +460,14 @@ class QemuLauncher:
         if result.returncode not in (0, 3, 4):
             raise OSError(f"The state of {unit(slot)} is unknown: {result.stderr.strip()}")
         return result.returncode == 0
+
+    def outcome(self, slot: int) -> str:
+        """systemd's result for the slot's last VM: "success", or for example "oom-kill"."""
+        result = self.run((SYSTEMCTL, "show", "--property=Result", "--value", unit(slot)))
+        if result.returncode:
+            raise OSError(f"The result of {unit(slot)} is unknown: {result.stderr.strip()}")
+        # A unit that ended cleanly is unloaded at once, and an unloaded unit shows success.
+        return result.stdout.strip() or "success"
 
     def stop(self, slot: int) -> None:
         """Stop the VM and delete its tap device, overlay, and seed. Safe to repeat."""

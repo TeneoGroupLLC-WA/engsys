@@ -72,7 +72,14 @@ def journal_config(namespace: str) -> Path:
     return Path(f"/etc/systemd/journald@{namespace}.conf.d/retention.conf")
 
 
-def command(*args: str, sudo: bool = False, capture: bool = False, stdin: str | None = None) -> str:
+def command(
+    *args: str,
+    sudo: bool = False,
+    capture: bool = False,
+    stdin: str | None = None,
+    quiet: bool = False,
+) -> str:
+    """Run a command and fail on a nonzero exit. `quiet` hides an expected error message."""
     argv = ("sudo", "--", *args) if sudo else args
     return (
         subprocess.run(
@@ -81,6 +88,7 @@ def command(*args: str, sudo: bool = False, capture: bool = False, stdin: str | 
             text=True,
             input=stdin,
             stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.DEVNULL if quiet else None,
         ).stdout
         or ""
     )

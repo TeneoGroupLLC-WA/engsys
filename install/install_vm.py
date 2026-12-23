@@ -15,7 +15,9 @@ import pwd
 import re
 import subprocess
 import sys
+import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -31,10 +33,16 @@ from .install_common import (
 from .install_job_slots import publish, publish_journal
 from .install_runner import NFT_CONFIG, SYSTEMD, check_root, directory, root_text
 
+ACL = "system.posix_acl_access"
+SETFACL = "/usr/bin/setfacl"
 HOME = vm_controller.SETTINGS.parent
 LIBRARY = Path("/usr/local/lib/engsys/vm")
 PROGRAM = LIBRARY / "engsys-vm.pyz"
-UDEV = Path("/etc/udev/rules.d/60-engsys-vm-kvm.rules")
+# Numbered after systemd's 70-uaccess.rules, so this rule can drop the uaccess tag that would
+# let a desktop's console user open /dev/kvm.
+UDEV = Path("/etc/udev/rules.d/71-engsys-vm-kvm.rules")
+LEGACY_UDEV = Path("/etc/udev/rules.d/60-engsys-vm-kvm.rules")
+DRAIN_POLL_SEC = 15
 NETWORK_UNIT = "engsys-vm-network.service"
 CONTROLLER_UNIT = "engsys-vm.service"
 WANTS = "multi-user.target.wants"
@@ -51,6 +59,7 @@ RESTART_KEYS = (
     "ENGSYS_VM_GROUP",
     "ENGSYS_VM_HOST_ID",
     "ENGSYS_VM_IMAGE",
+    "ENGSYS_VM_MEMORY_OVERHEAD_MIB",
     "ENGSYS_VM_ORGANIZATION",
     "ENGSYS_VM_SUBNET",
     "ENGSYS_VM_UID_BASE",
@@ -101,21 +110,22 @@ def parse_env(text: str) -> dict[str, str]:
 def installed_settings() -> dict[str, str]:
     """The settings the running pool was given, or none on a first install."""
     try:
-        return parse_env(command("cat", "--", str(vm_controller.SETTINGS), sudo=True, capture=True))
+        return parse_env(
+            command("cat", "--", str(vm_controller.SETTINGS), sudo=True, capture=True, quiet=True)
+        )
     except subprocess.CalledProcessError:
         return {}
 
 
 def installed_rules() -> str:
     try:
-        return command("cat", "--", str(vm_network.PERSIST), sudo=True, capture=True)
+        return command("cat", "--", str(vm_network.PERSIST), sudo=True, capture=True, quiet=True)
     except subprocess.CalledProcessError:
         return ""
 
 
-def require_slots_stopped() -> None:
-    """Refuse to go on while any VM's unit still runs, so no guest outlives its network."""
-    running = command(
+def running_slots() -> list[str]:
+    listed = command(
         "systemctl",
         "list-units",
         "--plain",
@@ -124,7 +134,12 @@ def require_slots_stopped() -> None:
         "engsys-vm-slot*.service",
         capture=True,
     ).split()
-    units = [word for word in running if word.endswith(".service")]
+    return [word for word in listed if word.endswith(".service")]
+
+
+def require_slots_stopped() -> None:
+    """Refuse to go on while any VM's unit still runs, so no guest outlives its network."""
+    units = running_slots()
     if units:
         raise InstallError(f"VMs are still running: {', '.join(units)}. Rerun once they stop.")
 
@@ -146,6 +161,30 @@ def check_key(path: str) -> None:
     if vm_launcher.hidden(Path(resolved)):
         raise InstallError("ENGSYS_GITHUB_APP_KEY_FILE leads into a home directory.")
     command("test", "-f", resolved, "-a", "-s", resolved, sudo=True)
+
+
+def drain(
+    limit_sec: float,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """Have the controller start no VM and end idle ones, then wait for running jobs to end.
+
+    An interrupted or timed-out drain resumes the pool before the installer stops.
+    """
+    command("systemctl", "kill", "--kill-whom=main", "--signal=SIGUSR1", CONTROLLER_UNIT, sudo=True)
+    deadline = clock() + limit_sec
+    try:
+        while units := running_slots():
+            if clock() >= deadline:
+                raise InstallError(f"VMs still run after the drain limit: {', '.join(units)}.")
+            print(f"Draining: waiting for {len(units)} VM job(s) to finish.", flush=True)
+            sleep(DRAIN_POLL_SEC)
+    except (InstallError, KeyboardInterrupt) as error:
+        # A reload ends the drain, so the pool takes jobs again.
+        command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
+        reason = str(error) or "Interrupted."
+        raise InstallError(f"{reason} The pool takes jobs again; nothing was changed.") from None
 
 
 def controller_active() -> bool:
@@ -177,7 +216,7 @@ def zipapp(source: Path) -> bytes:
 
 
 def udev_rule(group: str) -> str:
-    return f'KERNEL=="kvm", GROUP="{group}", MODE="0660"\n'
+    return f'KERNEL=="kvm", GROUP="{group}", MODE="0660", TAG-="uaccess"\n'
 
 
 def network_unit() -> str:
@@ -292,12 +331,26 @@ def check_tools(paths: tuple[Path, ...] = (vm_launcher.KVM,)) -> None:
     for tool in (vm_launcher.QEMU, vm_launcher.QEMU_IMG):
         if not Path(tool).is_file():
             raise InstallError(f"{tool} is missing: install qemu-system-x86 and qemu-utils.")
+    if not Path(SETFACL).is_file():
+        raise InstallError(f"{SETFACL} is missing: install acl.")
 
 
-def verify_kvm(gid: int, device: Path = vm_launcher.KVM) -> None:
+def attributes(path: Path) -> list[str]:
+    names: list[str] = os.listxattr(path)  # type: ignore[attr-defined,unused-ignore]
+    return names
+
+
+def verify_kvm(
+    gid: int,
+    device: Path = vm_launcher.KVM,
+    listing: Callable[[Path], list[str]] = attributes,
+) -> None:
     info = device.stat()
     if info.st_gid != gid or info.st_mode & 0o077 != 0o060:
         raise InstallError("/dev/kvm did not take the VM group's rule. Check other udev rules.")
+    # An access control list would let others open the device despite its group.
+    if ACL in listing(device):
+        raise InstallError("/dev/kvm still has an access control list. Check other udev rules.")
 
 
 def check_kvm_owner(group: str, device: Path = vm_launcher.KVM) -> None:
@@ -414,7 +467,14 @@ def disable() -> None:
         command("python3", "-I", str(PROGRAM), "network", "unload", sudo=True)
 
 
-def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool = False) -> None:
+def install(
+    values: dict[str, str],
+    *,
+    apply: bool,
+    source: Path,
+    restart: bool = False,
+    now: bool = False,
+) -> None:
     if not enabled(values):
         print(f"ENGSYS_VM_ENABLED=false: stop and disable {CONTROLLER_UNIT} and {NETWORK_UNIT}.")
         if apply:
@@ -450,8 +510,8 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
         changed.append("the VM network rules")
     if active and changed and not restart:
         raise InstallError(
-            f"Changing {', '.join(changed)} needs a restart, which ends running VM jobs. "
-            f"Let VM jobs finish, then rerun with --restart."
+            f"Changing {', '.join(changed)} needs a restart. Rerun with --restart, which waits "
+            f"for running VM jobs to finish."
         )
     gid = create_identities(uid_base, group, missing)
     directory(HOME, mode="0700")
@@ -472,6 +532,10 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
             (stage / name).write_text(text, encoding="utf-8")
         (stage / "engsys-vm.pyz").write_bytes(zipapp(source))
         if active and restart:
+            if not now:
+                # Let running jobs finish first. Allow a VM's whole lifetime and a margin.
+                lifetime = vm_controller.parse(chosen).lifetime_sec
+                drain(lifetime + 10 * DRAIN_POLL_SEC)
             # Stop the VMs before the network or the code changes under them.
             command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
         if restart or not active:
@@ -481,11 +545,14 @@ def install(values: dict[str, str], *, apply: bool, source: Path, restart: bool 
         publish(stage / "engsys-vm.pyz", PROGRAM)
         publish(stage / "settings.env", vm_controller.SETTINGS, mode="0600")
         publish(stage / "kvm.rules", UDEV)
+        command("rm", "-f", "--", str(LEGACY_UDEV), sudo=True)
         publish(stage / NETWORK_UNIT, SYSTEMD / NETWORK_UNIT)
         publish(stage / CONTROLLER_UNIT, SYSTEMD / CONTROLLER_UNIT)
         publish_journal(vm_launcher.LOG_NAMESPACE, retention, stage)
     command("udevadm", "control", "--reload", sudo=True)
     command("udevadm", "trigger", "--sysname-match=kvm", "--settle", sudo=True)
+    # Without the uaccess tag nothing re-adds a console user's entry, so clear the list once.
+    command(SETFACL, "--remove-all", "--", str(vm_launcher.KVM), sudo=True)
     verify_kvm(gid)
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "enable", "--now", NETWORK_UNIT, sudo=True)
@@ -509,9 +576,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--restart",
         action="store_true",
-        help="restart the controller, ending running VM jobs, to apply every change",
+        help="apply every change: wait for running VM jobs to finish, then restart the pool",
+    )
+    parser.add_argument(
+        "--now",
+        action="store_true",
+        help="with --restart, restart at once, ending running VM jobs",
     )
     args = parser.parse_args(argv)
+    if args.now and not args.restart:
+        parser.error("--now applies only with --restart")
     try:
         guard_operator()
         require_ubuntu("24.04", "26.04")
@@ -520,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
             apply=args.apply,
             source=Path(__file__).resolve().parent,
             restart=args.restart,
+            now=args.now,
         )
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"VM runner installer stopped: {error}", file=sys.stderr)

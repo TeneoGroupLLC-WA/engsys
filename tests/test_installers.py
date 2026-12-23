@@ -118,6 +118,7 @@ def test_command_elevates_arguments_without_shell_or_stdin_in_argv(monkeypatch):
             "text": True,
             "input": "input",
             "stdout": subprocess.PIPE,
+            "stderr": None,
         }
         return SimpleNamespace(stdout="result")
 
@@ -301,11 +302,28 @@ def test_refuses_to_reuse_an_untrusted_identity_record(pilot, identities, damage
 def test_command_without_sudo_returns_no_stdout(monkeypatch):
     def run(argv, **options):
         assert argv == ("example", "argument")
-        assert options == {"check": True, "text": True, "input": None, "stdout": None}
+        assert options == {
+            "check": True,
+            "text": True,
+            "input": None,
+            "stdout": None,
+            "stderr": None,
+        }
         return SimpleNamespace(stdout=None)
 
     monkeypatch.setattr(subprocess, "run", run)
     assert common.command("example", "argument") == ""
+
+
+def test_command_quiet_hides_the_error_message(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **options: seen.append(options) or SimpleNamespace(stdout=""),
+    )
+    common.command("cat", "missing", quiet=True)
+    assert seen[0]["stderr"] is subprocess.DEVNULL
 
 
 @pytest.mark.parametrize(

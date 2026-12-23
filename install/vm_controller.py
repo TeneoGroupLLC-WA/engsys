@@ -61,6 +61,8 @@ NUMBER = re.compile(r"(?:0|[1-9][0-9]{0,12})")
 DEFAULTS = {
     "ENGSYS_VM_MAX": "2",
     "ENGSYS_VM_MEMORY_MIB": "8192",
+    # Room above guest memory for QEMU and the kernel memory a VM uses on the host.
+    "ENGSYS_VM_MEMORY_OVERHEAD_MIB": "1024",
     "ENGSYS_VM_DISK_GIB": "40",
     "ENGSYS_VM_HOST_RESERVE_MIB": "6144",
     "ENGSYS_VM_POLL_SEC": "15",
@@ -120,6 +122,7 @@ class Settings:
     app_key: Path
     maximum: int
     memory_mib: int
+    overhead_mib: int
     disk_gib: int
     reserve_mib: int
     poll_sec: int
@@ -135,9 +138,15 @@ class Settings:
         never matches another host's names."""
         return f"{RUNNER_PREFIX}{self.host_id}_"
 
+    @property
+    def footprint_mib(self) -> int:
+        """Memory one VM may use on the host: its guest memory and its overhead."""
+        return self.memory_mib + self.overhead_mib
+
 
 # The image builder's base disk size. An overlay cannot be smaller than its base.
 MIN_DISK_GIB = 16
+OVERHEAD_RANGE = (256, 16384)
 
 
 def default_host_id() -> str:
@@ -213,6 +222,7 @@ def parse(values: dict[str, str]) -> Settings:
         app_key=paths["ENGSYS_GITHUB_APP_KEY_FILE"],
         maximum=bounded(values, "ENGSYS_VM_MAX", 1, MAX_SLOTS),
         memory_mib=bounded(values, "ENGSYS_VM_MEMORY_MIB", 1024, 262144),
+        overhead_mib=bounded(values, "ENGSYS_VM_MEMORY_OVERHEAD_MIB", *OVERHEAD_RANGE),
         disk_gib=bounded(values, "ENGSYS_VM_DISK_GIB", MIN_DISK_GIB, 2048),
         reserve_mib=bounded(values, "ENGSYS_VM_HOST_RESERVE_MIB", 0, 262144),
         poll_sec=bounded(values, "ENGSYS_VM_POLL_SEC", 5, 300),
@@ -226,10 +236,11 @@ def parse(values: dict[str, str]) -> Settings:
 
 def check_host(settings: Settings, total: int) -> None:
     """Require the full VM pool plus the host reserve to fit in the host's memory."""
-    needed = (settings.maximum * settings.memory_mib + settings.reserve_mib) << 20
+    needed = (settings.maximum * settings.footprint_mib + settings.reserve_mib) << 20
     if needed > total:
         raise SettingsError(
-            "ENGSYS_VM_MAX x ENGSYS_VM_MEMORY_MIB + ENGSYS_VM_HOST_RESERVE_MIB exceeds memory."
+            "ENGSYS_VM_MAX x (ENGSYS_VM_MEMORY_MIB + ENGSYS_VM_MEMORY_OVERHEAD_MIB) + "
+            "ENGSYS_VM_HOST_RESERVE_MIB exceeds memory."
         )
 
 
@@ -388,7 +399,9 @@ class GitHub:
                     self.group_id = int(group["id"])
                     break
             else:
-                raise ApiError(f"Runner group {self.settings.runner_group} does not exist.")
+                raise ApiError(
+                    f"Runner group {self.settings.runner_group} does not exist.", status=404
+                )
         return self.group_id
 
     def register(self, name: str) -> tuple[int, str]:
@@ -451,6 +464,10 @@ class Launcher(Protocol):
     def network_problems(self) -> list[str]: ...
 
     def active(self, slot: int) -> bool: ...
+
+    def outcome(self, slot: int) -> str:
+        """How the slot's VM last ended: "success", or systemd's failure result."""
+        ...
 
     def stop(self, slot: int) -> None: ...
 
@@ -581,7 +598,9 @@ def image_matches(path: Path, expected: str) -> bool:
 
 METRICS = {
     "engsys_vm_generated_timestamp_seconds": ("gauge", "Unix time of the last controller pass."),
-    "engsys_vm_running": ("gauge", "VMs the controller is tracking."),
+    "engsys_vm_running": ("gauge", "VMs that are booting or running."),
+    "engsys_vm_busy": ("gauge", "VMs running a job."),
+    "engsys_vm_draining": ("gauge", "1 while the controller drains for a restart."),
     "engsys_vm_demand": ("gauge", "Queued jobs that request the VM label."),
     "engsys_vm_oldest_demand_timestamp_seconds": (
         "gauge",
@@ -590,6 +609,7 @@ METRICS = {
     "engsys_vm_starts_total": ("counter", "VM starts by outcome."),
     "engsys_vm_deferrals_total": ("counter", "VM starts deferred by reason."),
     "engsys_vm_teardowns_total": ("counter", "VM teardowns by reason."),
+    "engsys_vm_deaths_total": ("counter", "VMs that ended abnormally, by systemd result."),
     "engsys_vm_poll_errors_total": ("counter", "Failed GitHub polls."),
     "engsys_vm_image_age_seconds": ("gauge", "Age of the base image in use."),
 }
@@ -600,6 +620,7 @@ class Counters:
     starts: dict[str, int] = field(default_factory=dict)
     deferrals: dict[str, int] = field(default_factory=dict)
     teardowns: dict[str, int] = field(default_factory=dict)
+    deaths: dict[str, int] = field(default_factory=dict)
     poll_errors: int = 0
 
     @staticmethod
@@ -646,6 +667,8 @@ class Controller:
         self.swept = False
         self.drift: list[str] = []
         self.stopping = False
+        # Draining starts no VM and ends idle ones, so running jobs finish before a restart.
+        self.draining = False
 
     def save(self) -> None:
         records = {str(index): asdict(slot) for index, slot in sorted(self.slots.items())}
@@ -660,15 +683,26 @@ class Controller:
             self.save()
 
     def teardown(self, index: int, reason: str) -> None:
-        """Stop the VM, delete its disks, and remove its registration; retry on failure."""
+        """Stop the VM and delete its disks, retrying on failure, then remove its registration.
+
+        Once the VM is gone the slot is free, even if GitHub keeps the registration: GitHub
+        refuses to remove a runner while it still counts a job on it, which can last minutes
+        after the VM died. Reconciliation removes the registration later as a stray.
+        """
         slot = self.slots[index]
         try:
             self.halt(index)
-            if slot.runner is not None:
-                self.github.remove(slot.runner)
-        except (OSError, subprocess.SubprocessError, ApiError) as error:
+        except (OSError, subprocess.SubprocessError) as error:
             self.log(f"Teardown of slot {index} ({reason}) will be retried: {error}")
             return
+        if slot.runner is not None:
+            try:
+                self.github.remove(slot.runner)
+            except ApiError as error:
+                self.log(
+                    f"Slot {index} is free; reconciliation removes runner {slot.name} "
+                    f"once GitHub allows it: {error}"
+                )
         del self.slots[index]
         self.save()
         Counters.bump(self.counters.teardowns, reason)
@@ -709,8 +743,11 @@ class Controller:
                 reason = "retry"
             elif not active:
                 reason = "exited"
+                self.inspect(index)
             elif age >= slot.lifetime_sec:
                 reason = "lifetime"
+            elif known and not slot.assigned and self.draining:
+                reason = "drain"
             elif known and not slot.assigned and age >= slot.idle_sec:
                 reason = "idle"
             elif slot.removed_at is not None and now - slot.removed_at >= FINISH_GRACE_SEC:
@@ -719,6 +756,18 @@ class Controller:
                 self.teardown(index, reason)
         if changed:
             self.save()
+
+    def inspect(self, index: int) -> None:
+        """Report a VM that ended abnormally, for example killed for exceeding its memory."""
+        try:
+            result = self.launcher.outcome(index)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.log(f"How slot {index} ended is unknown: {error}")
+            return
+        if result != "success":
+            Counters.bump(self.counters.deaths, result)
+            during = " during a job" if self.slots[index].assigned else ""
+            self.log(f"The VM in slot {index} died{during}: {result}.")
 
     def admit(self, now: float, exclude: int | None = None) -> str | None:
         """Return why another VM cannot start now, or None when it can."""
@@ -736,9 +785,10 @@ class Controller:
         }
         if len(live) >= min(limit, self.settings.maximum):
             return "limit"
-        size = self.settings.memory_mib << 20
+        overhead = self.settings.overhead_mib
+        size = self.settings.footprint_mib << 20
         growth = sum(
-            max(0, (slot.memory_mib << 20) - self.launcher.resident_bytes(index))
+            max(0, ((slot.memory_mib + overhead) << 20) - self.launcher.resident_bytes(index))
             for index, slot in live.items()
         )
         if self.memory() < size + growth + (self.settings.reserve_mib << 20):
@@ -804,6 +854,8 @@ class Controller:
         reason = self.admit(self.clock(), exclude=index)
         if self.stopping:
             reason = "stopping"
+        elif self.draining:
+            reason = "draining"
         if reason:
             Counters.bump(self.counters.deferrals, reason)
             self.teardown(index, "cancelled")
@@ -905,7 +957,11 @@ class Controller:
         self.oldest = min(times) if times else None
         self.demand = len(queued)
         waiting = sum(1 for slot in self.slots.values() if slot.waiting)
-        for _ in range(max(0, len(queued) - waiting)):
+        unserved = max(0, len(queued) - waiting)
+        if unserved and self.draining:
+            Counters.bump(self.counters.deferrals, "draining")
+            return
+        for _ in range(unserved):
             if self.stopping or not self.start():
                 break
 
@@ -931,7 +987,11 @@ class Controller:
         lines = []
         samples: dict[str, list[tuple[str, float]]] = {
             "engsys_vm_generated_timestamp_seconds": [("", now)],
-            "engsys_vm_running": [("", len(self.slots))],
+            "engsys_vm_running": [("", sum(1 for slot in self.slots.values() if not slot.stopped))],
+            "engsys_vm_busy": [
+                ("", sum(1 for slot in self.slots.values() if slot.assigned and not slot.stopped))
+            ],
+            "engsys_vm_draining": [("", int(self.draining))],
             "engsys_vm_demand": [("", self.demand)],
             "engsys_vm_oldest_demand_timestamp_seconds": (
                 [("", self.oldest)] if self.oldest is not None else []
@@ -947,6 +1007,10 @@ class Controller:
             "engsys_vm_teardowns_total": [
                 (f'{{reason="{key}"}}', value)
                 for key, value in sorted(self.counters.teardowns.items())
+            ],
+            "engsys_vm_deaths_total": [
+                (f'{{result="{key}"}}', value)
+                for key, value in sorted(self.counters.deaths.items())
             ],
             "engsys_vm_poll_errors_total": [("", self.counters.poll_errors)],
         }
@@ -1005,11 +1069,14 @@ def run(
     controller = Controller(
         settings, client(settings), launcher, state=STATE, limits=LIMITS, clock=clock
     )
-    reload = sleeping = False
+    reload = sleeping = announced = False
 
     def request_reload(*_: object) -> None:
         nonlocal reload
         reload = True
+
+    def request_drain(*_: object) -> None:
+        controller.draining = True
 
     def request_stop(*_: object) -> None:
         nonlocal sleeping
@@ -1020,12 +1087,21 @@ def run(
             raise Stopping
 
     signal.signal(signal.SIGHUP, request_reload)
+    signal.signal(signal.SIGUSR1, request_drain)
     signal.signal(signal.SIGTERM, request_stop)
     try:
         while not controller.stopping and (passes is None or passes > 0):
             if reload:
                 reload = False
+                # A reload also ends a drain, so an abandoned restart cannot idle the pool.
+                if controller.draining:
+                    controller.draining = False
+                    controller.log("Drain ended: starting VMs again.")
                 reload_settings(controller, settings_path, total, client)
+            if controller.draining != announced:
+                announced = controller.draining
+                if announced:
+                    controller.log("Draining: no new VMs; idle VMs stop and jobs finish.")
             now = clock()
             try:
                 controller.tick(now)

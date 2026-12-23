@@ -116,7 +116,9 @@ def test_zipapp_bundles_the_modules_and_runs_under_isolated_mode(tmp_path):
 
 
 def test_udev_rule_and_units():
-    assert installer.udev_rule("engsys-vm") == 'KERNEL=="kvm", GROUP="engsys-vm", MODE="0660"\n'
+    assert installer.udev_rule("engsys-vm") == (
+        'KERNEL=="kvm", GROUP="engsys-vm", MODE="0660", TAG-="uaccess"\n'
+    )
     network = installer.network_unit()
     pyz = "/usr/local/lib/engsys/vm/engsys-vm.pyz"
     for line in (
@@ -178,6 +180,11 @@ def test_check_tools_refuses_a_host_without_kvm_or_qemu(tmp_path, monkeypatch):
     with pytest.raises(installer.InstallError, match="qemu-img is missing"):
         installer.check_tools((tmp_path / "kvm",))
     image.write_text("")
+    setfacl = tmp_path / "setfacl"
+    monkeypatch.setattr(installer, "SETFACL", str(setfacl))
+    with pytest.raises(installer.InstallError, match="setfacl is missing: install acl"):
+        installer.check_tools((tmp_path / "kvm",))
+    setfacl.write_text("")
     installer.check_tools((tmp_path / "kvm",))
 
 
@@ -202,11 +209,20 @@ def device(mode, gid):
     return SimpleNamespace(stat=lambda: SimpleNamespace(st_mode=0o20000 | mode, st_gid=gid))
 
 
+def test_attributes_lists_the_extended_attributes(monkeypatch):
+    monkeypatch.setattr(installer.os, "listxattr", lambda path: [str(path)], raising=False)
+    assert installer.attributes(Path("/dev/kvm")) == ["/dev/kvm"]
+
+
 def test_verify_kvm_requires_the_group_rule_to_apply():
-    installer.verify_kvm(990, device(0o660, 990))
+    plain = lambda path: ["security.selinux"]  # noqa: E731
+    installer.verify_kvm(990, device(0o660, 990), plain)
     for bad in (device(0o660, 36), device(0o666, 990), device(0o600, 990), device(0o640, 990)):
         with pytest.raises(installer.InstallError, match="did not take"):
-            installer.verify_kvm(990, bad)
+            installer.verify_kvm(990, bad, plain)
+    # A console user's access list would let someone outside the group open the device.
+    with pytest.raises(installer.InstallError, match="still has an access control list"):
+        installer.verify_kvm(990, device(0o660, 990), lambda path: [installer.ACL])
 
 
 @pytest.fixture
@@ -478,7 +494,7 @@ def test_install_publishes_files_and_starts_the_controller(host):
     assert set(host.published) == {
         "/usr/local/lib/engsys/vm/engsys-vm.pyz",
         "/etc/engsys/vm/settings.env",
-        "/etc/udev/rules.d/60-engsys-vm-kvm.rules",
+        "/etc/udev/rules.d/71-engsys-vm-kvm.rules",
         "/etc/systemd/system/engsys-vm-network.service",
         "/etc/systemd/system/engsys-vm.service",
     }
@@ -496,6 +512,7 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/usr/local/lib/engsys/vm"),
         ("install", "-d", "-m", "0750", "-o", "root", "-g", "engsys-vm", str(host.image.parent)),
         ("slots stopped",),
+        ("rm", "-f", "--", "/etc/udev/rules.d/60-engsys-vm-kvm.rules"),
         (
             "journal",
             "engsys-vm",
@@ -503,6 +520,7 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ),
         ("udevadm", "control", "--reload"),
         ("udevadm", "trigger", "--sysname-match=kvm", "--settle"),
+        ("/usr/bin/setfacl", "--remove-all", "--", "/dev/kvm"),
         ("systemctl", "daemon-reload"),
         ("systemctl", "enable", "--now", "engsys-vm-network.service"),
         ("systemctl", "reload", "engsys-vm-network.service"),
@@ -541,15 +559,84 @@ def test_install_refuses_restart_only_changes_while_vms_may_run(host):
     assert ("identities", (3,)) not in host.commands
 
 
-def test_install_restart_stops_the_controller_before_publishing(host):
+def test_install_restart_drains_then_stops_the_controller_before_publishing(host, monkeypatch):
     host.active = True
     host.previous = installer.vm_settings(host.values) | {"ENGSYS_VM_SUBNET": "10.9.0.0/24"}
+    monkeypatch.setattr(installer, "drain", lambda limit: host.commands.append(("drain", limit)))
     installer.install(host.values, apply=True, source=SOURCE, restart=True)
     stop = host.commands.index(("systemctl", "stop", "engsys-vm.service"))
+    # Allow a VM's whole lifetime, 360 minutes by default, and a margin.
+    assert host.commands[stop - 1] == ("drain", 360 * 60 + 150)
     assert host.commands[stop + 1] == ("slots stopped",)
     first = next(i for i, call in enumerate(host.commands) if call[0] == "publish")
     assert stop < first
     assert host.commands[-1] == ("systemctl", "start", "engsys-vm.service")
+
+
+def test_install_restart_now_skips_the_drain(host, monkeypatch):
+    host.active = True
+    monkeypatch.setattr(installer, "drain", lambda limit: host.commands.append(("drain",)))
+    installer.install(host.values, apply=True, source=SOURCE, restart=True, now=True)
+    assert ("drain",) not in host.commands
+    assert ("systemctl", "stop", "engsys-vm.service") in host.commands
+
+
+def test_drain_signals_the_controller_and_waits_for_running_vms(monkeypatch, capsys):
+    calls = []
+    listings = ["engsys-vm-slot0.service loaded active running x\n", ""]
+
+    def command(*args, **kw):
+        calls.append(args)
+        return listings.pop(0) if args[1] == "list-units" else ""
+
+    monkeypatch.setattr(installer, "command", command)
+    sleeps = []
+    installer.drain(100, sleep=sleeps.append, clock=lambda: 0)
+    assert calls[0] == (
+        "systemctl",
+        "kill",
+        "--kill-whom=main",
+        "--signal=SIGUSR1",
+        "engsys-vm.service",
+    )
+    assert sleeps == [installer.DRAIN_POLL_SEC]
+    assert "Draining: waiting for 1 VM job(s) to finish." in capsys.readouterr().out
+    assert ("systemctl", "reload", "engsys-vm.service") not in calls
+
+
+@pytest.mark.parametrize("stop", ["timeout", "interrupt"])
+def test_drain_resumes_the_pool_when_it_cannot_finish(monkeypatch, stop):
+    calls = []
+    busy = "engsys-vm-slot0.service loaded active running x\n"
+    monkeypatch.setattr(
+        installer,
+        "command",
+        lambda *args, **kw: calls.append(args) or (busy if args[1] == "list-units" else ""),
+    )
+    times = iter([0, 50, 101])
+
+    def sleep(seconds):
+        if stop == "interrupt":
+            raise KeyboardInterrupt
+
+    message = "after the drain limit" if stop == "timeout" else "Interrupted"
+    with pytest.raises(installer.InstallError, match=message) as caught:
+        installer.drain(100, sleep=sleep, clock=lambda: next(times))
+    assert "The pool takes jobs again; nothing was changed." in str(caught.value)
+    assert calls[-1] == ("systemctl", "reload", "engsys-vm.service")
+
+
+def test_installed_settings_reads_quietly_and_allows_a_first_install(monkeypatch):
+    seen = []
+    monkeypatch.setattr(installer, "command", lambda *a, **kw: seen.append(kw) or "A=1\nB=2\n")
+    assert installer.installed_settings() == {"A": "1", "B": "2"}
+    assert seen == [{"sudo": True, "capture": True, "quiet": True}]
+
+    def missing(*args, **kw):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(installer, "command", missing)
+    assert installer.installed_settings() == {}
 
 
 def test_install_requires_restart_when_the_running_settings_are_unknown(host):
@@ -592,13 +679,21 @@ def test_main_reports_failures(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         installer,
         "install",
-        lambda values, apply, source, restart: seen.append((apply, source, restart)),
+        lambda values, apply, source, restart, now: seen.append((apply, source, restart, now)),
     )
     assert installer.main(["--env-file", str(env), "--apply"]) == 0, capsys.readouterr().err
     assert installer.main(["--env-file", str(env), "--apply", "--restart"]) == 0
-    assert seen == [(True, SOURCE, False), (True, SOURCE, True)]
+    assert installer.main(["--env-file", str(env), "--apply", "--restart", "--now"]) == 0
+    assert seen == [
+        (True, SOURCE, False, False),
+        (True, SOURCE, True, False),
+        (True, SOURCE, True, True),
+    ]
+    with pytest.raises(SystemExit):
+        installer.main(["--env-file", str(env), "--apply", "--now"])
+    assert "--now applies only with --restart" in capsys.readouterr().err
 
-    def fail(values, apply, source, restart):
+    def fail(values, apply, source, restart, now):
         raise installer.InstallError("Set ENGSYS_VM_GROUP")
 
     monkeypatch.setattr(installer, "install", fail)
@@ -625,7 +720,12 @@ def test_installed_rules_reads_the_persistent_copy(monkeypatch):
     seen = []
     monkeypatch.setattr(installer, "command", lambda *a, **kw: seen.append((a, kw)) or "rules")
     assert installer.installed_rules() == "rules"
-    assert seen == [(("cat", "--", "/etc/engsys/vm/network.nft"), {"sudo": True, "capture": True})]
+    assert seen == [
+        (
+            ("cat", "--", "/etc/engsys/vm/network.nft"),
+            {"sudo": True, "capture": True, "quiet": True},
+        )
+    ]
 
     def missing(*args, **kw):
         raise subprocess.CalledProcessError(1, args)
