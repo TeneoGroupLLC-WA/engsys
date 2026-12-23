@@ -28,6 +28,8 @@ from .install_common import (
 )
 from .install_runner import RUNNER_SHA256, RUNNER_VERSION
 
+OS_RELEASE = Path("/etc/os-release")
+
 VIRT_CUSTOMIZE = "/usr/bin/virt-customize"
 BASE_GIB = vm_controller.MIN_DISK_GIB
 GUEST_UNIT = "engsys-vm-guest.service"
@@ -81,12 +83,35 @@ WantedBy=multi-user.target
 """
 
 
-def build_settings(values: dict[str, str]) -> tuple[str, str, tuple[str, ...], Path, str]:
+def host_release(path: Path = OS_RELEASE) -> tuple[str, str]:
+    """The host's Ubuntu version and codename, such as ("24.04", "noble")."""
+    fields = dict(
+        line.split("=", 1) for line in path.read_text("utf-8").splitlines() if "=" in line
+    )
+    version = fields.get("VERSION_ID", "").strip('"')
+    codename = fields.get("VERSION_CODENAME", "").strip('"')
+    if not version or not codename:
+        raise InstallError(f"{path} does not name the host's release.")
+    return version, codename
+
+
+def build_settings(
+    values: dict[str, str], release: tuple[str, str] | None = None
+) -> tuple[str, str, tuple[str, ...], Path, str]:
     """Read the build settings: cloud image URL and digest, extra packages, target, group."""
     url = values.get("ENGSYS_VM_BUILD_CLOUD_IMAGE_URL", "")
     digest = values.get("ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256", "")
     if not url.startswith("https://"):
         raise InstallError("Set ENGSYS_VM_BUILD_CLOUD_IMAGE_URL to the cloud image's HTTPS URL.")
+    # Guests run the host's Ubuntu release, so one release is patched and supported on both.
+    # Ubuntu names cloud images ubuntu-<version>-... in releases and <codename>-... in dailies.
+    version, codename = release or host_release()
+    name = url.rsplit("/", 1)[-1]
+    if not name.startswith((f"ubuntu-{version}-", f"{codename}-")):
+        raise InstallError(
+            f"ENGSYS_VM_BUILD_CLOUD_IMAGE_URL must be an Ubuntu {version} ({codename}) "
+            "cloud image, the host's release."
+        )
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise InstallError("Set ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256 to its SHA-256 digest.")
     extra = tuple(values.get("ENGSYS_VM_BUILD_PACKAGES", "").replace(",", " ").split())
@@ -107,10 +132,11 @@ def customize(stage: Path, packages: tuple[str, ...]) -> list[str]:
     runner = "/opt/actions-runner"
     return [
         VIRT_CUSTOMIZE,
-        "--add",
-        str(stage / "work.qcow2"),
+        # virt-customize applies --format only to disks added after it.
         "--format",
         "qcow2",
+        "--add",
+        str(stage / "work.qcow2"),
         "--run-command",
         "growpart /dev/sda 1 && resize2fs /dev/sda1",
         "--update",
