@@ -932,24 +932,34 @@ def test_teardown_frees_the_slot_while_github_keeps_the_runner(make):
     assert vm.load_orphans(controller.state) == {}
 
 
-def test_reconcile_drops_an_orphan_from_another_organization(make):
+def test_orphans_of_another_organization_or_a_live_slot_wait(make):
     controller, github, launcher, logs = make()
-    controller.orphans = {9: "old-org"}
+    running(controller, launcher, 0, 7)
+    controller.orphans = {9: "old-org", 7: controller.settings.organization.upper()}
     controller.reconcile()
-    assert github.removed == [] and controller.orphans == {}
-    assert "Runner 9 belongs to old-org; remove it there by hand." in logs
-    assert vm.load_orphans(controller.state) == {}
+    # Kept for when the pool serves that organization again; a live runner is never removed.
+    assert github.removed == [] and controller.orphans == {9: "old-org", 7: "EXAMPLE-ORG"}
 
 
-@pytest.mark.parametrize(
-    "orphans",
-    [["5"], {"x": "org"}, {"0": "org"}, {"5": 7}, {"5": "bad owner!"}],
-)
-def test_load_orphans_refuses_an_invalid_list(tmp_path, orphans):
+def test_orphans_are_retried_when_the_runner_listing_fails(make):
+    controller, github, launcher, logs = make()
+    controller.orphans = {5: controller.settings.organization}
+    github.fail = {"runners"}
+    with pytest.raises(vm.ApiError):
+        controller.reconcile()
+    assert github.removed == [5] and controller.orphans == {}
+
+
+def test_load_orphans_skips_bad_entries_and_refuses_a_bad_list(tmp_path):
     path = tmp_path / "state.json"
-    path.write_text(json.dumps({"slots": {}, "orphans": orphans}))
-    with pytest.raises(ValueError, match="invalid orphan list"):
-        vm.load_orphans(path)
+    path.write_text(
+        json.dumps({"orphans": {"5": "org", "x": "org", "0": "org", "6": 7, "8": "bad owner!"}})
+    )
+    assert vm.load_orphans(path) == {5: "org"}
+    for bad in (["5"], {"orphans": ["5"]}):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError, match="invalid orphan list"):
+            vm.load_orphans(path)
 
 
 def test_load_orphans_reads_a_missing_or_old_state_as_empty(tmp_path):
@@ -1027,6 +1037,36 @@ def test_draining_starts_no_vm_and_leaves_running_ones(make):
     # With the drain over, only the pool's own limit holds the start back.
     assert "Drain ended: starting VMs again." in logs
     assert controller.counters.deferrals == {"draining": 2, "limit": 1}
+
+
+def test_a_stale_drain_request_is_ignored(make):
+    controller, github, launcher, logs = make()
+    controller.drain.write_text("tok")
+    old = START - controller.settings.lifetime_sec - vm.DRAIN_STALE_SEC - 1
+    os.utime(controller.drain, (old, old))
+    assert controller.drain_requested() is False
+    assert controller.drain_requested() is False
+    assert logs.count(f"Ignored a stale drain request; remove {controller.drain}.") == 1
+    os.utime(controller.drain, (START, START))
+    assert controller.drain_requested() is True and controller.drain_token == "tok"
+
+
+def test_acknowledge_writes_the_token_only_while_draining(make, tmp_path):
+    controller, github, launcher, logs = make()
+    ack = tmp_path / "ack"
+    controller.drain.write_text("tok\n")
+    controller.drain_requested()
+    vm.acknowledge(controller, ack)
+    assert ack.read_text() == "tok"
+    controller.drain.unlink()
+    controller.drain_requested()
+    vm.acknowledge(controller, ack)
+    assert not ack.exists()
+    vm.acknowledge(controller, tmp_path / "missing" / "ack")
+    controller.drain.write_text("tok")
+    controller.drain_requested()
+    vm.acknowledge(controller, tmp_path / "missing" / "ack")
+    assert logs[-1].startswith("The drain was not confirmed:")
 
 
 def test_a_drain_that_begins_during_registration_cancels_the_boot(make):
@@ -1331,6 +1371,7 @@ def loop(tmp_path, monkeypatch):
     monkeypatch.setattr(vm, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(vm, "LIMITS", tmp_path / "limits.json")
     monkeypatch.setattr(vm, "DRAIN", tmp_path / "drain")
+    monkeypatch.setattr(vm, "DRAIN_ACK", tmp_path / "drain.ack")
     clients = []
 
     def client(settings):
@@ -1380,11 +1421,14 @@ def test_run_polls_publishes_metrics_and_reloads(loop):
 
 def test_run_reports_the_drain_in_its_metrics(loop):
     seen = []
+    acks = []
 
     def sleep(seconds):
         seen.append("engsys_vm_draining 1" in (loop.tmp / "out.prom").read_text().splitlines())
+        ack = loop.tmp / "drain.ack"
+        acks.append(ack.read_text() if ack.exists() else None)
         if len(seen) == 1:
-            (loop.tmp / "drain").touch()
+            (loop.tmp / "drain").write_text("tok")
         if len(seen) == 2:
             # A reload does not end a drain the installer owns.
             loop.handlers[signal.SIGHUP]()
@@ -1393,6 +1437,7 @@ def test_run_reports_the_drain_in_its_metrics(loop):
 
     loop.go(sleep, passes=4)
     assert seen == [False, True, True, False]
+    assert acks == [None, "tok", "tok", None]
     assert signal.SIGUSR1 not in loop.handlers
 
 

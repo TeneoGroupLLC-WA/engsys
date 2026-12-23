@@ -305,6 +305,11 @@ def make(tmp_path):
         owners = {}
         readable = {}
         shell = Shell(replies or {})
+        kvm = []
+
+        def device_check(settings):
+            if kvm:
+                raise ValueError(kvm[0])
 
         def create(args):
             vl.Path(args[-2]).write_bytes(b"overlay")
@@ -330,9 +335,11 @@ def make(tmp_path):
                 accounts.get(uid)
                 or pwd.struct_passwd((slots(uid).pw_name, "x", uid, 990, "", "/", "/bin/false"))
             ),
+            device_check=device_check,
         )
         return SimpleNamespace(
             launcher=launcher,
+            kvm=kvm,
             shell=shell,
             chowned=chowned,
             owners=owners,
@@ -452,6 +459,14 @@ def test_start_replaces_an_old_slot_directory(make):
 def test_start_refuses_when_the_network_drifted(make):
     env = make(problems=["IPv4 forwarding is off.", "Tables changed."])
     with pytest.raises(net.NetworkError, match="drifted: IPv4 forwarding is off. Tables changed."):
+        env.launcher.start(0, "n", "c", 4096, 30, env.image)
+    assert env.shell.calls == []
+
+
+def test_start_refuses_when_kvm_is_open_to_others(make):
+    env = make()
+    env.kvm.append("/dev/kvm has an access control list.")
+    with pytest.raises(OSError, match="/dev/kvm has an access control list"):
         env.launcher.start(0, "n", "c", 4096, 30, env.image)
     assert env.shell.calls == []
 

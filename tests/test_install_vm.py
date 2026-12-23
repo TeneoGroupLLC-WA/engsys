@@ -1,4 +1,5 @@
 import grp
+import json
 import pwd
 import subprocess
 import sys
@@ -234,17 +235,26 @@ def test_kvm_tags_reads_the_current_udev_tags(monkeypatch):
     assert installer.kvm_tags() == ""
 
 
-def test_check_direct_io_probes_and_cleans_up(monkeypatch, tmp_path):
+def test_check_direct_io_probes_in_its_own_directory(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(installer, "command", lambda *a, **kw: calls.append((a, kw)) or "")
+
+    def command(*args, **kw):
+        calls.append((args, kw))
+        return f"{tmp_path}/engsys-io.abc123\n" if args[0] == "mktemp" else ""
+
+    monkeypatch.setattr(installer, "command", command)
     installer.check_direct_io(tmp_path)
-    probe = str(tmp_path / ".engsys-direct-io-check")
+    scratch = f"{tmp_path}/engsys-io.abc123"
     assert calls == [
+        (
+            ("mktemp", "-d", f"--tmpdir={tmp_path}", "engsys-io.XXXXXX"),
+            {"sudo": True, "capture": True},
+        ),
         (
             (
                 "dd",
                 "if=/dev/zero",
-                f"of={probe}",
+                f"of={scratch}/probe",
                 "bs=4096",
                 "count=1",
                 "oflag=direct",
@@ -252,7 +262,7 @@ def test_check_direct_io_probes_and_cleans_up(monkeypatch, tmp_path):
             ),
             {"sudo": True, "quiet": True},
         ),
-        (("rm", "-f", "--", probe), {"sudo": True}),
+        (("rm", "-rf", "--", scratch), {"sudo": True}),
     ]
 
 
@@ -263,12 +273,12 @@ def test_check_direct_io_refuses_a_file_system_without_it(monkeypatch, tmp_path)
         calls.append(args[0])
         if args[0] == "dd":
             raise subprocess.CalledProcessError(1, args)
-        return ""
+        return "/x/engsys-io.1\n"
 
     monkeypatch.setattr(installer, "command", command)
     with pytest.raises(installer.InstallError, match="does not support direct I/O"):
         installer.check_direct_io(tmp_path)
-    assert calls == ["dd", "rm"]
+    assert calls == ["mktemp", "dd", "rm"]
 
 
 @pytest.fixture
@@ -492,6 +502,9 @@ def host(monkeypatch, tmp_path, commands):
     )
     monkeypatch.setattr(installer, "check_tools", lambda: None)
     monkeypatch.setattr(
+        installer, "check_direct_io", lambda place: commands.append(("direct io", str(place)))
+    )
+    monkeypatch.setattr(
         installer,
         "publish_journal",
         lambda namespace, retention, stage: commands.append(("journal", namespace, retention)),
@@ -557,16 +570,7 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/usr/local/lib/engsys"),
         ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/usr/local/lib/engsys/vm"),
         ("install", "-d", "-m", "0750", "-o", "root", "-g", "engsys-vm", str(host.image.parent)),
-        (
-            "dd",
-            "if=/dev/zero",
-            f"of={host.image.parent}/.engsys-direct-io-check",
-            "bs=4096",
-            "count=1",
-            "oflag=direct",
-            "status=none",
-        ),
-        ("rm", "-f", "--", f"{host.image.parent}/.engsys-direct-io-check"),
+        ("direct io", str(host.image.parent)),
         ("slots stopped",),
         ("rm", "-f", "--", "/etc/udev/rules.d/60-engsys-vm-kvm.rules"),
         (
@@ -581,6 +585,7 @@ def test_install_publishes_files_and_starts_the_controller(host):
         ("systemctl", "enable", "--now", "engsys-vm-network.service"),
         ("systemctl", "reload", "engsys-vm-network.service"),
         ("systemctl", "enable", "engsys-vm.service"),
+        ("rm", "-f", "--", "/run/engsys-vm-drain"),
         ("systemctl", "start", "engsys-vm.service"),
     ]
 
@@ -588,7 +593,9 @@ def test_install_publishes_files_and_starts_the_controller(host):
 def test_install_leaves_an_existing_image_directory_alone(host):
     host.image.parent.mkdir()
     installer.install(host.values, apply=True, source=SOURCE)
-    assert not [call for call in host.commands if str(host.image.parent) in call]
+    assert not [
+        call for call in host.commands if str(host.image.parent) in call and call[0] != "direct io"
+    ]
 
 
 def test_install_reloads_a_running_controller_when_nothing_needs_a_restart(host, capsys):
@@ -619,14 +626,16 @@ def test_install_restart_drains_then_stops_the_controller_before_publishing(host
     host.active = True
     host.previous = installer.vm_settings(host.values) | {"ENGSYS_VM_SUBNET": "10.9.0.0/24"}
     host.previous["ENGSYS_VM_MAX_LIFETIME_MIN"] = "600"
+    host.previous["ENGSYS_VM_POLL_SEC"] = "60"
+    monkeypatch.setattr(installer, "slot_lifetimes", lambda: [700 * 60])
     monkeypatch.setattr(
-        installer, "drain", lambda limit, metrics: host.commands.append(("drain", limit, metrics))
+        installer, "drain", lambda limit, ack: host.commands.append(("drain", limit, ack))
     )
     installer.install(host.values, apply=True, source=SOURCE, restart=True)
     stop = host.commands.index(("systemctl", "stop", "engsys-vm.service"))
-    # Running VMs keep the longer old lifetime, so allow it and a margin.
-    metrics = Path(VALUES["ENGSYS_METRICS_TEXTFILE_DIR"]) / "engsys-vm.prom"
-    assert host.commands[stop - 1] == ("drain", 600 * 60 + 150, metrics)
+    # A running VM keeps the lifetime it started with, so allow the longest and a margin, and
+    # give a slow-polling controller three passes to confirm.
+    assert host.commands[stop - 1] == ("drain", 700 * 60 + 150, 180)
     # The new controller starts with the pool open.
     assert host.commands[stop + 1] == ("rm", "-f", "--", "/run/engsys-vm-drain")
     assert host.commands[stop + 2] == ("slots stopped",)
@@ -644,21 +653,24 @@ def test_install_restart_now_skips_the_drain(host, monkeypatch):
 
 
 BUSY = "engsys-vm-slot0.service loaded active running x\n"
-DRAIN_FILE = ("touch", "--", "/run/engsys-vm-drain")
+TOKEN = "t0ken"
+REQUEST = ("tee", "--", "/run/engsys-vm-drain")
 END_DRAIN = ("rm", "-f", "--", "/run/engsys-vm-drain")
 
 
-def confirm(metrics, on=True):
-    metrics.write_text(f"engsys_vm_running 1\nengsys_vm_draining {int(on)}\n")
+@pytest.fixture
+def ack(monkeypatch, tmp_path):
+    path = tmp_path / "drain.ack"
+    monkeypatch.setattr(installer.vm_controller, "DRAIN_ACK", path)
+    return path
 
 
-def test_drain_waits_for_confirmation_then_for_running_vms(monkeypatch, capsys, tmp_path):
-    metrics = tmp_path / "engsys-vm.prom"
+def test_drain_waits_for_confirmation_then_for_running_vms(monkeypatch, capsys, ack):
     calls = []
     listings = [BUSY, ""]
 
     def command(*args, **kw):
-        calls.append(args)
+        calls.append((args, kw.get("stdin")))
         return listings.pop(0) if args[1] == "list-units" else ""
 
     monkeypatch.setattr(installer, "command", command)
@@ -666,47 +678,60 @@ def test_drain_waits_for_confirmation_then_for_running_vms(monkeypatch, capsys, 
 
     def sleep(seconds):
         sleeps.append(seconds)
-        confirm(metrics)
+        # A confirmation of an earlier request does not count.
+        ack.write_text(TOKEN if len(sleeps) > 1 else "old")
 
-    installer.drain(100, metrics, sleep=sleep, clock=lambda: 0)
-    assert calls[0] == DRAIN_FILE and END_DRAIN not in calls
-    # One wait for the confirmation, one for the running VM.
-    assert sleeps == [installer.DRAIN_POLL_SEC] * 2
+    installer.drain(100, 60, sleep=sleep, clock=lambda: 0, token=TOKEN)
+    assert calls[0] == (REQUEST, TOKEN)
+    assert (END_DRAIN, None) not in calls
+    # Two waits for the confirmation, one for the running VM.
+    assert sleeps == [installer.DRAIN_POLL_SEC] * 3
     assert "Draining: waiting for 1 VM job(s) to finish." in capsys.readouterr().out
 
 
-def test_drain_refuses_a_controller_that_cannot_drain(monkeypatch, tmp_path):
+def test_drain_makes_a_fresh_token(monkeypatch, ack):
+    tokens = []
+
+    def command(*args, **kw):
+        if args[0] == "tee":
+            tokens.append(kw["stdin"])
+            ack.write_text(kw["stdin"])
+        return ""
+
+    monkeypatch.setattr(installer, "command", command)
+    installer.drain(100, 60, sleep=lambda s: None, clock=lambda: 0)
+    installer.drain(100, 60, sleep=lambda s: None, clock=lambda: 0)
+    assert len(tokens) == 2 and tokens[0] != tokens[1] and len(tokens[0]) == 32
+
+
+def test_drain_refuses_a_controller_that_cannot_drain(monkeypatch, ack):
     calls = []
     monkeypatch.setattr(installer, "command", lambda *a, **kw: calls.append(a) or "")
-    times = iter([0, 0, 0, 60, installer.DRAIN_ACK_SEC])
+    times = iter([0, 0, 0, 30, 60])
     with pytest.raises(installer.InstallError, match="predates draining") as caught:
-        installer.drain(
-            1000, tmp_path / "missing.prom", sleep=lambda s: None, clock=lambda: next(times)
-        )
+        installer.drain(1000, 60, sleep=lambda s: None, clock=lambda: next(times), token=TOKEN)
     assert "--restart --now" in str(caught.value)
-    assert calls == [DRAIN_FILE, END_DRAIN]
+    assert calls == [REQUEST, END_DRAIN]
 
 
-def test_drain_refuses_when_the_drain_ended_early(monkeypatch, tmp_path):
-    metrics = tmp_path / "engsys-vm.prom"
-    confirm(metrics)
+def test_drain_refuses_when_the_drain_ended_early(monkeypatch, ack):
+    ack.write_text(TOKEN)
     calls = []
 
     def command(*args, **kw):
         calls.append(args)
         if args[1] == "list-units":
-            confirm(metrics, on=False)
+            ack.unlink()
         return ""
 
     monkeypatch.setattr(installer, "command", command)
     with pytest.raises(installer.InstallError, match="The drain ended before the restart"):
-        installer.drain(100, metrics, sleep=lambda s: None, clock=lambda: 0)
+        installer.drain(100, 60, sleep=lambda s: None, clock=lambda: 0, token=TOKEN)
     assert calls[-1] == END_DRAIN
 
 
-def test_drain_resumes_the_pool_when_listing_fails(monkeypatch, tmp_path):
-    metrics = tmp_path / "engsys-vm.prom"
-    confirm(metrics)
+def test_drain_resumes_the_pool_when_listing_fails(monkeypatch, ack):
+    ack.write_text(TOKEN)
     calls = []
 
     def command(*args, **kw):
@@ -717,25 +742,24 @@ def test_drain_resumes_the_pool_when_listing_fails(monkeypatch, tmp_path):
 
     monkeypatch.setattr(installer, "command", command)
     with pytest.raises(installer.InstallError, match="The pool takes jobs again"):
-        installer.drain(100, metrics, sleep=lambda s: None, clock=lambda: 0)
+        installer.drain(100, 60, sleep=lambda s: None, clock=lambda: 0, token=TOKEN)
     assert calls[-1] == END_DRAIN
 
 
-def test_drain_reports_when_it_cannot_resume_the_pool(monkeypatch, tmp_path):
+def test_drain_reports_when_it_cannot_resume_the_pool(monkeypatch, ack):
     def command(*args, **kw):
-        if args[0] in ("touch", "rm"):
+        if args[0] in ("tee", "rm"):
             raise subprocess.CalledProcessError(1, args)
         return ""
 
     monkeypatch.setattr(installer, "command", command)
     with pytest.raises(installer.InstallError, match="run sudo rm -f /run/engsys-vm-drain"):
-        installer.drain(100, tmp_path / "m.prom", sleep=lambda s: None, clock=lambda: 0)
+        installer.drain(100, 60, sleep=lambda s: None, clock=lambda: 0)
 
 
 @pytest.mark.parametrize("stop", ["timeout", "interrupt"])
-def test_drain_resumes_the_pool_when_it_cannot_finish(monkeypatch, stop, tmp_path):
-    metrics = tmp_path / "engsys-vm.prom"
-    confirm(metrics)
+def test_drain_resumes_the_pool_when_it_cannot_finish(monkeypatch, stop, ack):
+    ack.write_text(TOKEN)
     calls = []
     monkeypatch.setattr(
         installer,
@@ -750,18 +774,24 @@ def test_drain_resumes_the_pool_when_it_cannot_finish(monkeypatch, stop, tmp_pat
 
     message = "after the drain limit" if stop == "timeout" else "Interrupted"
     with pytest.raises(installer.InstallError, match=message) as caught:
-        installer.drain(100, metrics, sleep=sleep, clock=lambda: next(times))
+        installer.drain(100, 60, sleep=sleep, clock=lambda: next(times), token=TOKEN)
     assert "The pool takes jobs again; nothing was changed." in str(caught.value)
     assert calls[-1] == END_DRAIN
 
 
-def test_draining_reads_the_confirmation(tmp_path):
-    metrics = tmp_path / "engsys-vm.prom"
-    assert installer.draining(metrics) is False
-    metrics.write_text("# HELP engsys_vm_draining 1 while draining.\nengsys_vm_draining 0\n")
-    assert installer.draining(metrics) is False
-    confirm(metrics)
-    assert installer.draining(metrics) is True
+def test_slot_lifetimes_reads_the_controller_state(monkeypatch):
+    state = json.dumps({"slots": {"0": {"lifetime_sec": 900}, "3": {"lifetime_sec": 60}}})
+    monkeypatch.setattr(installer, "command", lambda *a, **kw: state)
+    assert installer.slot_lifetimes() == [900, 60]
+    for broken in ("not json", "[]", '{"slots": {"0": {}}}'):
+        monkeypatch.setattr(installer, "command", lambda *a, broken=broken, **kw: broken)
+        assert installer.slot_lifetimes() == []
+
+    def missing(*args, **kw):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(installer, "command", missing)
+    assert installer.slot_lifetimes() == []
 
 
 def test_installed_settings_reads_quietly_and_allows_a_first_install(monkeypatch):

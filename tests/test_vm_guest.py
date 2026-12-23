@@ -181,6 +181,16 @@ def test_memory_watch_reports_the_lowest_available_memory(tmp_path):
     assert not watch.thread.is_alive()
 
 
+def test_memory_watch_leaves_out_totals_without_a_start_reading(tmp_path):
+    proc = make_proc(tmp_path, 4_096_000)
+    (proc / "vmstat").write_text("nr_free_pages 1\n")
+    (proc / "pressure" / "memory").write_text("some broken\n")
+    watch = guest.MemoryWatch(proc, interval=3600)
+    watch.start()
+    make_proc(tmp_path, 4_096_000, stalled_us=9_000_000, kills=3)
+    assert watch.report() == "Guest memory: lowest available 4000 MiB of 7812 MiB."
+
+
 def test_memory_watch_samples_in_the_background(tmp_path):
     proc = make_proc(tmp_path, 4_096_000)
     watch = guest.MemoryWatch(proc, interval=0.01)

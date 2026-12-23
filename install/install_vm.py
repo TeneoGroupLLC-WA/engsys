@@ -10,9 +10,11 @@ from __future__ import annotations
 import argparse
 import grp
 import io
+import json
 import os
 import pwd
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -165,36 +167,47 @@ def check_key(path: str) -> None:
     command("test", "-f", resolved, "-a", "-s", resolved, sudo=True)
 
 
-def draining(metrics: Path) -> bool:
-    """Whether the controller reports that it has seen the drain request."""
+def confirmed(token: str) -> bool:
+    """Whether the controller has confirmed this drain request after a whole pass."""
     try:
-        text = metrics.read_text(encoding="utf-8")
+        return vm_controller.DRAIN_ACK.read_text(encoding="ascii").strip() == token
     except OSError:
         return False
-    return "engsys_vm_draining 1" in text.splitlines()
 
 
 def end_drain() -> None:
     command("rm", "-f", "--", str(vm_controller.DRAIN), sudo=True)
 
 
+def slot_lifetimes() -> list[int]:
+    """The lifetime caps running VMs started with, from the controller's state."""
+    try:
+        text = command("cat", "--", str(vm_controller.STATE), sudo=True, capture=True, quiet=True)
+        slots = json.loads(text).get("slots", {})
+        return [int(record["lifetime_sec"]) for record in slots.values()]
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
 def drain(
     limit_sec: float,
-    metrics: Path,
+    ack_sec: float,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    token: str | None = None,
 ) -> None:
     """Have the controller start no VM, then wait for its running VMs to end.
 
-    The controller confirms the request in its metrics after a full pass, so no start is in
-    flight once the confirmation appears. An interrupted, refused, or timed-out drain resumes
-    the pool before the installer stops.
+    The request carries a fresh token. The controller writes it back after a whole pass that
+    honored the request, so no start is in flight once it appears. An interrupted, refused, or
+    timed-out drain resumes the pool before the installer stops.
     """
+    token = token or secrets.token_hex(16)
     deadline = clock() + limit_sec
-    acknowledged = clock() + DRAIN_ACK_SEC
+    acknowledged = clock() + ack_sec
     try:
-        command("touch", "--", str(vm_controller.DRAIN), sudo=True)
-        while not draining(metrics):
+        command("tee", "--", str(vm_controller.DRAIN), stdin=token, sudo=True, capture=True)
+        while not confirmed(token):
             if clock() >= acknowledged:
                 raise InstallError(
                     "The running controller did not confirm the drain, so it predates draining. "
@@ -206,7 +219,7 @@ def drain(
                 raise InstallError(f"VMs still run after the drain limit: {', '.join(units)}.")
             print(f"Draining: waiting for {len(units)} VM job(s) to finish.", flush=True)
             sleep(DRAIN_POLL_SEC)
-        if not draining(metrics):
+        if not confirmed(token):
             raise InstallError("The drain ended before the restart.")
     except (Exception, KeyboardInterrupt) as error:
         # Whatever stopped the wait, end the drain so the pool takes jobs again.
@@ -399,12 +412,15 @@ def kvm_tags() -> str:
 
 def check_direct_io(folder: Path) -> None:
     """QEMU opens VM disks with direct I/O, which some file systems such as tmpfs refuse."""
-    probe = folder / ".engsys-direct-io-check"
+    # A fresh directory of its own, so the probe cannot overwrite an existing file.
+    scratch = command(
+        "mktemp", "-d", f"--tmpdir={folder}", "engsys-io.XXXXXX", sudo=True, capture=True
+    ).strip()
     try:
         command(
             "dd",
             "if=/dev/zero",
-            f"of={probe}",
+            f"of={scratch}/probe",
             "bs=4096",
             "count=1",
             "oflag=direct",
@@ -417,7 +433,7 @@ def check_direct_io(folder: Path) -> None:
             f"{folder} does not support direct I/O. Keep the VM image on ext4 or XFS."
         ) from None
     finally:
-        command("rm", "-f", "--", str(probe), sudo=True)
+        command("rm", "-rf", "--", scratch, sudo=True)
 
 
 def check_kvm_owner(group: str, device: Path = vm_launcher.KVM) -> None:
@@ -587,7 +603,9 @@ def install(
     # Set the owner and mode only on a directory this installer creates.
     if not image.parent.exists():
         directory(image.parent, group=group, mode="0750")
-    check_direct_io(image.parent)
+    # QEMU also opens the backing image with direct I/O, wherever a symlink leads.
+    for place in dict.fromkeys((image.parent, image.resolve().parent)):
+        check_direct_io(place)
     with TemporaryDirectory(prefix="engsys-vm-") as folder:
         stage = Path(folder)
         staged = {
@@ -602,16 +620,23 @@ def install(
         if active and restart:
             if not now:
                 # Let running jobs finish first. Running VMs keep the lifetime they started
-                # with, so allow the longer of the two and a margin.
-                lifetimes = [vm_controller.parse(chosen).lifetime_sec]
+                # with, so allow the longest one and a margin.
+                lifetimes = [vm_controller.parse(chosen).lifetime_sec, *slot_lifetimes()]
+                polls = [vm_controller.parse(chosen).poll_sec]
                 with suppress(ValueError):
                     lifetimes.append(vm_controller.parse(previous).lifetime_sec)
-                metrics = Path(previous.get("ENGSYS_METRICS_TEXTFILE_DIR", str(exporter)))
-                drain(max(lifetimes) + 10 * DRAIN_POLL_SEC, metrics / "engsys-vm.prom")
-            # Stop the VMs before the network or the code changes under them.
-            command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
-            # The new controller starts with the pool open.
-            end_drain()
+                    polls.append(vm_controller.parse(previous).poll_sec)
+                # A pass can take a whole poll interval to see the request, and another to end.
+                drain(
+                    max(lifetimes) + 10 * DRAIN_POLL_SEC,
+                    max(DRAIN_ACK_SEC, 3 * max(polls)),
+                )
+            # Stop the VMs before the network or the code changes under them. Whether the stop
+            # works or not, a new controller must start with the pool open.
+            try:
+                command("systemctl", "stop", CONTROLLER_UNIT, sudo=True)
+            finally:
+                end_drain()
         if restart or not active:
             # A VM can outlive a controller that failed to stop it. Never change the network
             # under one.
@@ -633,6 +658,9 @@ def install(
     # Without restart-only changes, the network rules are the same and the reload keeps VMs.
     command("systemctl", "reload", NETWORK_UNIT, sudo=True)
     command("systemctl", "enable", CONTROLLER_UNIT, sudo=True)
+    if not active:
+        # A request an interrupted installer left behind would hold the new controller.
+        end_drain()
     if active and not restart:
         command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
         print(

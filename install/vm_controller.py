@@ -41,6 +41,11 @@ LIMITS = Path("/run/engsys-pressure/limits.json")
 # The installer creates this file to drain the pool before a restart. It lives under /run, so a
 # reboot never leaves the pool drained.
 DRAIN = Path("/run/engsys-vm-drain")
+# The controller writes the drain request's token here after a pass that saw it, so the
+# installer knows no start is in flight.
+DRAIN_ACK = Path("/run/engsys-vm-drain.ack")
+# A request older than a VM's lifetime and this margin was abandoned by its installer.
+DRAIN_STALE_SEC = 600
 PROC = Path("/proc")
 API = "https://api.github.com"
 POOL = "vm"
@@ -525,13 +530,18 @@ def load_orphans(path: Path) -> dict[int, str]:
     """Read the registrations whose deletion GitHub refused, by runner ID and organization."""
     if not path.exists():
         return {}
-    saved = json.loads(path.read_text(encoding="utf-8")).get("orphans", {})
-    if not isinstance(saved, dict) or not all(
-        re.fullmatch(r"[1-9][0-9]{0,18}", key) and isinstance(value, str) and OWNER.fullmatch(value)
-        for key, value in saved.items()
-    ):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    saved = data.get("orphans", {}) if isinstance(data, dict) else None
+    if not isinstance(saved, dict):
         raise ValueError("The VM state file has an invalid orphan list.")
-    return {int(key): value for key, value in saved.items()}
+    # Skip a bad entry rather than lose the others.
+    return {
+        int(key): value
+        for key, value in saved.items()
+        if re.fullmatch(r"[1-9][0-9]{0,18}", key)
+        and isinstance(value, str)
+        and OWNER.fullmatch(value)
+    }
 
 
 def load_state(path: Path) -> dict[int, Slot]:
@@ -679,7 +689,7 @@ class Controller:
             self.slots = {}
         try:
             self.orphans = load_orphans(state)
-        except (OSError, ValueError, AttributeError) as error:
+        except (OSError, ValueError) as error:
             log(f"Ignored an unusable orphan list: {error}")
             self.orphans = {}
         self.counters = Counters()
@@ -693,6 +703,7 @@ class Controller:
         # Draining starts no VM, so running and waiting VMs finish before a restart. Idle VMs
         # are not cut short: GitHub could assign one a job just as it is torn down.
         self.draining = False
+        self.drain_token = ""
         # Runners whose abnormal end is already reported, so a retried teardown counts it once.
         self.reported: set[str] = set()
 
@@ -703,7 +714,20 @@ class Controller:
 
     def drain_requested(self) -> bool:
         """Read the installer's drain request, and log when it begins or ends."""
-        requested = self.drain.exists()
+        try:
+            info = self.drain.stat()
+            token = self.drain.read_text(encoding="ascii").strip()
+        except (OSError, ValueError):
+            info, token = None, ""
+        requested = info is not None
+        if info is not None and self.clock() - info.st_mtime > (
+            self.settings.lifetime_sec + DRAIN_STALE_SEC
+        ):
+            # The installer that asked gave up long ago, so its request must not idle the pool.
+            if self.drain_token != "stale":
+                self.log(f"Ignored a stale drain request; remove {self.drain}.")
+            requested, token = False, "stale"
+        self.drain_token = token
         if requested != self.draining:
             self.draining = requested
             self.log(
@@ -939,6 +963,7 @@ class Controller:
         A registration without a record is removed only after the sweep has stopped every
         unrecorded VM, so no running VM loses its registration.
         """
+        self.retry_orphans()
         pending = {slot.name: index for index, slot in self.slots.items() if slot.runner is None}
         tracked = {slot.name for slot in self.slots.values()}
         remote = self.github.runners()
@@ -953,24 +978,28 @@ class Controller:
                     self.log(f"Stray runner registration {name} remains: {error}")
                 else:
                     self.log(f"Removed stray runner registration {name}.")
-        for runner, owner in sorted(self.orphans.items()):
-            if owner != self.settings.organization:
-                del self.orphans[runner]
-                changed = True
-                self.log(f"Runner {runner} belongs to {owner}; remove it there by hand.")
-                continue
-            try:
-                self.github.remove(runner)
-            except ApiError as error:
-                self.log(f"Runner {runner} remains registered: {error}")
-            else:
-                del self.orphans[runner]
-                changed = True
         if changed:
             self.save()
         for name, index in pending.items():
             if name not in remote.values():
                 self.teardown(index, "unregistered")
+
+    def retry_orphans(self) -> None:
+        """Retry removing registrations GitHub refused, by ID, apart from the runner listing.
+
+        A registration of another organization waits until the pool serves it again."""
+        live = {slot.runner for slot in self.slots.values()}
+        organization = self.settings.organization.lower()
+        for runner, owner in sorted(self.orphans.items()):
+            if owner.lower() != organization or runner in live:
+                continue
+            try:
+                self.github.remove(runner)
+            except ApiError as error:
+                self.log(f"Runner {runner} remains registered: {error}")
+                continue
+            del self.orphans[runner]
+            self.save()
 
     def probe(self) -> list[str]:
         try:
@@ -1117,6 +1146,17 @@ def reload_settings(
     controller.settings = fresh
 
 
+def acknowledge(controller: Controller, path: Path) -> None:
+    """Confirm a drain request by its token once a whole pass has honored it."""
+    try:
+        if controller.draining and controller.drain_token:
+            write_atomic(path, controller.drain_token, 0o644)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as error:
+        controller.log(f"The drain was not confirmed: {error}")
+
+
 def run(
     settings_path: Path,
     output: Path,
@@ -1170,6 +1210,7 @@ def run(
                 write_atomic(output, controller.metrics(now), 0o644)
             except OSError as error:
                 controller.log(f"Metrics were not written: {error}")
+            acknowledge(controller, DRAIN_ACK)
             if passes is not None:
                 passes -= 1
             # Mark the wait before checking the flag, so a stop request in between

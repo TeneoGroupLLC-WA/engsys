@@ -323,8 +323,10 @@ class QemuLauncher:
         storage: Callable[[Path], None] = check_storage,
         memberships: Callable[[str, int], list[int]] = os.getgrouplist,
         users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
+        device_check: Callable[[LaunchSettings], None] = check_kvm,
     ) -> None:
         self.settings = settings
+        self.device_check = device_check
         self.run = run
         self.proc = proc
         self.shared = shared
@@ -381,6 +383,11 @@ class QemuLauncher:
         problems = self.network_problems()
         if problems:
             raise NetworkError("The VM network has drifted: " + " ".join(problems))
+        # A udev change after the controller started could give the device back to others.
+        try:
+            self.device_check(self.settings)
+        except ValueError as error:
+            raise OSError(str(error)) from None
         # QEMU opens the resolved path, so check that path: no symlink on the way can lead
         # through a hidden tree or a directory the group cannot reach.
         if hidden(image) or not self.readable(image.resolve(), self.settings.gid):

@@ -189,10 +189,11 @@ class MemoryWatch:
         if self.lowest is not None:
             parts.append(f"lowest available {self.lowest} MiB of {self.total} MiB")
         now = self.counters()
-        if "stalled" in now:
-            parts.append(f"stalled on memory {now['stalled'] - self.base.get('stalled', 0):.1f} s")
-        if "oom" in now:
-            parts.append(f"OOM kills {int(now['oom'] - self.base.get('oom', 0))}")
+        # Without a reading at the start, a total would include the boot, so leave it out.
+        if "stalled" in now and "stalled" in self.base:
+            parts.append(f"stalled on memory {now['stalled'] - self.base['stalled']:.1f} s")
+        if "oom" in now and "oom" in self.base:
+            parts.append(f"OOM kills {int(now['oom'] - self.base['oom'])}")
         return "Guest memory: " + ("; ".join(parts) or "unavailable") + "."
 
 
