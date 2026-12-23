@@ -1,0 +1,617 @@
+import json
+import os
+import subprocess
+import tarfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from install import deploy
+
+VALUES = {
+    "ENGSYS_DEPLOY_REPOSITORY": "git@github.com:example-org/engsys.git",
+    "ENGSYS_DEPLOY_KEY_FILE": "/etc/engsys/deploy/github-deploy-key",
+}
+CONFIG = deploy.parse(VALUES)
+EXAMPLE = "a" * 40
+
+
+def test_parse_applies_defaults():
+    assert CONFIG == deploy.Config(
+        "git@github.com:example-org/engsys.git",
+        Path("/etc/engsys/deploy/github-deploy-key"),
+        "main",
+        "prod",
+        5,
+        None,
+    )
+    config = deploy.parse(
+        VALUES
+        | {
+            "ENGSYS_DEPLOY_SOURCE_BRANCH": "trunk",
+            "ENGSYS_DEPLOY_TARGET_BRANCH": "release",
+            "ENGSYS_DEPLOY_INTERVAL_MIN": "15",
+            "ENGSYS_METRICS_TEXTFILE_DIR": "/var/lib/node_exporter/textfile",
+        }
+    )
+    assert (config.source, config.target, config.interval_min) == ("trunk", "release", 15)
+    assert config.exporter == Path("/var/lib/node_exporter/textfile")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"ENGSYS_DEPLOY_REPOSITORY": "https://github.com/a/b.git"}, "ENGSYS_DEPLOY_REPOSITORY"),
+        ({"ENGSYS_DEPLOY_REPOSITORY": "git@github.com:a/b.git; x"}, "ENGSYS_DEPLOY_REPOSITORY"),
+        ({"ENGSYS_DEPLOY_KEY_FILE": "relative/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_KEY_FILE": "/etc/../root/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_KEY_FILE": "/home/ops/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_KEY_FILE": "/root/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_KEY_FILE": "/etc/key file"}, "ENGSYS_DEPLOY_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_SOURCE_BRANCH": "a/b"}, "two branch names"),
+        ({"ENGSYS_DEPLOY_TARGET_BRANCH": "-x"}, "two branch names"),
+        ({"ENGSYS_DEPLOY_TARGET_BRANCH": "main"}, "two branch names"),
+        ({"ENGSYS_DEPLOY_INTERVAL_MIN": "0"}, "ENGSYS_DEPLOY_INTERVAL_MIN"),
+        ({"ENGSYS_DEPLOY_INTERVAL_MIN": "100"}, "ENGSYS_DEPLOY_INTERVAL_MIN"),
+        ({"ENGSYS_METRICS_TEXTFILE_DIR": "relative"}, "ENGSYS_METRICS_TEXTFILE_DIR"),
+    ],
+)
+def test_parse_rejects_unsafe_values(change, message):
+    with pytest.raises(deploy.DeployError, match=message):
+        deploy.parse(VALUES | change)
+
+
+def test_state_round_trips_with_owner_only_mode(tmp_path):
+    path = tmp_path / "state.json"
+    assert deploy.load_state(path) == deploy.State()
+    state = deploy.State(EXAMPLE, "digest", None, None, 12.0, {"deployed": 2})
+    deploy.save_state(path, state)
+    assert deploy.load_state(path) == state
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert [entry.name for entry in tmp_path.iterdir()] == ["state.json"]
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        [],
+        {"deployed": None},
+        {**deploy.asdict(deploy.State()), "deployed": "HEAD"},
+        {**deploy.asdict(deploy.State()), "held": "b" * 39},
+        {**deploy.asdict(deploy.State()), "counts": {"other": 1}},
+        {**deploy.asdict(deploy.State()), "counts": {"deployed": -1}},
+        {**deploy.asdict(deploy.State()), "counts": {"deployed": True}},
+        {**deploy.asdict(deploy.State()), "counts": []},
+    ],
+)
+def test_load_state_rejects_invalid_files(tmp_path, saved):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(saved))
+    with pytest.raises(deploy.DeployError, match="state file is invalid"):
+        deploy.load_state(path)
+
+
+def test_write_atomic_removes_its_temporary_file_on_failure(tmp_path, monkeypatch):
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(deploy.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        deploy.write_atomic(tmp_path / "out", "text", 0o644)
+    assert list(tmp_path.iterdir()) == []
+
+
+def private(path: Path, text: str) -> None:
+    path.write_text(text)
+    path.chmod(0o600)
+
+
+def test_settings_digest_covers_every_present_settings_file(tmp_path):
+    private(tmp_path / "deploy.env", "ENGSYS_DEPLOY_INTERVAL_MIN=5\n")
+    first = deploy.settings_digest(tmp_path)
+    assert deploy.settings_digest(tmp_path) == first
+    private(tmp_path / "vm.env", "ENGSYS_VM_MAX=2\n")
+    second = deploy.settings_digest(tmp_path)
+    private(tmp_path / "vm.env", "ENGSYS_VM_MAX=3\n")
+    third = deploy.settings_digest(tmp_path)
+    private(tmp_path / "pressure.env", "ENGSYS_VM_MAX=3\n")
+    fourth = deploy.settings_digest(tmp_path)
+    private(tmp_path / "other.env", "ENGSYS_VM_MAX=3\n")
+    assert len({first, second, third, fourth}) == 4
+    assert deploy.settings_digest(tmp_path) == fourth
+
+
+def test_settings_digest_requires_the_deploy_settings(tmp_path):
+    with pytest.raises(deploy.EvidenceError):
+        deploy.settings_digest(tmp_path)
+
+
+def test_git_environment_pins_the_key_and_host_and_ignores_user_config():
+    environment = deploy.Git(CONFIG, Path("/var/lib/engsys-deploy/repository.git")).environment()
+    assert environment["GIT_SSH_COMMAND"] == (
+        "ssh -F /dev/null -i /etc/engsys/deploy/github-deploy-key -o IdentitiesOnly=yes "
+        "-o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes "
+        "-o UserKnownHostsFile=/etc/engsys/deploy/known_hosts"
+    )
+    assert environment["HOME"] == "/var/lib/engsys-deploy"
+    assert environment["GIT_TERMINAL_PROMPT"] == "0"
+    assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert environment["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert environment["PATH"] == "/usr/bin:/bin"
+    assert set(environment) == {
+        "PATH",
+        "HOME",
+        "LANG",
+        "GIT_TERMINAL_PROMPT",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_SSH_COMMAND",
+    }
+
+
+def test_fetch_creates_the_repository_then_fetches_both_branches(monkeypatch, tmp_path):
+    calls = []
+
+    def run(argv, **options):
+        calls.append((argv, options["timeout"]))
+        return SimpleNamespace(stdout=b"")
+
+    monkeypatch.setattr(deploy.subprocess, "run", run)
+    repository = tmp_path / "repository.git"
+    git = deploy.Git(CONFIG, repository)
+    git.fetch()
+    assert calls[0] == (("git", f"--git-dir={repository}", "init", "--quiet", "--bare"), 60)
+    assert calls[1] == (
+        (
+            "git",
+            f"--git-dir={repository}",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--prune",
+            "--",
+            "git@github.com:example-org/engsys.git",
+            "+refs/heads/prod:refs/deploy/target",
+            "+refs/heads/main:refs/deploy/source",
+        ),
+        deploy.FETCH_TIMEOUT_SEC,
+    )
+    repository.mkdir()
+    calls.clear()
+    git.fetch()
+    assert [argv[2] for argv, _ in calls] == ["fetch"]
+
+
+def test_run_checks_and_captures_with_the_clean_environment(monkeypatch, tmp_path):
+    seen = {}
+
+    def run(argv, **options):
+        seen.update(options)
+        return SimpleNamespace(stdout=b" value \n")
+
+    monkeypatch.setattr(deploy.subprocess, "run", run)
+    git = deploy.Git(CONFIG, tmp_path / "repository.git")
+    assert git.text("rev-parse", "HEAD") == "value"
+    assert seen["check"] is True
+    assert seen["capture_output"] is True
+    assert seen["env"] == git.environment()
+
+
+def test_ancestor_raises_on_errors_other_than_not_an_ancestor(monkeypatch, tmp_path):
+    def run(argv, **options):
+        raise subprocess.CalledProcessError(128, argv)
+
+    monkeypatch.setattr(deploy.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        deploy.Git(CONFIG, tmp_path).ancestor("a", "b")
+
+
+def git(folder: Path, *args: str) -> str:
+    return subprocess.run(
+        ("git", "-C", str(folder), *args),
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Example",
+            "GIT_AUTHOR_EMAIL": "example@example.invalid",
+            "GIT_COMMITTER_NAME": "Example",
+            "GIT_COMMITTER_EMAIL": "example@example.invalid",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        },
+    ).stdout.strip()
+
+
+def commit(folder: Path, name: str, text: str) -> str:
+    path = folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    git(folder, "add", "-A")
+    git(folder, "commit", "-q", "-m", name)
+    return git(folder, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def history(tmp_path):
+    """A source branch with two commits, a deployment branch that merged the first, and a
+    promotion merge of the second."""
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    first = commit(work, "install/a.py", "one\n")
+    second = commit(work, "src/b.py", "two\n")
+    git(work, "checkout", "-q", "-b", "prod", first)
+    git(work, "merge", "-q", "--no-ff", "-m", "promote", second)
+    merge = git(work, "rev-parse", "HEAD")
+    git(work, "update-ref", "refs/deploy/source", second)
+    return SimpleNamespace(
+        work=work,
+        first=first,
+        second=second,
+        merge=merge,
+        git=deploy.Git(CONFIG, work / ".git"),
+    )
+
+
+def test_git_reads_commits_trees_parents_and_ancestry(history):
+    tool = history.git
+    assert tool.commit("refs/deploy/source") == history.second
+    assert tool.parents(history.merge) == [history.first, history.second]
+    assert tool.tree(history.merge) == tool.tree(history.second)
+    assert tool.ancestor(history.first, history.second) is True
+    assert tool.ancestor(history.second, history.first) is False
+
+
+def test_check_accepts_a_promotion_merge_and_a_source_commit(history):
+    assert deploy.check(history.git, history.merge, history.first) == history.second
+    assert deploy.check(history.git, history.second, history.first) == history.second
+    assert deploy.check(history.git, history.first, None) == history.first
+
+
+def test_check_refuses_a_rollback(history):
+    with pytest.raises(deploy.DeployError, match="does not descend from the deployed"):
+        deploy.check(history.git, history.first, history.merge)
+
+
+def test_check_refuses_changes_made_on_the_deployment_branch(history):
+    git(history.work, "checkout", "-q", "prod")
+    git(history.work, "merge", "-q", "--no-ff", "-m", "again", history.second)
+    extra = commit(history.work, "install/extra.py", "x\n")
+    git(history.work, "checkout", "-q", "-b", "side", history.second)
+    side = commit(history.work, "src/c.py", "three\n")
+    git(history.work, "update-ref", "refs/deploy/source", side)
+    git(history.work, "checkout", "-q", "prod")
+    git(history.work, "merge", "-q", "--no-ff", "-m", "promote side", side)
+    merge = git(history.work, "rev-parse", "HEAD")
+    with pytest.raises(deploy.DeployError, match="changes files outside"):
+        deploy.check(history.git, merge, extra)
+
+
+def test_check_refuses_a_single_parent_commit_off_the_source_branch(history):
+    git(history.work, "checkout", "-q", "prod")
+    extra = commit(history.work, "install/extra.py", "x\n")
+    with pytest.raises(deploy.DeployError, match="neither a source commit"):
+        deploy.check(history.git, extra, history.merge)
+
+
+def test_check_refuses_a_merged_commit_missing_from_the_source_branch(history):
+    git(history.work, "checkout", "-q", "-b", "other", history.second)
+    other = commit(history.work, "src/d.py", "four\n")
+    git(history.work, "checkout", "-q", "prod")
+    git(history.work, "merge", "-q", "--no-ff", "-m", "promote other", other)
+    merge = git(history.work, "rev-parse", "HEAD")
+    with pytest.raises(deploy.DeployError, match="is not on the source branch"):
+        deploy.check(history.git, merge, history.merge)
+
+
+def test_stage_unpacks_install_and_src_once(history, tmp_path):
+    commit(history.work, "docs/readme.md", "docs\n")
+    head = git(history.work, "rev-parse", "HEAD")
+    releases = tmp_path / "releases"
+    (releases / f".{head}.partial").mkdir(parents=True)
+    release = deploy.stage(history.git, head, releases)
+    assert release == releases / head
+    assert (release / "install" / "a.py").read_text() == "one\n"
+    assert (release / "src" / "b.py").read_text() == "two\n"
+    assert not (release / "docs").exists()
+    assert releases.stat().st_mode & 0o777 == 0o700
+    assert sorted(path.name for path in releases.iterdir()) == [head]
+    (release / "install" / "a.py").write_text("kept\n")
+    assert deploy.stage(history.git, head, releases) == release
+    assert (release / "install" / "a.py").read_text() == "kept\n"
+
+
+def test_stage_refuses_unsafe_archive_members(monkeypatch, tmp_path):
+    import io
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        info = tarfile.TarInfo("../escape")
+        archive.addfile(info, io.BytesIO(b""))
+    tool = SimpleNamespace(archive=lambda commit: buffer.getvalue())
+    with pytest.raises(tarfile.TarError):
+        deploy.stage(tool, EXAMPLE, tmp_path / "releases")
+    assert not (tmp_path / "escape").exists()
+
+
+def test_prune_keeps_the_newest_releases_and_the_one_in_use(tmp_path):
+    names = [f"{index:040x}" for index in range(5)]
+    for age, name in enumerate(names):
+        (tmp_path / name).mkdir()
+        os.utime(tmp_path / name, (1000 + age, 1000 + age))
+    (tmp_path / "notes").mkdir()
+    deploy.prune(tmp_path, names[0], count=2)
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        [names[0], names[3], names[4], "notes"]
+    )
+
+
+def test_apply_runs_the_release_installer_with_a_clean_environment(monkeypatch, tmp_path):
+    seen = {}
+
+    def run(argv, **options):
+        seen["argv"], seen["options"] = argv, options
+
+    monkeypatch.setattr(deploy.subprocess, "run", run)
+    deploy.apply(tmp_path, Path("/etc/engsys/deploy"))
+    assert seen["argv"] == (
+        "/usr/bin/python3",
+        "-B",
+        "-s",
+        "-m",
+        "install.deploy_apply",
+        "--settings-dir",
+        "/etc/engsys/deploy",
+    )
+    assert seen["options"]["check"] is True
+    assert seen["options"]["cwd"] == tmp_path
+    assert seen["options"]["env"]["PYTHONPATH"] == f"{tmp_path / 'src'}:{tmp_path}"
+    assert set(seen["options"]["env"]) == {"PATH", "PYTHONPATH", "LANG"}
+
+
+def test_metrics_report_counts_the_last_outcome_and_holds():
+    state = deploy.State(EXAMPLE, "d", "b" * 40, "d", 1700.4, {"deployed": 3, "failed": 1})
+    text = deploy.metrics(state, "failed", 1800.6)
+    assert 'engsys_deploy_runs_total{outcome="deployed"} 3\n' in text
+    assert 'engsys_deploy_runs_total{outcome="error"} 0\n' in text
+    assert 'engsys_deploy_outcome{outcome="failed"} 1\n' in text
+    assert 'engsys_deploy_outcome{outcome="deployed"} 0\n' in text
+    assert "engsys_deploy_held 1\n" in text
+    assert "engsys_deploy_generated_timestamp_seconds 1801\n" in text
+    assert "engsys_deploy_last_success_timestamp_seconds 1700\n" in text
+    fresh = deploy.metrics(deploy.State(), "error", 5)
+    assert "engsys_deploy_held 0\n" in fresh
+    assert "last_success" not in fresh
+
+
+def test_locked_admits_one_holder(tmp_path):
+    lock = tmp_path / "lock"
+    with deploy.locked(lock) as first:
+        assert first is True
+        with deploy.locked(lock) as second:
+            assert second is False
+    with deploy.locked(lock) as again:
+        assert again is True
+
+
+class FakeGit:
+    def __init__(self, candidate=EXAMPLE, fail=None):
+        self.candidate = candidate
+        self.fail = fail
+
+    def fetch(self):
+        if self.fail:
+            raise self.fail
+
+    def commit(self, ref):
+        assert ref == "refs/deploy/target"
+        return self.candidate
+
+
+def run_deploy(state, *, git=None, check=None, stage=None, apply=None, monkeypatch=None):
+    if check is not None:
+        monkeypatch.setattr(deploy, "check", check)
+    applied = []
+    outcome = deploy.deploy(
+        CONFIG,
+        git or FakeGit(),
+        state,
+        "digest",
+        stage_release=stage or (lambda commit: Path("/releases") / commit),
+        apply_release=apply or applied.append,
+        now=lambda: 99.0,
+    )
+    return outcome, applied
+
+
+def test_deploy_reports_a_fetch_error_without_holding(capsys):
+    state = deploy.State()
+    outcome, applied = run_deploy(state, git=FakeGit(fail=subprocess.CalledProcessError(1, "git")))
+    assert (outcome, applied, state) == ("error", [], deploy.State())
+    assert "Could not fetch prod" in capsys.readouterr().err
+
+
+def test_deploy_skips_a_current_or_held_release(monkeypatch):
+    current = deploy.State(EXAMPLE, "digest")
+    assert run_deploy(current) == ("current", [])
+    held = deploy.State("b" * 40, "digest", EXAMPLE, "digest")
+    assert run_deploy(held) == ("held", [])
+
+
+def test_deploy_applies_the_same_commit_again_after_a_settings_change(monkeypatch):
+    state = deploy.State(EXAMPLE, "old")
+    monkeypatch.setattr(deploy, "check", lambda git, candidate, deployed: candidate)
+    outcome, applied = run_deploy(state, monkeypatch=monkeypatch)
+    assert outcome == "deployed" and applied == [Path("/releases") / EXAMPLE]
+    assert state.settings == "digest"
+
+
+def test_deploy_retries_a_held_commit_after_a_settings_change(monkeypatch):
+    state = deploy.State(None, None, EXAMPLE, "old")
+    monkeypatch.setattr(deploy, "check", lambda git, candidate, deployed: candidate)
+    assert run_deploy(state, monkeypatch=monkeypatch)[0] == "deployed"
+    assert (state.held, state.held_settings) == (None, None)
+
+
+def test_deploy_holds_a_release_that_fails_its_checks(monkeypatch, capsys):
+    def refuse(git, candidate, deployed):
+        raise deploy.DeployError("not a fast-forward")
+
+    state = deploy.State("b" * 40, "digest")
+    outcome, applied = run_deploy(state, check=refuse, monkeypatch=monkeypatch)
+    assert (outcome, applied) == ("failed", [])
+    assert (state.deployed, state.held, state.held_settings) == ("b" * 40, EXAMPLE, "digest")
+    assert "Holding aaaaaaaaaaaa: not a fast-forward" in capsys.readouterr().err
+
+
+def test_deploy_retries_a_staging_error_next_time(monkeypatch, capsys):
+    def stage(commit):
+        raise OSError("disk full")
+
+    state = deploy.State()
+    monkeypatch.setattr(deploy, "check", lambda git, candidate, deployed: candidate)
+    outcome, applied = run_deploy(state, stage=stage, monkeypatch=monkeypatch)
+    assert (outcome, applied, state.held) == ("error", [], None)
+    assert "Could not stage aaaaaaaaaaaa: disk full" in capsys.readouterr().err
+
+
+def test_deploy_holds_a_release_whose_apply_fails(monkeypatch, capsys):
+    def apply(release):
+        raise subprocess.CalledProcessError(1, "apply")
+
+    state = deploy.State("b" * 40, "digest")
+    monkeypatch.setattr(deploy, "check", lambda git, candidate, deployed: "c" * 40)
+    outcome, _ = run_deploy(state, apply=apply, monkeypatch=monkeypatch)
+    assert outcome == "failed"
+    assert (state.deployed, state.held) == ("b" * 40, EXAMPLE)
+    assert "its apply failed" in capsys.readouterr().err
+
+
+def test_deploy_records_a_successful_release(monkeypatch, capsys):
+    state = deploy.State("b" * 40, "digest", "d" * 40, "digest")
+    monkeypatch.setattr(deploy, "check", lambda git, candidate, deployed: "c" * 40)
+    outcome, applied = run_deploy(state, monkeypatch=monkeypatch)
+    assert outcome == "deployed"
+    assert state == deploy.State(EXAMPLE, "digest", None, None, 99.0, {})
+    output = capsys.readouterr().out
+    assert "Deploying aaaaaaaaaaaa (source cccccccccccc)." in output
+    assert "Deployed aaaaaaaaaaaa." in output
+
+
+@pytest.fixture
+def paths(monkeypatch, tmp_path):
+    settings = tmp_path / "settings"
+    settings.mkdir()
+    private(
+        settings / "deploy.env",
+        "\n".join(f"{key}={value}" for key, value in VALUES.items())
+        + f"\nENGSYS_METRICS_TEXTFILE_DIR={tmp_path / 'textfile'}\n",
+    )
+    (tmp_path / "textfile").mkdir()
+    state = tmp_path / "state"
+    for name, value in {
+        "SETTINGS_DIR": settings,
+        "SETTINGS": settings / "deploy.env",
+        "STATE_DIR": state,
+        "STATE": state / "state.json",
+        "LOCK": state / "lock",
+        "RELEASES": state / "releases",
+    }.items():
+        monkeypatch.setattr(deploy, name, value)
+    return SimpleNamespace(root=tmp_path, settings=settings, state=state)
+
+
+def test_run_saves_counts_prunes_and_writes_metrics(monkeypatch, paths):
+    seen = {}
+
+    def fake(config, git, state, digest, **options):
+        seen["git"], seen["held"] = git, state.held
+        state.deployed = EXAMPLE
+        return "deployed"
+
+    pruned = []
+    monkeypatch.setattr(deploy, "deploy", fake)
+    monkeypatch.setattr(deploy, "prune", lambda releases, keep: pruned.append(keep))
+    paths.state.mkdir()
+    deploy.save_state(paths.state / "state.json", deploy.State(None, None, "b" * 40, "x"))
+    (paths.state / "releases").mkdir()
+    assert deploy.run(retry=True, now=lambda: 50.0) == 0
+    assert seen["held"] is None
+    assert isinstance(seen["git"], deploy.Git)
+    saved = deploy.load_state(paths.state / "state.json")
+    assert saved.counts == {"deployed": 1} and saved.deployed == EXAMPLE
+    assert pruned == [EXAMPLE]
+    text = (paths.root / "textfile" / deploy.METRICS).read_text()
+    assert 'engsys_deploy_outcome{outcome="deployed"} 1' in text
+
+
+@pytest.mark.parametrize("outcome", ["failed", "error"])
+def test_run_fails_on_a_failed_or_errored_pass(monkeypatch, paths, outcome):
+    monkeypatch.setattr(deploy, "deploy", lambda *args, **options: outcome)
+    assert deploy.run() == 1
+    assert deploy.load_state(paths.state / "state.json").counts == {outcome: 1}
+
+
+def test_run_keeps_a_hold_without_retry_and_skips_metrics_without_an_exporter(
+    monkeypatch, paths
+):
+    private(paths.settings / "deploy.env", "\n".join(f"{k}={v}" for k, v in VALUES.items()))
+    seen = {}
+
+    def fake(config, git, state, digest, **options):
+        seen["held"] = state.held
+        return "held"
+
+    monkeypatch.setattr(deploy, "deploy", fake)
+    paths.state.mkdir()
+    deploy.save_state(paths.state / "state.json", deploy.State(None, None, "b" * 40, "x"))
+    assert deploy.run() == 0
+    assert seen["held"] == "b" * 40
+    assert not (paths.root / "textfile" / deploy.METRICS).exists()
+
+
+def test_run_wires_the_real_stage_and_apply(monkeypatch, paths):
+    seen = {}
+
+    def fake(config, git, state, digest, *, stage_release, apply_release, now):
+        seen["apply"] = apply_release
+        monkeypatch.setattr(deploy, "stage", lambda tool, commit: (tool, commit))
+        seen["stage"] = stage_release(EXAMPLE)
+        return "current"
+
+    monkeypatch.setattr(deploy, "deploy", fake)
+    assert deploy.run() == 0
+    assert seen["apply"] is deploy.apply
+    assert seen["stage"][1] == EXAMPLE and isinstance(seen["stage"][0], deploy.Git)
+
+
+def test_run_steps_aside_for_a_running_deploy(monkeypatch, paths, capsys):
+    paths.state.mkdir()
+    monkeypatch.setattr(deploy, "deploy", lambda *args, **options: pytest.fail("ran"))
+    with deploy.locked(paths.state / "lock"):
+        assert deploy.run() == 0
+    assert "Another deploy is running." in capsys.readouterr().out
+
+
+def test_main_requires_root(monkeypatch, capsys):
+    monkeypatch.setattr(deploy.os, "geteuid", lambda: 1000)
+    assert deploy.main([]) == 1
+    assert "as root" in capsys.readouterr().err
+
+
+def test_main_passes_retry_and_reports_errors(monkeypatch, capsys):
+    monkeypatch.setattr(deploy.os, "geteuid", lambda: 0)
+    seen = []
+    monkeypatch.setattr(deploy, "run", lambda retry: seen.append(retry) or 0)
+    assert deploy.main(["--retry"]) == 0
+    assert deploy.main([]) == 0
+    assert seen == [True, False]
+
+    def fail(retry):
+        raise deploy.DeployError("bad settings")
+
+    monkeypatch.setattr(deploy, "run", fail)
+    assert deploy.main([]) == 1
+    assert "Deploy stopped: bad settings" in capsys.readouterr().err

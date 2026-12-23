@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import grp
+import hashlib
 import io
 import json
 import os
@@ -29,6 +30,7 @@ from .install_common import (
     InstallError,
     command,
     guard_operator,
+    journal_config,
     journal_retention,
     require_ubuntu,
     settings,
@@ -240,6 +242,49 @@ def controller_active() -> bool:
         "systemctl", "show", "-p", "ActiveState", "--value", CONTROLLER_UNIT, capture=True
     )
     return state.strip() in ("active", "reloading", "activating")
+
+
+def installed_text(path: Path) -> str:
+    """A root-only file's text, or nothing when it is missing."""
+    try:
+        return command("cat", "--", str(path), sudo=True, capture=True, quiet=True)
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def installed_digest(path: Path) -> str:
+    try:
+        listing = command("sha256sum", "--", str(path), sudo=True, capture=True, quiet=True)
+    except subprocess.CalledProcessError:
+        return ""
+    return listing.split(" ", 1)[0]
+
+
+def pending(values: dict[str, str], source: Path) -> str:
+    """What applying these settings and this code would take: none, reload, restart, start, or
+    disable. The deploy service uses it to leave an unchanged pool alone."""
+    if not enabled(values):
+        return "disable" if controller_active() else "none"
+    chosen = vm_settings(values)
+    if not controller_active():
+        return "start"
+    exporter = Path(values.get("ENGSYS_METRICS_TEXTFILE_DIR", ""))
+    previous = installed_settings()
+    restart = (
+        any(previous.get(key) != chosen.get(key) for key in RESTART_KEYS)
+        or installed_rules() != vm_network.rules(vm_network.parse(chosen))
+        or installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest()
+        or installed_text(SYSTEMD / NETWORK_UNIT) != network_unit()
+        or installed_text(SYSTEMD / CONTROLLER_UNIT) != controller_unit(exporter)
+    )
+    if restart:
+        return "restart"
+    reload = (
+        previous != chosen
+        or installed_text(UDEV) != udev_rule(chosen["ENGSYS_VM_GROUP"])
+        or installed_text(journal_config(vm_launcher.LOG_NAMESPACE)) != journal_retention(values)
+    )
+    return "reload" if reload else "none"
 
 
 def enabled(values: dict[str, str]) -> bool:

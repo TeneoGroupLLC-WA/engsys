@@ -1,0 +1,261 @@
+import os
+import stat
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from install import deploy, deploy_apply, install_deploy
+
+ROOT = Path(install_deploy.__file__).resolve().parent.parent
+VALUES = {
+    "ENGSYS_DEPLOY_REPOSITORY": "git@github.com:example-org/engsys.git",
+    "ENGSYS_DEPLOY_KEY_FILE": "/etc/engsys/deploy/github-deploy-key",
+    "ENGSYS_DEPLOY_INTERVAL_MIN": "7",
+}
+
+
+def test_zipapp_bundles_the_deployer_and_runs_under_isolated_mode(tmp_path):
+    payload = install_deploy.zipapp(ROOT)
+    assert payload == install_deploy.zipapp(ROOT)
+    archive = tmp_path / "engsys-deploy.pyz"
+    archive.write_bytes(payload)
+    with zipfile.ZipFile(archive) as bundle:
+        assert sorted(bundle.namelist()) == sorted([*install_deploy.MODULES, "__main__.py"])
+    result = subprocess.run(
+        (sys.executable, "-I", str(archive), "--help"), capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--retry" in result.stdout
+
+
+def test_units_run_the_installed_deployer_on_a_timer():
+    service = install_deploy.service_unit()
+    for line in (
+        "Type=oneshot",
+        "ExecStart=/usr/bin/python3 -I /usr/local/lib/engsys/deploy/engsys-deploy.pyz",
+        "TimeoutStartSec=infinity",
+        "UMask=0077",
+        "PrivateTmp=yes",
+        "LogNamespace=engsys-deploy",
+        "After=network-online.target",
+    ):
+        assert f"\n{line}\n" in service
+    timer = install_deploy.timer_unit(7)
+    for line in (
+        "OnBootSec=5min",
+        "OnUnitInactiveSec=7min",
+        "RandomizedDelaySec=30s",
+        "Unit=engsys-deploy.service",
+        "WantedBy=timers.target",
+    ):
+        assert f"\n{line}\n" in timer
+
+
+def info(mode, uid=0):
+    return SimpleNamespace(st_mode=mode, st_uid=uid)
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        (FileNotFoundError(), "Put the read-only deploy key"),
+        (info(stat.S_IFREG | 0o640), "mode 0600"),
+        (info(stat.S_IFREG | 0o600, uid=1000), "mode 0600"),
+        (info(stat.S_IFLNK | 0o600), "mode 0600"),
+    ],
+)
+def test_check_key_requires_a_root_only_file(monkeypatch, result, message):
+    def lstat(self):
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    with pytest.raises(install_deploy.InstallError, match=message):
+        install_deploy.check_key(Path("/etc/engsys/deploy/key"))
+
+
+def test_check_key_accepts_a_root_only_file(monkeypatch):
+    monkeypatch.setattr(Path, "lstat", lambda self: info(stat.S_IFREG | 0o600))
+    install_deploy.check_key(Path("/etc/engsys/deploy/key"))
+
+
+@pytest.fixture
+def host(monkeypatch, tmp_path):
+    settings = tmp_path / "settings"
+    settings.mkdir()
+    monkeypatch.setattr(deploy, "SETTINGS_DIR", settings)
+    calls = []
+    record = lambda name: lambda *args, **options: calls.append((name, *args))  # noqa: E731
+    for name in ("check_root", "directory", "check_key", "publish_journal"):
+        monkeypatch.setattr(install_deploy, name, record(name))
+    published = {}
+
+    def publish(source, target, mode="0644", group="root"):
+        published[target] = source.read_bytes()
+        calls.append(("publish", target))
+
+    monkeypatch.setattr(install_deploy, "publish", publish)
+    monkeypatch.setattr(install_deploy, "command", record("command"))
+    return SimpleNamespace(settings=settings, calls=calls, published=published)
+
+
+def test_install_preview_reports_components_and_changes_nothing(host, capsys):
+    install_deploy.install(VALUES, apply=False, root=ROOT)
+    assert host.calls == []
+    assert "no components yet" in capsys.readouterr().out
+    (host.settings / "vm.env").write_text("")
+    install_deploy.install(VALUES, apply=False, root=ROOT)
+    assert "every 7 min" in capsys.readouterr().out.replace("\n", " ")
+
+
+def test_install_rejects_invalid_settings(host):
+    with pytest.raises(install_deploy.InstallError, match="ENGSYS_DEPLOY_REPOSITORY"):
+        install_deploy.install({}, apply=True, root=ROOT)
+    assert host.calls == []
+
+
+def test_install_checks_then_publishes_and_enables_the_timer(host):
+    values = VALUES | {"ENGSYS_METRICS_TEXTFILE_DIR": "/var/lib/node_exporter/textfile"}
+    install_deploy.install(values, apply=True, root=ROOT)
+    names = [call[0] for call in host.calls]
+    assert names.index("check_key") < names.index("directory") < names.index("publish")
+    assert ("check_root", deploy.SETTINGS_DIR.parent) in host.calls
+    assert ("check_root", deploy.SETTINGS_DIR) in host.calls
+    assert ("check_root", Path("/var/lib/node_exporter/textfile")) in host.calls
+    assert ("check_key", Path("/etc/engsys/deploy/github-deploy-key")) in host.calls
+    assert host.published[install_deploy.PROGRAM] == install_deploy.zipapp(ROOT)
+    assert host.published[deploy.KNOWN_HOSTS] == (deploy.GITHUB_HOST_KEY + "\n").encode()
+    timer = host.published[install_deploy.SYSTEMD / install_deploy.TIMER].decode()
+    assert timer == install_deploy.timer_unit(7)
+    service = host.published[install_deploy.SYSTEMD / install_deploy.SERVICE].decode()
+    assert service == install_deploy.service_unit()
+    assert host.calls[-2:] == [
+        ("command", "systemctl", "daemon-reload"),
+        ("command", "systemctl", "enable", "--now", "engsys-deploy.timer"),
+    ]
+    assert ("publish_journal", "engsys-deploy") == host.calls[-3][:2]
+
+
+def test_install_skips_the_exporter_check_without_one(host):
+    install_deploy.install(VALUES, apply=True, root=ROOT)
+    roots = [call[1] for call in host.calls if call[0] == "check_root"]
+    assert roots == [
+        deploy.SETTINGS_DIR.parent,
+        deploy.SETTINGS_DIR,
+        install_deploy.LIBRARY.parent,
+        install_deploy.LIBRARY,
+    ]
+
+
+def test_main_requires_root_and_reports_failures(monkeypatch, capsys):
+    monkeypatch.setattr(install_deploy.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(install_deploy.sys, "platform", "linux")
+    assert install_deploy.main([]) == 1
+    assert "Run with sudo" in capsys.readouterr().err
+    monkeypatch.setattr(install_deploy.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(install_deploy, "require_ubuntu", lambda *versions: None)
+    seen = []
+    monkeypatch.setattr(install_deploy, "read_env", lambda path: VALUES)
+    monkeypatch.setattr(
+        install_deploy, "install", lambda values, apply, root: seen.append((values, apply, root))
+    )
+    assert install_deploy.main(["--apply"]) == 0
+    assert seen == [(VALUES, True, ROOT)]
+
+    def fail(path):
+        raise install_deploy.EvidenceError("Could not read configuration.")
+
+    monkeypatch.setattr(install_deploy, "read_env", fail)
+    assert install_deploy.main([]) == 1
+    assert "Deploy service installer stopped" in capsys.readouterr().err
+
+
+@pytest.fixture
+def components(monkeypatch, tmp_path):
+    folder = tmp_path / "settings"
+    folder.mkdir()
+    for name in ("deploy.env",):
+        (folder / name).write_text("")
+    calls = []
+    monkeypatch.setattr(deploy_apply, "read_env", lambda path: {"FILE": path.name})
+    monkeypatch.setattr(
+        deploy_apply.install_pressure,
+        "install",
+        lambda values, exporter, total, apply: calls.append(("pressure", values, apply)),
+    )
+    monkeypatch.setattr(deploy_apply.pressure, "total_memory_mib", lambda proc: 4096)
+    monkeypatch.setattr(
+        deploy_apply.install_vm,
+        "install",
+        lambda values, apply, source, restart: calls.append(("vm", source, restart)),
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_deploy,
+        "install",
+        lambda values, apply, root: calls.append(("deploy", values, root)),
+    )
+    return SimpleNamespace(folder=folder, calls=calls)
+
+
+def test_apply_installs_only_the_deploy_service_without_components(components):
+    source = Path("/releases/x/install")
+    deploy_apply.apply(components.folder, source)
+    assert components.calls == [("deploy", {"FILE": "deploy.env"}, Path("/releases/x"))]
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [("none", None), ("reload", False), ("start", False), ("disable", False), ("restart", True)],
+)
+def test_apply_runs_each_component_then_the_deploy_service(
+    components, monkeypatch, capsys, action, expected
+):
+    for name in ("pressure.env", "vm.env"):
+        (components.folder / name).write_text("")
+    monkeypatch.setattr(deploy_apply.install_vm, "pending", lambda values, source: action)
+    source = Path("/releases/x/install")
+    deploy_apply.apply(components.folder, source)
+    vm = [] if expected is None else [("vm", source, expected)]
+    assert components.calls == [
+        ("pressure", {"FILE": "pressure.env"}, True),
+        *vm,
+        ("deploy", {"FILE": "deploy.env"}, Path("/releases/x")),
+    ]
+    assert f"VM pool: {action}." in capsys.readouterr().out
+
+
+def test_apply_main_requires_root_and_reports_failures(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(deploy_apply.os, "geteuid", lambda: 1000)
+    assert deploy_apply.main(["--settings-dir", str(tmp_path)]) == 1
+    assert "as root" in capsys.readouterr().err
+    monkeypatch.setattr(deploy_apply.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(deploy_apply, "require_ubuntu", lambda *versions: None)
+    seen = []
+    monkeypatch.setattr(deploy_apply, "apply", lambda folder, source: seen.append((folder, source)))
+    assert deploy_apply.main(["--settings-dir", str(tmp_path)]) == 0
+    assert seen == [(tmp_path, Path(deploy_apply.__file__).resolve().parent)]
+
+    def fail(folder, source):
+        raise subprocess.CalledProcessError(1, "systemctl")
+
+    monkeypatch.setattr(deploy_apply, "apply", fail)
+    assert deploy_apply.main(["--settings-dir", str(tmp_path)]) == 1
+    assert "Release apply stopped" in capsys.readouterr().err
+
+
+def test_release_runs_as_a_module_from_its_folder(tmp_path):
+    """The deployer runs `python3 -m install.deploy_apply` from the release folder."""
+    result = subprocess.run(
+        (sys.executable, "-B", "-s", "-m", "install.deploy_apply", "--help"),
+        cwd=ROOT,
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": f"{ROOT / 'src'}:{ROOT}"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--settings-dir" in result.stdout

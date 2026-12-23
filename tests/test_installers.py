@@ -123,10 +123,21 @@ def test_command_elevates_arguments_without_shell_or_stdin_in_argv(monkeypatch):
         return SimpleNamespace(stdout="result")
 
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(common.os, "geteuid", lambda: 1000)
     assert (
         common.command("example", "arg with spaces", sudo=True, capture=True, stdin="input")
         == "result"
     )
+
+
+def test_command_as_root_runs_without_sudo(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, **options: seen.append(argv) or SimpleNamespace(stdout="")
+    )
+    monkeypatch.setattr(common.os, "geteuid", lambda: 0)
+    common.command("example", "argument", sudo=True)
+    assert seen == [("example", "argument")]
 
 
 @pytest.fixture

@@ -19,3 +19,24 @@ The Python deployment entry point runs on a configurable local timer under a sep
 Retry transient fetch or image retrieval failures with bounded backoff before switching the running service. Record the candidate and last healthy release before activation so a restart can inspect the live service and recover an interrupted deployment. If reload or health verification fails after activation begins, restore the last healthy configuration and image, verify recovery, and record the failed SHA as held. If recovery fails or there is no prior healthy image, pause the target and alert the operator. The timer skips a held SHA until the branch advances or an operator clears the hold. Operators can also pause reconciliation before maintenance. A permanent rollback is a reviewed revert on the source branch followed by a new fast-forward promotion.
 
 Verify the controls in a disposable repository and container. Exercise a valid promotion, a direct push by a developer, an off-source candidate, a non-fast-forward update, conflicting check names, missing or failing approved checks, a fetch failure, a failed reload, a successful local rollback, and a held revision across the next timer tick. Check that no failure records the candidate as successfully deployed.
+
+## Deploy the engsys host services
+
+engsys deploys its own host services the same way. The root timer `engsys-deploy.timer` starts `engsys-deploy.service` every `ENGSYS_DEPLOY_INTERVAL_MIN` minutes, after the previous run ends. Settings live in the root-only folder `/etc/engsys/deploy`. Each run:
+
+1. **Locks.** A lock file under `/var/lib/engsys-deploy` keeps two runs from overlapping. A run that finds the lock taken exits.
+2. **Fetches.** It fetches the deployment and source branches into its own bare repository with the read-only deploy key in `ENGSYS_DEPLOY_KEY_FILE`. SSH accepts only GitHub's published host key and ignores the host's SSH and Git configuration.
+3. **Checks the tip.** The tip must descend from the last deployed commit, so a deploy never rolls back. It must be a source-branch commit, or a promotion merge whose tree equals the tree of the source commit it merged. That source commit must be on the source branch. A failed check holds the tip.
+4. **Stages.** It unpacks the tip's `install` and `src` folders into a root-only release folder, `/var/lib/engsys-deploy/releases/<commit>`, and keeps the three newest releases.
+5. **Applies.** It runs `python3 -m install.deploy_apply` from the release, so the release's own installers apply it. Each settings file enables one component:
+   - `pressure.env`: the pressure governor. A settings change reloads it, and a code change restarts it. Neither stops work.
+   - `vm.env`: the VM pool. Nothing happens when its code, units and settings already match. A change that needs a restart drains the pool first: no new VMs start, and the restart waits for running VM jobs to finish, up to the longest VM lifetime. The service has no start timeout for that reason.
+   - Last, the release reinstalls the deploy service from its own code.
+6. **Records.** On success it saves the deployed commit and a digest of the settings atomically. A failed apply holds the commit.
+
+A change to any settings file applies the same commit again on the next run. A held commit is skipped until the branch moves or the settings change. To try it again without either, run `sudo systemctl stop engsys-deploy.timer`, then `sudo /usr/bin/python3 -I /usr/local/lib/engsys/deploy/engsys-deploy.pyz --retry`, then start the timer again. A failed fetch or staging step is not held: the next run tries again.
+
+A failed apply can leave earlier components updated, for example a new governor with the old VM pool. Each component's installer checks its own state, so the next release or a retry finishes the job. A permanent rollback is a reviewed revert on the source branch, promoted like any change.
+
+Stop the timer before running an installer by hand, so the two never change the same component at once. Host runner listeners are not deployed yet: update them with their installers. The service logs to the bounded `engsys-deploy` journal namespace: `journalctl --namespace=engsys-deploy`.
+
