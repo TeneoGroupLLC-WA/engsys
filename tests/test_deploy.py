@@ -107,24 +107,37 @@ def private(path: Path, text: str) -> None:
     path.chmod(0o600)
 
 
-def test_settings_digest_covers_every_present_settings_file(tmp_path):
-    private(tmp_path / "deploy.env", "ENGSYS_DEPLOY_INTERVAL_MIN=5\n")
-    first = deploy.settings_digest(tmp_path)
-    assert deploy.settings_digest(tmp_path) == first
-    private(tmp_path / "vm.env", "ENGSYS_VM_MAX=2\n")
-    second = deploy.settings_digest(tmp_path)
-    private(tmp_path / "vm.env", "ENGSYS_VM_MAX=3\n")
-    third = deploy.settings_digest(tmp_path)
-    private(tmp_path / "pressure.env", "ENGSYS_VM_MAX=3\n")
-    fourth = deploy.settings_digest(tmp_path)
-    private(tmp_path / "other.env", "ENGSYS_VM_MAX=3\n")
+def test_snapshot_copies_and_hashes_every_present_settings_file(tmp_path):
+    source, target = tmp_path / "settings", tmp_path / "snapshot"
+    source.mkdir()
+    private(source / "deploy.env", "ENGSYS_DEPLOY_INTERVAL_MIN=5\n")
+    first = deploy.snapshot(source, target)
+    assert deploy.snapshot(source, target) == first
+    private(source / "vm.env", "# comment\nENGSYS_VM_MAX=2\n")
+    second = deploy.snapshot(source, target)
+    assert (target / "vm.env").read_text() == "ENGSYS_VM_MAX=2\n"
+    assert (target / "vm.env").stat().st_mode & 0o777 == 0o600
+    assert target.stat().st_mode & 0o777 == 0o700
+    private(source / "vm.env", "ENGSYS_VM_MAX=3\n")
+    third = deploy.snapshot(source, target)
+    private(source / "pressure.env", "ENGSYS_VM_MAX=3\n")
+    fourth = deploy.snapshot(source, target)
+    private(source / "other.env", "ENGSYS_VM_MAX=3\n")
     assert len({first, second, third, fourth}) == 4
-    assert deploy.settings_digest(tmp_path) == fourth
+    assert deploy.snapshot(source, target) == fourth
+    assert sorted(path.name for path in target.iterdir()) == [
+        "deploy.env",
+        "pressure.env",
+        "vm.env",
+    ]
+    (source / "vm.env").unlink()
+    deploy.snapshot(source, target)
+    assert sorted(path.name for path in target.iterdir()) == ["deploy.env", "pressure.env"]
 
 
-def test_settings_digest_requires_the_deploy_settings(tmp_path):
+def test_snapshot_requires_the_deploy_settings(tmp_path):
     with pytest.raises(deploy.EvidenceError):
-        deploy.settings_digest(tmp_path)
+        deploy.snapshot(tmp_path, tmp_path / "snapshot")
 
 
 def test_git_environment_pins_the_key_and_host_and_ignores_user_config():
@@ -132,7 +145,7 @@ def test_git_environment_pins_the_key_and_host_and_ignores_user_config():
     assert environment["GIT_SSH_COMMAND"] == (
         "ssh -F /dev/null -i /etc/engsys/deploy/github-deploy-key -o IdentitiesOnly=yes "
         "-o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes "
-        "-o UserKnownHostsFile=/etc/engsys/deploy/known_hosts"
+        "-o UserKnownHostsFile=/etc/engsys/deploy/known_hosts -o GlobalKnownHostsFile=none"
     )
     assert environment["HOME"] == "/var/lib/engsys-deploy"
     assert environment["GIT_TERMINAL_PROMPT"] == "0"
@@ -162,6 +175,8 @@ def test_fetch_creates_the_repository_then_fetches_both_branches(monkeypatch, tm
     git = deploy.Git(CONFIG, repository)
     git.fetch()
     assert calls[0] == (("git", f"--git-dir={repository}", "init", "--quiet", "--bare"), 60)
+    attributes = repository / "info" / "attributes"
+    assert attributes.read_text() == "* -export-subst -export-ignore\n"
     assert calls[1] == (
         (
             "git",
@@ -177,7 +192,6 @@ def test_fetch_creates_the_repository_then_fetches_both_branches(monkeypatch, tm
         ),
         deploy.FETCH_TIMEOUT_SEC,
     )
-    repository.mkdir()
     calls.clear()
     git.fetch()
     assert [argv[2] for argv, _ in calls] == ["fetch"]
@@ -275,6 +289,27 @@ def test_check_refuses_a_rollback(history):
         deploy.check(history.git, history.first, history.merge)
 
 
+def test_check_refuses_a_merge_that_moves_the_source_backwards(history):
+    # GitHub would refuse nothing here: a merge commit with the older source's tree.
+    tree = git(history.work, "rev-parse", f"{history.first}^{{tree}}")
+    older = git(
+        history.work, "commit-tree", tree, "-p", history.merge, "-p", history.first, "-m", "older"
+    )
+    assert history.git.ancestor(history.merge, older)
+    with pytest.raises(deploy.DeployError, match="does not descend from the deployed source"):
+        deploy.check(history.git, older, history.merge)
+
+
+def test_check_accepts_a_source_that_moves_forward(history):
+    git(history.work, "checkout", "-q", "main")
+    third = commit(history.work, "src/c.py", "three\n")
+    git(history.work, "update-ref", "refs/deploy/source", third)
+    git(history.work, "checkout", "-q", "prod")
+    git(history.work, "merge", "-q", "--no-ff", "-m", "promote third", third)
+    merge = git(history.work, "rev-parse", "HEAD")
+    assert deploy.check(history.git, merge, history.merge) == third
+
+
 def test_check_refuses_changes_made_on_the_deployment_branch(history):
     git(history.work, "checkout", "-q", "prod")
     git(history.work, "merge", "-q", "--no-ff", "-m", "again", history.second)
@@ -321,6 +356,21 @@ def test_stage_unpacks_install_and_src_once(history, tmp_path):
     (release / "install" / "a.py").write_text("kept\n")
     assert deploy.stage(history.git, head, releases) == release
     assert (release / "install" / "a.py").read_text() == "kept\n"
+
+
+def test_stage_ignores_archive_attributes_in_the_tree(history, tmp_path):
+    commit(history.work, ".gitattributes", "install/* export-subst\nsrc/* export-ignore\n")
+    commit(history.work, "install/a.py", "$Format:%H$\n")
+    head = git(history.work, "rev-parse", "HEAD")
+    changed = deploy.stage(history.git, head, tmp_path / "changed")
+    assert (changed / "install" / "a.py").read_text() == f"{head}\n"
+    assert not (changed / "src" / "b.py").exists()
+    info = history.work / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text(deploy.ATTRIBUTES)
+    exact = deploy.stage(history.git, head, tmp_path / "exact")
+    assert (exact / "install" / "a.py").read_text() == "$Format:%H$\n"
+    assert (exact / "src" / "b.py").read_text() == "two\n"
 
 
 def test_stage_refuses_unsafe_archive_members(monkeypatch, tmp_path):
@@ -510,6 +560,15 @@ def paths(monkeypatch, tmp_path):
         + f"\nENGSYS_METRICS_TEXTFILE_DIR={tmp_path / 'textfile'}\n",
     )
     (tmp_path / "textfile").mkdir()
+    key = settings / "github-deploy-key"
+    private(key, "key")
+    settings.chmod(0o700)
+    private(
+        settings / "deploy.env",
+        "\n".join(f"{k}={v}" for k, v in (VALUES | {"ENGSYS_DEPLOY_KEY_FILE": str(key)}).items())
+        + f"\nENGSYS_METRICS_TEXTFILE_DIR={tmp_path / 'textfile'}\n",
+    )
+    monkeypatch.setattr(deploy, "OWNER", os.geteuid())
     state = tmp_path / "state"
     for name, value in {
         "SETTINGS_DIR": settings,
@@ -518,6 +577,7 @@ def paths(monkeypatch, tmp_path):
         "STATE": state / "state.json",
         "LOCK": state / "lock",
         "RELEASES": state / "releases",
+        "SNAPSHOT": state / "settings",
     }.items():
         monkeypatch.setattr(deploy, name, value)
     return SimpleNamespace(root=tmp_path, settings=settings, state=state)
@@ -557,7 +617,9 @@ def test_run_fails_on_a_failed_or_errored_pass(monkeypatch, paths, outcome):
 def test_run_keeps_a_hold_without_retry_and_skips_metrics_without_an_exporter(
     monkeypatch, paths
 ):
-    private(paths.settings / "deploy.env", "\n".join(f"{k}={v}" for k, v in VALUES.items()))
+    key = paths.settings / "github-deploy-key"
+    values = VALUES | {"ENGSYS_DEPLOY_KEY_FILE": str(key)}
+    private(paths.settings / "deploy.env", "\n".join(f"{k}={v}" for k, v in values.items()))
     seen = {}
 
     def fake(config, git, state, digest, **options):
@@ -582,8 +644,14 @@ def test_run_wires_the_real_stage_and_apply(monkeypatch, paths):
         return "current"
 
     monkeypatch.setattr(deploy, "deploy", fake)
+    applied = []
+    monkeypatch.setattr(
+        deploy, "apply", lambda release, settings: applied.append((release, settings))
+    )
     assert deploy.run() == 0
-    assert seen["apply"] is deploy.apply
+    seen["apply"](Path("/releases/x"))
+    assert applied == [(Path("/releases/x"), paths.state / "settings")]
+    assert (paths.state / "settings" / "deploy.env").is_file()
     assert seen["stage"][1] == EXAMPLE and isinstance(seen["stage"][0], deploy.Git)
 
 
@@ -593,6 +661,39 @@ def test_run_steps_aside_for_a_running_deploy(monkeypatch, paths, capsys):
     with deploy.locked(paths.state / "lock"):
         assert deploy.run() == 0
     assert "Another deploy is running." in capsys.readouterr().out
+
+
+def test_check_private_requires_a_root_only_key_and_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(deploy, "OWNER", os.geteuid())
+    folder = tmp_path / "deploy"
+    folder.mkdir(mode=0o700)
+    key = folder / "key"
+    private(key, "key")
+    deploy.check_private(key)
+    for mode in (0o640, 0o604):
+        key.chmod(mode)
+        with pytest.raises(deploy.DeployError, match="mode 0600"):
+            deploy.check_private(key)
+    key.chmod(0o600)
+    for mode in (0o770, 0o702):
+        folder.chmod(mode)
+        with pytest.raises(deploy.DeployError, match="only root can change"):
+            deploy.check_private(key)
+    folder.chmod(0o700)
+    monkeypatch.setattr(deploy, "OWNER", os.geteuid() + 1)
+    with pytest.raises(deploy.DeployError):
+        deploy.check_private(key)
+    monkeypatch.setattr(deploy, "OWNER", os.geteuid())
+    (folder / "real").write_text("key")
+    (folder / "real").chmod(0o600)
+    key.unlink()
+    key.symlink_to(folder / "real")
+    with pytest.raises(deploy.DeployError):
+        deploy.check_private(key)
+    link = tmp_path / "linked"
+    link.symlink_to(folder)
+    with pytest.raises(deploy.DeployError):
+        deploy.check_private(link / "real")
 
 
 def test_main_requires_root(monkeypatch, capsys):

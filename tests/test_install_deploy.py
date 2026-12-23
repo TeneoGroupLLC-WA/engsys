@@ -101,7 +101,9 @@ def host(monkeypatch, tmp_path):
 
     monkeypatch.setattr(install_deploy, "publish", publish)
     monkeypatch.setattr(install_deploy, "command", record("command"))
-    return SimpleNamespace(settings=settings, calls=calls, published=published)
+    smoked = []
+    monkeypatch.setattr(install_deploy, "smoke_test", lambda program: smoked.append(program.name))
+    return SimpleNamespace(settings=settings, calls=calls, published=published, smoked=smoked)
 
 
 def test_install_preview_reports_components_and_changes_nothing(host, capsys):
@@ -134,11 +136,18 @@ def test_install_checks_then_publishes_and_enables_the_timer(host):
     assert timer == install_deploy.timer_unit(7)
     service = host.published[install_deploy.SYSTEMD / install_deploy.SERVICE].decode()
     assert service == install_deploy.service_unit()
-    assert host.calls[-2:] == [
+    assert host.calls[-3:] == [
         ("command", "systemctl", "daemon-reload"),
-        ("command", "systemctl", "enable", "--now", "engsys-deploy.timer"),
+        ("command", "systemctl", "enable", "engsys-deploy.timer"),
+        ("command", "systemctl", "start", "engsys-deploy.timer"),
     ]
-    assert ("publish_journal", "engsys-deploy") == host.calls[-3][:2]
+    assert ("publish_journal", "engsys-deploy") == host.calls[-4][:2]
+    assert host.smoked == [install_deploy.PROGRAM.name]
+
+
+def test_install_from_a_release_restarts_only_a_running_timer(host):
+    install_deploy.install(VALUES, apply=True, root=ROOT, start=False)
+    assert host.calls[-1] == ("command", "systemctl", "try-restart", "engsys-deploy.timer")
 
 
 def test_install_skips_the_exporter_check_without_one(host):
@@ -150,6 +159,20 @@ def test_install_skips_the_exporter_check_without_one(host):
         install_deploy.LIBRARY.parent,
         install_deploy.LIBRARY,
     ]
+
+
+def test_smoke_test_runs_the_new_program_under_the_service_flags(monkeypatch):
+    seen = []
+
+    def run(argv, **options):
+        seen.append((argv, options["timeout"], options["check"]))
+        return SimpleNamespace(returncode=len(seen) - 1, stderr=" ImportError: x \n")
+
+    monkeypatch.setattr(install_deploy.subprocess, "run", run)
+    install_deploy.smoke_test(Path("/tmp/new.pyz"))
+    assert seen == [(("/usr/bin/python3", "-I", "/tmp/new.pyz", "--help"), 60, False)]
+    with pytest.raises(install_deploy.InstallError, match="does not start: ImportError: x$"):
+        install_deploy.smoke_test(Path("/tmp/new.pyz"))
 
 
 def test_main_requires_root_and_reports_failures(monkeypatch, capsys):
@@ -197,7 +220,7 @@ def components(monkeypatch, tmp_path):
     monkeypatch.setattr(
         deploy_apply.install_deploy,
         "install",
-        lambda values, apply, root: calls.append(("deploy", values, root)),
+        lambda values, apply, root, start: calls.append(("deploy", values, root, start)),
     )
     return SimpleNamespace(folder=folder, calls=calls)
 
@@ -205,12 +228,12 @@ def components(monkeypatch, tmp_path):
 def test_apply_installs_only_the_deploy_service_without_components(components):
     source = Path("/releases/x/install")
     deploy_apply.apply(components.folder, source)
-    assert components.calls == [("deploy", {"FILE": "deploy.env"}, Path("/releases/x"))]
+    assert components.calls == [("deploy", {"FILE": "deploy.env"}, Path("/releases/x"), False)]
 
 
 @pytest.mark.parametrize(
     ("action", "expected"),
-    [("none", None), ("reload", False), ("start", False), ("disable", False), ("restart", True)],
+    [("none", False), ("reload", False), ("start", False), ("restart", True)],
 )
 def test_apply_runs_each_component_then_the_deploy_service(
     components, monkeypatch, capsys, action, expected
@@ -218,15 +241,33 @@ def test_apply_runs_each_component_then_the_deploy_service(
     for name in ("pressure.env", "vm.env"):
         (components.folder / name).write_text("")
     monkeypatch.setattr(deploy_apply.install_vm, "pending", lambda values, source: action)
+    monkeypatch.setattr(deploy_apply.install_vm, "enabled", lambda values: True)
     source = Path("/releases/x/install")
     deploy_apply.apply(components.folder, source)
-    vm = [] if expected is None else [("vm", source, expected)]
     assert components.calls == [
         ("pressure", {"FILE": "pressure.env"}, True),
-        *vm,
-        ("deploy", {"FILE": "deploy.env"}, Path("/releases/x")),
+        ("vm", source, expected),
+        ("deploy", {"FILE": "deploy.env"}, Path("/releases/x"), False),
     ]
-    assert f"VM pool: {action}." in capsys.readouterr().out
+    shown = "reload" if action == "none" else action
+    assert f"VM pool: {shown}." in capsys.readouterr().out
+
+
+def test_apply_leaves_a_switched_off_stopped_pool_alone(components, monkeypatch):
+    (components.folder / "vm.env").write_text("")
+    monkeypatch.setattr(deploy_apply.install_vm, "pending", lambda values, source: "none")
+    monkeypatch.setattr(deploy_apply.install_vm, "enabled", lambda values: False)
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert [call[0] for call in components.calls] == ["deploy"]
+
+
+def test_apply_refuses_to_turn_the_pool_off(components, monkeypatch):
+    for name in ("pressure.env", "vm.env"):
+        (components.folder / name).write_text("")
+    monkeypatch.setattr(deploy_apply.install_vm, "pending", lambda values, source: "disable")
+    with pytest.raises(deploy_apply.InstallError, match="ends running VM jobs"):
+        deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert components.calls == [("pressure", {"FILE": "pressure.env"}, True)]
 
 
 def test_apply_main_requires_root_and_reports_failures(monkeypatch, capsys, tmp_path):

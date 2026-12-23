@@ -4,8 +4,9 @@ The deploy service runs this module from the release folder, as root. Each setti
 the deploy settings folder enables one component:
 
 - `pressure.env`: the pressure governor, which restarts or reloads without stopping work;
-- `vm.env`: the VM pool, changed only when its code or settings differ, and restarted only
-  after its running VM jobs finish.
+- `vm.env`: the VM pool. A running pool is reloaded, which keeps its VMs, unless its code,
+  units or restart-only settings differ. Then it restarts after its running VM jobs finish.
+  The deploy service never turns the pool off.
 
 Last, the release reinstalls the deploy service from its own code.
 """
@@ -22,7 +23,7 @@ from engsys.config import read_env
 from engsys.evidence import EvidenceError
 
 from . import install_deploy, install_pressure, install_vm, pressure
-from .install_common import require_ubuntu
+from .install_common import InstallError, require_ubuntu
 
 
 def apply(folder: Path, source: Path) -> None:
@@ -42,11 +43,21 @@ def apply(folder: Path, source: Path) -> None:
     if pool.exists():
         values = read_env(pool)
         action = install_vm.pending(values, source)
+        if action == "none" and install_vm.enabled(values):
+            # A reload keeps running VMs. It also finishes an earlier apply that wrote the
+            # settings but failed before the controller loaded them.
+            action = "reload"
         print(f"VM pool: {action}.")
+        if action == "disable":
+            # Turning the pool off stops every VM at once. Leave that to the operator.
+            raise InstallError(
+                "vm.env turns the VM pool off, which ends running VM jobs. Turn it off with "
+                "the VM installer by hand, or remove vm.env to leave the pool alone."
+            )
         if action != "none":
             install_vm.install(values, apply=True, source=source, restart=action == "restart")
     print("Deploy service: apply.")
-    install_deploy.install(deploy_values, apply=True, root=source.parent)
+    install_deploy.install(deploy_values, apply=True, root=source.parent, start=False)
 
 
 def main(argv: list[str] | None = None) -> int:

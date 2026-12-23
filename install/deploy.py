@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -43,10 +44,15 @@ STATE_DIR = Path("/var/lib/engsys-deploy")
 REPOSITORY = STATE_DIR / "repository.git"
 RELEASES = STATE_DIR / "releases"
 STATE = STATE_DIR / "state.json"
+# The settings one run hashes and applies, copied so an edit during the run cannot split them.
+SNAPSHOT = STATE_DIR / "settings"
 LOCK = STATE_DIR / "lock"
 METRICS = "engsys-deploy.prom"
 KEEP_RELEASES = 3
 FETCH_TIMEOUT_SEC = 300
+# Archive exactly the committed files: ignore export-subst and export-ignore attributes in
+# the tree, which would change or drop files after the tree check.
+ATTRIBUTES = "* -export-subst -export-ignore\n"
 # GitHub's published SSH host key. https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
 GITHUB_HOST_KEY = (
     "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
@@ -56,6 +62,7 @@ BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
 PATH = re.compile(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 OUTCOMES = ("deployed", "current", "held", "failed", "error")
+OWNER = 0
 
 
 class DeployError(Exception):
@@ -95,6 +102,23 @@ def parse(values: dict[str, str]) -> Config:
         raise DeployError("Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path.")
     textfile = Path(exporter) if exporter else None
     return Config(url, Path(key), source, target, int(interval), textfile)
+
+
+def check_private(key: Path) -> None:
+    """Each run checks that only root can read the key or change its folder, so another account
+    cannot swap the key between runs."""
+    folder, info = key.parent.lstat(), key.lstat()
+    if (
+        not stat.S_ISDIR(folder.st_mode)
+        or folder.st_uid != OWNER
+        or folder.st_mode & 0o022
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != OWNER
+        or info.st_mode & 0o077
+    ):
+        raise DeployError(
+            f"The deploy key must be root's, mode 0600, in a folder only root can change: {key}."
+        )
 
 
 @dataclass
@@ -143,13 +167,19 @@ def save_state(path: Path, state: State) -> None:
     write_atomic(path, json.dumps(asdict(state), sort_keys=True) + "\n", 0o600)
 
 
-def settings_digest(folder: Path) -> str:
-    """A digest of the deploy settings and every component's settings."""
+def snapshot(folder: Path, target: Path) -> str:
+    """Copy the deploy settings and every component's settings into a fresh root-only folder,
+    and return their digest. The run applies the copy it hashed."""
     present = {
         name: read_env(folder / name)
         for name in ("deploy.env", *COMPONENTS)
         if name == "deploy.env" or (folder / name).exists()
     }
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(mode=0o700)
+    for name, values in present.items():
+        text = "".join(f"{key}={value}\n" for key, value in values.items())
+        write_atomic(target / name, text, 0o600)
     return hashlib.sha256(json.dumps(present, sort_keys=True).encode()).hexdigest()
 
 
@@ -162,7 +192,7 @@ class Git:
         ssh = (
             f"ssh -F /dev/null -i {self.config.key_file} -o IdentitiesOnly=yes "
             f"-o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes "
-            f"-o UserKnownHostsFile={KNOWN_HOSTS}"
+            f"-o UserKnownHostsFile={KNOWN_HOSTS} -o GlobalKnownHostsFile=none"
         )
         return {
             "PATH": "/usr/bin:/bin",
@@ -189,6 +219,9 @@ class Git:
     def fetch(self) -> None:
         if not self.repository.exists():
             self.run("init", "--quiet", "--bare")
+        info = self.repository / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        write_atomic(info / "attributes", ATTRIBUTES, 0o644)
         self.run(
             "fetch",
             "--quiet",
@@ -223,28 +256,46 @@ class Git:
         return self.run("archive", "--format=tar", commit, "install", "src")
 
 
-def check(git: Git, candidate: str, deployed: str | None) -> str:
-    """Return the source commit the candidate deploys, or explain why it cannot deploy."""
-    if deployed is not None and not git.ancestor(deployed, candidate):
-        raise DeployError(
-            f"{candidate[:12]} does not descend from the deployed {deployed[:12]}. "
-            "Roll back with a reviewed revert on the source branch, then promote it."
-        )
+def source_of(git: Git, commit: str) -> str:
+    """Return the source-branch commit a deployment-branch commit carries, or explain why it
+    carries none."""
     # An earlier fast-forward promotion left a source commit itself at the tip.
-    if git.ancestor(candidate, "refs/deploy/source"):
-        return candidate
+    if git.ancestor(commit, "refs/deploy/source"):
+        return commit
     # A promotion pull request merges the source commit as the second parent.
-    parents = git.parents(candidate)
+    parents = git.parents(commit)
     if len(parents) != 2:
-        raise DeployError(f"{candidate[:12]} is neither a source commit nor a promotion merge.")
+        raise DeployError(f"{commit[:12]} is neither a source commit nor a promotion merge.")
     source = parents[1]
-    if git.tree(candidate) != git.tree(source):
+    if git.tree(commit) != git.tree(source):
         raise DeployError(
-            f"{candidate[:12]} changes files outside {source[:12]}. Promote only from the "
+            f"{commit[:12]} changes files outside {source[:12]}. Promote only from the "
             "source branch, without changes made on the deployment branch."
         )
     if not git.ancestor(source, "refs/deploy/source"):
         raise DeployError(f"{source[:12]} is not on the source branch.")
+    return source
+
+
+def check(git: Git, candidate: str, deployed: str | None) -> str:
+    """Return the source commit the candidate deploys, or explain why it cannot deploy."""
+    rollback = (
+        "Roll back with a reviewed revert on the source branch, then promote it."
+    )
+    if deployed is not None and not git.ancestor(deployed, candidate):
+        raise DeployError(
+            f"{candidate[:12]} does not descend from the deployed {deployed[:12]}. {rollback}"
+        )
+    source = source_of(git, candidate)
+    # A merge of an older source commit descends from the deployed tip, yet its files are
+    # older. Require the source to move forward too.
+    if deployed is not None:
+        previous = source_of(git, deployed)
+        if not git.ancestor(previous, source):
+            raise DeployError(
+                f"{source[:12]} does not descend from the deployed source {previous[:12]}. "
+                f"{rollback}"
+            )
     return source
 
 
@@ -395,6 +446,8 @@ def run(*, retry: bool = False, now: Callable[[], float] = time.time) -> int:
             print("Another deploy is running.")
             return 0
         config = parse(read_env(SETTINGS))
+        check_private(config.key_file)
+        digest = snapshot(SETTINGS_DIR, SNAPSHOT)
         state = load_state(STATE)
         if retry:
             state.held = state.held_settings = None
@@ -403,9 +456,9 @@ def run(*, retry: bool = False, now: Callable[[], float] = time.time) -> int:
             config,
             git,
             state,
-            settings_digest(SETTINGS_DIR),
+            digest,
             stage_release=lambda commit: stage(git, commit),
-            apply_release=apply,
+            apply_release=lambda release: apply(release, SNAPSHOT),
             now=now,
         )
         state.counts[outcome] = state.counts.get(outcome, 0) + 1

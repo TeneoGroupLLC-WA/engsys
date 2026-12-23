@@ -104,7 +104,24 @@ def check_key(path: Path) -> None:
         raise InstallError(f"The deploy key must be a root-owned file with mode 0600: {path}.")
 
 
-def install(values: dict[str, str], *, apply: bool, root: Path) -> None:
+def smoke_test(program: Path) -> None:
+    """Run the new deployer's help under the service's interpreter and flags before it
+    replaces the working one, so a broken bundle cannot strand deployment."""
+    result = subprocess.run(
+        ("/usr/bin/python3", "-I", str(program), "--help"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise InstallError(f"The new deploy program does not start: {result.stderr.strip()}")
+
+
+def install(values: dict[str, str], *, apply: bool, root: Path, start: bool = True) -> None:
+    """Install the deploy service. `start` starts the timer: the operator's bootstrap does.
+    A deployed release only restarts a running timer, so a timer stopped for maintenance stays
+    stopped."""
     try:
         config = deploy.parse(values)
     except deploy.DeployError as error:
@@ -135,13 +152,15 @@ def install(values: dict[str, str], *, apply: bool, root: Path) -> None:
         for name, text in staged.items():
             (stage / name).write_text(text, encoding="utf-8")
         (stage / "engsys-deploy.pyz").write_bytes(zipapp(root))
+        smoke_test(stage / "engsys-deploy.pyz")
         publish(stage / "engsys-deploy.pyz", PROGRAM)
         publish(stage / "known_hosts", deploy.KNOWN_HOSTS)
         publish(stage / SERVICE, SYSTEMD / SERVICE)
         publish(stage / TIMER, SYSTEMD / TIMER)
         publish_journal(NAMESPACE, journal_retention(values), stage)
     command("systemctl", "daemon-reload", sudo=True)
-    command("systemctl", "enable", "--now", TIMER, sudo=True)
+    command("systemctl", "enable", TIMER, sudo=True)
+    command("systemctl", "start" if start else "try-restart", TIMER, sudo=True)
 
 
 def main(argv: list[str] | None = None) -> int:
