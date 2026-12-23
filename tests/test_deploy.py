@@ -663,8 +663,18 @@ def test_run_wires_the_real_stage_and_apply(monkeypatch, paths):
         deploy, "apply", lambda release, settings: applied.append((release, settings))
     )
     assert deploy.run() == 0
-    seen["apply"](Path("/releases/x"))
-    assert applied == [(Path("/releases/x"), paths.state / "settings")]
+    deploy.save_state(paths.state / "state.json", deploy.State("a" * 40, "digest"))
+    state = deploy.load_state(paths.state / "state.json")
+    monkeypatch.setattr(
+        deploy,
+        "apply",
+        lambda release, settings: applied.append(
+            (release, settings, deploy.load_state(paths.state / "state.json").settings)
+        ),
+    )
+    deploy.applying(state, Path("/releases/x"))
+    assert applied == [(Path("/releases/x"), paths.state / "settings", None)]
+    assert state.settings is None
     assert (paths.state / "settings" / "deploy.env").is_file()
     assert seen["stage"][1] == EXAMPLE and isinstance(seen["stage"][0], deploy.Git)
 
@@ -770,18 +780,28 @@ def test_main_retries_through_the_service_and_reports_errors(monkeypatch, capsys
     monkeypatch.setattr(deploy.os, "geteuid", lambda: 0)
     monkeypatch.setattr(deploy, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(deploy, "RETRY", tmp_path / "state" / "retry")
+    retry = tmp_path / "state" / "retry"
     started = []
-    monkeypatch.setattr(
-        deploy.subprocess,
-        "run",
-        lambda argv, check: started.append((argv, check)) or SimpleNamespace(returncode=3),
-    )
+    takes = {"at": 2}
+
+    def start(argv, check):
+        started.append((argv, check))
+        assert retry.stat().st_mode & 0o777 == 0o600
+        if len(started) == takes["at"]:
+            retry.unlink()
+        return SimpleNamespace(returncode=3)
+
+    monkeypatch.setattr(deploy.subprocess, "run", start)
     ran = []
     monkeypatch.setattr(deploy, "run", lambda: ran.append(True) or 0)
     assert deploy.main(["--retry"]) == 3
-    assert started == [(("systemctl", "start", "engsys-deploy.service"), False)]
-    assert (tmp_path / "state" / "retry").stat().st_mode & 0o777 == 0o600
+    assert started == [(("systemctl", "start", "engsys-deploy.service"), False)] * 2
     assert (tmp_path / "state").stat().st_mode & 0o777 == 0o700
+    started.clear()
+    takes["at"] = 0
+    assert deploy.main(["--retry"]) == 1
+    assert len(started) == 3
+    assert "did not take the retry request" in capsys.readouterr().err
     assert ran == []
     assert deploy.main([]) == 0
     assert ran == [True]

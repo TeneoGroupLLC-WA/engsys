@@ -48,6 +48,7 @@ STATE = STATE_DIR / "state.json"
 KEY_ROOT = "/etc"
 # `--retry` leaves this request and starts the service, so the retry runs under systemd.
 RETRY = STATE_DIR / "retry"
+RETRY_STARTS = 3
 # The settings one run hashes and applies, copied so an edit during the run cannot split them.
 SNAPSHOT = STATE_DIR / "settings"
 LOCK = STATE_DIR / "lock"
@@ -444,6 +445,14 @@ def deploy(
     return "deployed"
 
 
+def applying(state: State, release: Path) -> None:
+    """Forget the deployed settings on disk before changing the host, so a run that stops
+    partway, even by a reboot, never leaves a record that the host matches them."""
+    state.settings = None
+    save_state(STATE, state)
+    apply(release, SNAPSHOT)
+
+
 def run(*, now: Callable[[], float] = time.time) -> int:
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     STATE_DIR.chmod(0o700)
@@ -471,7 +480,7 @@ def run(*, now: Callable[[], float] = time.time) -> int:
                 state,
                 digest,
                 stage_release=lambda commit: stage(git, commit),
-                apply_release=lambda release: apply(release, SNAPSHOT),
+                apply_release=lambda release: applying(state, release),
                 now=now,
             )
         state.counts[outcome] = state.counts.get(outcome, 0) + 1
@@ -497,9 +506,16 @@ def main(argv: list[str] | None = None) -> int:
             # Run the retry as the service, so maintenance checks and the lock see it.
             STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_atomic(RETRY, "", 0o600)
-            return subprocess.run(
-                ("systemctl", "start", "engsys-deploy.service"), check=False
-            ).returncode
+            # A start merges into a run already past its request check, so start again while
+            # the request is still there.
+            for _ in range(RETRY_STARTS):
+                code = subprocess.run(
+                    ("systemctl", "start", "engsys-deploy.service"), check=False
+                ).returncode
+                if not RETRY.exists():
+                    return code
+            print("The deploy service did not take the retry request.", file=sys.stderr)
+            return 1
         return run()
     except (DeployError, EvidenceError, OSError, ValueError) as error:
         print(f"Deploy stopped: {error}", file=sys.stderr)
