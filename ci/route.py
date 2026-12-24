@@ -17,15 +17,22 @@ import re
 import sys
 from collections.abc import Mapping
 
-LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
-GROUP = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
-BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,254}")
-EVENT = re.compile(r"[a-z_]+")
-COUNT = re.compile(r"[1-9][0-9]{0,5}")
+LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", re.ASCII)
+GROUP = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", re.ASCII)
+# A pinned GitHub-hosted image, never a floating or self-hosted label.
+HOSTED = re.compile(
+    r"ubuntu-[0-9]{2}\.[0-9]{2}(-arm)?|windows-([0-9]{4}|11-arm)|macos-[0-9]{2}(-intel|-large|-xlarge)?",
+    re.ASCII,
+)
+BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./+-]{0,254}", re.ASCII)
+EVENT = re.compile(r"[a-z_]+", re.ASCII)
+COUNT = re.compile(r"[1-9][0-9]{0,17}", re.ASCII)
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", re.ASCII)
 REVIEWED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
 PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
-REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 MATRIX_LIMIT = 256
+HOST = ("ENGSYS_RUNNER_LABEL", "ENGSYS_GITHUB_RUNNER_GROUP")
+VM = ("ENGSYS_VM_LABEL", "ENGSYS_VM_RUNNER_GROUP")
 
 
 class RouteError(Exception):
@@ -51,20 +58,33 @@ def count(values: Mapping[str, str], name: str, *, limit: int | None = None) -> 
     return number
 
 
-def self_hosted(values: Mapping[str, str], label_name: str, group_name: str) -> str:
+def pool(values: Mapping[str, str], names: tuple[str, str]) -> tuple[str, str] | None:
+    """Return a pool's (label, group), or None if the repository does not use it."""
+    label_name, group_name = names
     label = values.get(label_name, "")
     group = values.get(group_name, "")
+    if not label and not group:
+        return None
     if not LABEL.fullmatch(label):
         raise RouteError(f"Missing or invalid {label_name}.")
     if not GROUP.fullmatch(group):
         raise RouteError(f"Missing or invalid {group_name}.")
+    return label, group
+
+
+def selector(chosen: tuple[str, str] | None, names: tuple[str, str]) -> str:
+    if chosen is None:
+        raise RouteError(f"This run needs {names[0]} and {names[1]}.")
+    label, group = chosen
     return json.dumps({"group": group, "labels": label})
 
 
-def hosted(values: Mapping[str, str]) -> str:
+def hosted(values: Mapping[str, str], *, required: bool) -> str | None:
     label = values.get("ENGSYS_HOSTED_LABEL", "")
-    if not LABEL.fullmatch(label) or label.endswith("-latest"):
-        raise RouteError("ENGSYS_HOSTED_LABEL must name an exact GitHub-hosted image.")
+    if not label and not required:
+        return None
+    if not HOSTED.fullmatch(label):
+        raise RouteError("ENGSYS_HOSTED_LABEL must name a pinned GitHub-hosted image.")
     return json.dumps(label)
 
 
@@ -76,15 +96,29 @@ def allowed_events(values: Mapping[str, str]) -> frozenset[str]:
     return events
 
 
-def reviewed(values: Mapping[str, str], event: str) -> bool:
+def default_branch(values: Mapping[str, str]) -> str:
     branch = values.get("ENGSYS_DEFAULT_BRANCH", "")
-    if not BRANCH.fullmatch(branch):
+    parts = branch.split("/")
+    if (
+        not BRANCH.fullmatch(branch)
+        or ".." in branch
+        or branch.endswith((".", ".lock"))
+        or any(not part or part.startswith(".") for part in parts)
+    ):
         raise RouteError("Missing or invalid ENGSYS_DEFAULT_BRANCH.")
-    return (
-        event in REVIEWED_EVENTS
-        and values.get("GITHUB_REF") == f"refs/heads/{branch}"
-        and values.get("GITHUB_REF_PROTECTED") == "true"
-    )
+    return branch
+
+
+def reviewed(values: Mapping[str, str], event: str) -> bool:
+    branch = default_branch(values)
+    if event not in REVIEWED_EVENTS:
+        return False
+    protected = values.get("GITHUB_REF_PROTECTED", "")
+    if protected not in {"true", "false"}:
+        raise RouteError("GITHUB_REF_PROTECTED must be true or false.")
+    if not values.get("GITHUB_REF", "").startswith("refs/"):
+        raise RouteError("Missing or invalid GITHUB_REF.")
+    return values["GITHUB_REF"] == f"refs/heads/{branch}" and protected == "true"
 
 
 def pull_request_source(values: Mapping[str, str]) -> str:
@@ -96,6 +130,8 @@ def pull_request_source(values: Mapping[str, str]) -> str:
     if not REPOSITORY.fullmatch(repository):
         raise RouteError("Missing or invalid GITHUB_REPOSITORY.")
     head = values.get("ENGSYS_HEAD_REPOSITORY", "")
+    if head and not REPOSITORY.fullmatch(head):
+        raise RouteError("Invalid ENGSYS_HEAD_REPOSITORY.")
     if head.lower() == repository.lower():
         return "same-repository"
     return "fork"
@@ -115,39 +151,44 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
     fallback = flag(values, "ENGSYS_FALLBACK")
     forced = flag(values, "ENGSYS_FALLBACK_FORCE")
     is_reviewed = reviewed(values, event)
+    # Validate every setting on every run, so a bad value shows before it is needed.
+    shards = count(values, "ENGSYS_MUTATION_SHARDS_PER_JOB")
+    hosted_shards = count(values, "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB")
+    max_jobs = count(values, "ENGSYS_MUTATION_MAX_JOBS", limit=MATRIX_LIMIT)
+    min_mutants = count(values, "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD")
+    github = hosted(values, required=owner == "User" or visibility == "public")
+    host = pool(values, HOST)
+    vm = pool(values, VM)
+    if host and vm and (host[0] == vm[0] or host[1] == vm[1]):
+        raise RouteError("The host pool and the VM pool must not share a label or group.")
+    if owner == "Organization" and host is None and vm is None:
+        raise RouteError("An organization repository needs the host pool or the VM pool.")
 
     outputs: dict[str, str] = {}
-    if owner == "User" or (visibility == "public" and (fallback or forced)):
-        runner = hosted(values)
-        outputs["data-runner"] = runner
-        outputs["code-runner"] = runner
-        outputs["vm-runner"] = runner
-        shards = count(values, "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB")
+    if github is not None and (
+        owner == "User" or (visibility == "public" and (fallback or forced))
+    ):
+        outputs["data-runner"] = github
+        outputs["code-runner"] = github
+        outputs["vm-runner"] = github
+        shards = hosted_shards
     elif event == "pull_request_target":
-        outputs["data-runner"] = self_hosted(
-            values, "ENGSYS_RUNNER_LABEL", "ENGSYS_GITHUB_RUNNER_GROUP"
-        )
-        shards = count(values, "ENGSYS_MUTATION_SHARDS_PER_JOB")
+        outputs["data-runner"] = selector(host, HOST)
     elif is_reviewed:
-        host = self_hosted(values, "ENGSYS_RUNNER_LABEL", "ENGSYS_GITHUB_RUNNER_GROUP")
-        outputs["data-runner"] = host
-        outputs["code-runner"] = host
-        # A repository that uses no VM pool leaves both VM settings unset.
-        if values.get("ENGSYS_VM_LABEL") or values.get("ENGSYS_VM_RUNNER_GROUP"):
-            outputs["vm-runner"] = self_hosted(values, "ENGSYS_VM_LABEL", "ENGSYS_VM_RUNNER_GROUP")
-        shards = count(values, "ENGSYS_MUTATION_SHARDS_PER_JOB")
+        outputs["data-runner"] = selector(host, HOST)
+        outputs["code-runner"] = outputs["data-runner"]
+        if vm is not None:
+            outputs["vm-runner"] = selector(vm, VM)
     else:
-        vm = self_hosted(values, "ENGSYS_VM_LABEL", "ENGSYS_VM_RUNNER_GROUP")
-        outputs["data-runner"] = vm
-        outputs["code-runner"] = vm
-        outputs["vm-runner"] = vm
-        shards = count(values, "ENGSYS_MUTATION_SHARDS_PER_JOB")
+        outputs["data-runner"] = selector(vm, VM)
+        outputs["code-runner"] = outputs["data-runner"]
+        outputs["vm-runner"] = outputs["data-runner"]
 
     if event in PULL_REQUEST_EVENTS:
         outputs["pull-request-source"] = pull_request_source(values)
     outputs["shards-per-job"] = str(shards)
-    outputs["max-jobs"] = str(count(values, "ENGSYS_MUTATION_MAX_JOBS", limit=MATRIX_LIMIT))
-    outputs["min-mutants-per-shard"] = str(count(values, "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD"))
+    outputs["max-jobs"] = str(max_jobs)
+    outputs["min-mutants-per-shard"] = str(min_mutants)
     return outputs
 
 

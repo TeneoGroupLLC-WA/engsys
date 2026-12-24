@@ -122,7 +122,6 @@ def test_reviewed_run_with_half_a_vm_pool_fails(key: str, value: None) -> None:
     [
         {"GITHUB_REF": "refs/heads/feature"},
         {"GITHUB_REF_PROTECTED": "false"},
-        {"GITHUB_REF_PROTECTED": None},
         {"GITHUB_REF": "refs/heads/main/x"},
     ],
 )
@@ -179,7 +178,9 @@ def test_user_owned_repositories_use_github_hosted() -> None:
         ENGSYS_OWNER_TYPE="User",
         ENGSYS_REPOSITORY_VISIBILITY="private",
         ENGSYS_VM_LABEL=None,
+        ENGSYS_VM_RUNNER_GROUP=None,
         ENGSYS_RUNNER_LABEL=None,
+        ENGSYS_GITHUB_RUNNER_GROUP=None,
     )
     outputs = route.route(values)
     assert outputs["code-runner"] == HOSTED
@@ -282,10 +283,41 @@ def test_longest_names_are_accepted() -> None:
     )
 
 
-@pytest.mark.parametrize("label", ["", "ubuntu-latest", "ubuntu latest", "x" * 101])
-def test_hosted_label_must_be_exact(label: str) -> None:
-    message = failure(settings(ENGSYS_FALLBACK="true", ENGSYS_HOSTED_LABEL=label))
-    assert message == "ENGSYS_HOSTED_LABEL must name an exact GitHub-hosted image."
+@pytest.mark.parametrize(
+    "label",
+    [
+        "",
+        "ubuntu-latest",
+        "self-hosted",
+        "engsys-host",
+        "ubuntu-26.04 ",
+        "ubuntu-26.04\nx=1",
+        "macos-latest-xlarge",
+        "ubuntu-2604",
+        "windows-11",
+    ],
+)
+def test_hosted_label_must_be_a_pinned_image(label: str) -> None:
+    message = failure(settings(ENGSYS_HOSTED_LABEL=label))
+    assert message == "ENGSYS_HOSTED_LABEL must name a pinned GitHub-hosted image."
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "ubuntu-24.04",
+        "ubuntu-24.04-arm",
+        "windows-2025",
+        "windows-11-arm",
+        "macos-15",
+        "macos-15-intel",
+        "macos-15-large",
+        "macos-15-xlarge",
+    ],
+)
+def test_pinned_hosted_images_are_accepted(label: str) -> None:
+    outputs = route.route(settings(ENGSYS_FALLBACK="true", ENGSYS_HOSTED_LABEL=label))
+    assert outputs["code-runner"] == json.dumps(label)
 
 
 @pytest.mark.parametrize(
@@ -296,7 +328,7 @@ def test_hosted_label_must_be_exact(label: str) -> None:
         "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD",
     ],
 )
-@pytest.mark.parametrize("value", ["", "0", "-1", "01", "1.5", "1234567", None])
+@pytest.mark.parametrize("value", ["", "0", "-1", "01", "1.5", "1" * 19, " 1", None])
 def test_mutation_settings_must_be_positive(name: str, value: str | None) -> None:
     assert failure(settings(**{name: value})) == f"{name} must be a positive whole number."
 
@@ -307,9 +339,10 @@ def test_hosted_shards_are_validated_during_fallback(value: str) -> None:
     assert "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB" in failure(values)
 
 
-def test_hosted_shards_are_not_needed_without_fallback() -> None:
-    values = settings(ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB=None, ENGSYS_HOSTED_LABEL=None)
-    assert route.route(values)["shards-per-job"] == "4"
+@pytest.mark.parametrize("value", ["0", None])
+def test_hosted_shards_are_checked_without_fallback(value: str | None) -> None:
+    values = settings(ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB=value)
+    assert "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB" in failure(values)
 
 
 def test_max_jobs_stays_within_the_matrix_limit() -> None:
@@ -319,8 +352,9 @@ def test_max_jobs_stays_within_the_matrix_limit() -> None:
 
 
 def test_large_counts_are_accepted() -> None:
-    outputs = route.route(settings(ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD="999999"))
-    assert outputs["min-mutants-per-shard"] == "999999"
+    big = "9" * 18
+    outputs = route.route(settings(ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD=big))
+    assert outputs["min-mutants-per-shard"] == big
 
 
 def test_main_prints_outputs(capsys: pytest.CaptureFixture[str]) -> None:
@@ -402,3 +436,147 @@ def test_long_repository_names_are_accepted() -> None:
     values = settings(GITHUB_REPOSITORY=name, ENGSYS_HEAD_REPOSITORY=name)
     assert route.route(values)["pull-request-source"] == "same-repository"
     assert failure(settings(GITHUB_REPOSITORY="o" * 101 + "/r")).startswith("Missing")
+
+
+@pytest.mark.parametrize(
+    ("values", "keys"),
+    [
+        (settings(), {"data-runner", "code-runner", "vm-runner", "pull-request-source"}),
+        (
+            settings(
+                ENGSYS_ALLOWED_EVENTS="pull_request_target",
+                GITHUB_EVENT_NAME="pull_request_target",
+            ),
+            {"data-runner", "pull-request-source"},
+        ),
+        (reviewed(), {"data-runner", "code-runner", "vm-runner"}),
+        (
+            reviewed(ENGSYS_VM_LABEL=None, ENGSYS_VM_RUNNER_GROUP=None),
+            {"data-runner", "code-runner"},
+        ),
+        (
+            settings(ENGSYS_FALLBACK="true"),
+            {"data-runner", "code-runner", "vm-runner", "pull-request-source"},
+        ),
+        (reviewed(ENGSYS_FALLBACK="true"), {"data-runner", "code-runner", "vm-runner"}),
+    ],
+)
+def test_each_route_publishes_exactly_its_outputs(values: dict[str, str], keys: set[str]) -> None:
+    common = {"shards-per-job", "max-jobs", "min-mutants-per-shard"}
+    assert set(route.route(values)) == keys | common
+
+
+@pytest.mark.parametrize(
+    ("label", "group"),
+    [("engsys-host", "vm-group"), ("engsys-vm", "host-group")],
+)
+def test_pools_must_not_overlap(label: str, group: str) -> None:
+    message = failure(settings(ENGSYS_VM_LABEL=label, ENGSYS_VM_RUNNER_GROUP=group))
+    assert message == "The host pool and the VM pool must not share a label or group."
+
+
+def test_an_organization_repository_needs_a_pool() -> None:
+    values = settings(
+        ENGSYS_VM_LABEL=None,
+        ENGSYS_VM_RUNNER_GROUP=None,
+        ENGSYS_RUNNER_LABEL=None,
+        ENGSYS_GITHUB_RUNNER_GROUP=None,
+    )
+    assert failure(values) == "An organization repository needs the host pool or the VM pool."
+
+
+def test_a_pull_request_needs_the_vm_pool() -> None:
+    values = settings(ENGSYS_VM_LABEL=None, ENGSYS_VM_RUNNER_GROUP=None)
+    assert failure(values) == "This run needs ENGSYS_VM_LABEL and ENGSYS_VM_RUNNER_GROUP."
+
+
+def test_reviewed_runs_and_data_runs_need_the_host_pool() -> None:
+    message = "This run needs ENGSYS_RUNNER_LABEL and ENGSYS_GITHUB_RUNNER_GROUP."
+    no_host = {"ENGSYS_RUNNER_LABEL": None, "ENGSYS_GITHUB_RUNNER_GROUP": None}
+    assert failure(reviewed(**no_host)) == message
+    target = settings(
+        ENGSYS_ALLOWED_EVENTS="pull_request_target",
+        GITHUB_EVENT_NAME="pull_request_target",
+        **no_host,
+    )
+    assert failure(target) == message
+
+
+def test_a_vm_only_organization_runs_pull_requests() -> None:
+    values = settings(ENGSYS_RUNNER_LABEL=None, ENGSYS_GITHUB_RUNNER_GROUP=None)
+    assert route.route(values)["code-runner"] == VM
+
+
+@pytest.mark.parametrize("visibility", ["private", "internal"])
+def test_hosted_label_is_optional_for_private_repositories(visibility: str) -> None:
+    values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_HOSTED_LABEL=None)
+    assert route.route(values)["code-runner"] == VM
+    values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_HOSTED_LABEL="bad")
+    assert "ENGSYS_HOSTED_LABEL" in failure(values)
+
+
+def test_public_repositories_need_the_hosted_label() -> None:
+    assert "ENGSYS_HOSTED_LABEL" in failure(settings(ENGSYS_HOSTED_LABEL=None))
+
+
+@pytest.mark.parametrize("label", ["engsys-vm\n", "engsys\tvm", "engsys-vm\r"])
+def test_control_characters_in_labels_fail(label: str) -> None:
+    assert failure(settings(ENGSYS_VM_LABEL=label)) == "Missing or invalid ENGSYS_VM_LABEL."
+
+
+@pytest.mark.parametrize(
+    "branch",
+    ["release+stable", "release/2.0", "a_b-c.d", "_x"],
+)
+def test_valid_branch_names_are_accepted(branch: str) -> None:
+    values = reviewed(ENGSYS_DEFAULT_BRANCH=branch, GITHUB_REF=f"refs/heads/{branch}")
+    assert route.route(values)["code-runner"] == HOST
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "release..stable",
+        "a//b",
+        "a/",
+        "a.",
+        "a.lock",
+        "a/.hidden",
+        ".hidden",
+        "/a",
+        "a b",
+        "k\u212a",
+    ],
+)
+def test_invalid_branch_names_fail(branch: str) -> None:
+    assert (
+        failure(settings(ENGSYS_DEFAULT_BRANCH=branch))
+        == "Missing or invalid ENGSYS_DEFAULT_BRANCH."
+    )
+
+
+@pytest.mark.parametrize("protected", [None, "", "yes", "True"])
+def test_reviewed_events_need_a_protection_flag(protected: str | None) -> None:
+    values = reviewed(GITHUB_REF_PROTECTED=protected)
+    if protected is None:
+        values.pop("GITHUB_REF_PROTECTED", None)
+    assert failure(values) == "GITHUB_REF_PROTECTED must be true or false."
+
+
+@pytest.mark.parametrize("ref", [None, "", "main", "heads/main"])
+def test_reviewed_events_need_a_ref(ref: str | None) -> None:
+    values = reviewed(GITHUB_REF=ref)
+    if ref is None:
+        values.pop("GITHUB_REF", None)
+    assert failure(values) == "Missing or invalid GITHUB_REF."
+
+
+def test_pull_requests_do_not_need_the_protection_flag() -> None:
+    values = settings(GITHUB_REF_PROTECTED=None, GITHUB_REF=None)
+    assert route.route(values)["code-runner"] == VM
+
+
+@pytest.mark.parametrize("head", ["example-org/k\u212aite", "a/b/c", "fork", " x/y"])
+def test_malformed_head_repositories_fail(head: str) -> None:
+    values = settings(GITHUB_REPOSITORY="example-org/kite", ENGSYS_HEAD_REPOSITORY=head)
+    assert failure(values) == "Invalid ENGSYS_HEAD_REPOSITORY."
