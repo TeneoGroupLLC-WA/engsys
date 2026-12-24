@@ -1,22 +1,29 @@
 # CI/CD guidance
 
-Status: proposed. This page sets the rules every repository that engsys serves follows to build, test, promote, and deploy code. It says what must be true, not which jobs a repository has. Each repository records how it follows these rules in its own document. The pull request that implements this page updates the [technical design](technical-design.md), [architecture](architecture.md), and [deployment](deployment.md) contracts where it changes them.
+Status: proposed. This page sets the rules every repository that engsys serves follows to build, test, promote, and deploy code. It says what must be true, not which jobs a repository has. Each repository records how it follows these rules in its own document. The pull request that implements this page updates the [technical design](technical-design.md), [architecture](architecture.md), [deployment](deployment.md), and [VM runner](vm-runners.md) contracts where it changes them.
 
 ## The rule
 
-**Code that has not been reviewed runs only on a runner that is destroyed after the job. Reviewed code may run on a persistent runner only in a private repository whose writers are all trusted. A persistent runner may read unreviewed files as data, only from a workflow and tools that the pull request cannot change.**
+**Code from a pull request never executes on a persistent runner.**
 
-Running repository code includes more than tests. Building the package, `uv sync`, `uv run`, project scripts, test fixtures, and tool plugins that the repository's configuration names all run repository code.
+Anyone can open a pull request, and its code may be malicious. A job executes a pull request's code when it runs the pull request's tests, scripts, or build, installs its project, or runs a tool that loads code its configuration names, such as a type checker's plugins. Installing a package counts too: a package can run code when it is built or installed, and a pull request chooses its own dependencies. Those jobs run on a single-use runner, destroyed after the job.
 
-A pull request controls its own workflow file. A job in a `pull_request` workflow can therefore run anything, whatever the default branch's version of that job does. "This job only reads files" holds only when the pull request cannot change the job. The [data-only lane](#data-only-lane) is built on that condition.
+Prevetted packages are the exception. A persistent runner may install a package only if it is pinned by hash in the default branch's lockfile, which a code owner reviewed. Reading a pull request's lockfile as data, for example to audit its dependencies, installs nothing and is allowed.
+
+Two kinds of job may use the persistent runners, which are faster and cheaper:
+
+- **Jobs that run reviewed code.** Code on the protected default branch merged through a reviewed pull request. This holds for public repositories too.
+- **Jobs that read a pull request's files as data,** in the [data-only lane](#data-only-lane), from a workflow and tools that the pull request cannot change.
+
+A pull request controls its own workflow file. A job in a `pull_request` workflow can therefore run anything, whatever the default branch's version of that job does. That is why the data-only lane uses workflows the pull request cannot edit.
 
 ## Runners
 
 | Runner | Lifetime | Use |
 | --- | --- | --- |
 | GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, and a public repository's jobs during a [fallback](#fallback). |
-| VM pool | One job, then destroyed | Jobs that run unreviewed code, jobs of a public repository that run code, and jobs that need root, a container engine, or netlink, which the host sandbox blocks. |
-| Host pool | Persistent | The data-only lane, and default-branch jobs that run code in a private repository whose writers are all trusted. |
+| VM pool | One job, then destroyed | Jobs that execute a pull request's code, and jobs that need root, a container engine, or netlink, which the host sandbox blocks. |
+| Host pool | Persistent | The data-only lane, and jobs on the protected default branch. |
 
 How many runners or VMs a host offers depends on its hardware and is set in its configuration. This guidance assumes no size, and neither may a repository's workflows. Each job takes one runner, and on the VM pool one VM boot. When jobs outnumber free runners, they queue. Size each host when planning its deployment, from the pipelines it serves and its measured memory use.
 
@@ -27,30 +34,34 @@ Every job belongs to one lane. The lane decides where it runs.
 | Lane | What the job does | Workflow | Runner |
 | --- | --- | --- | --- |
 | Control | Picks runners, or checks other jobs' results | Any | GitHub-hosted |
-| Data-only | Reads repository files as data, with tools and settings from the default branch | `pull_request_target` on pull requests; `push` on the default branch | Host pool |
-| Code | Runs repository code: builds, tests, type checks with plugins, project scripts | `pull_request` or `push` | VM pool, or the host pool for reviewed code of a trusted private repository |
+| Data-only | Reads a pull request's files as data, with tools and settings from the default branch | `pull_request_target` | Host pool |
+| Code | Executes repository code: builds, tests, type checks with plugins, project scripts | `pull_request`, `push`, `schedule`, `workflow_dispatch` | See [Routing](#routing) |
 | Report reader | Reads reports or artifacts that a code-lane run produced | Same workflow as the producer | GitHub-hosted, or inside the producing job |
 | Release | Holds deployment or release credentials | Approved events and refs only | GitHub-hosted, or a dedicated runner (see [Exceptions](#exceptions)) |
 
+On a push to the default branch, the data-only lane's checks run as ordinary jobs on the host pool, because the code is reviewed.
+
 ## Routing
 
-A guard job runs first, on a GitHub-hosted runner, and picks the runner for each code-lane job. The first matching row applies. Anything not listed goes to the VM pool.
+A guard job runs first, on a GitHub-hosted runner, and picks the runner for each job that is not a control job. The first matching row applies. Anything not listed goes to the VM pool.
 
-| Repository | Event | Code-lane runner |
-| --- | --- | --- |
-| Public | Any, while a fallback is active | GitHub-hosted |
-| Outside an organization | Any | GitHub-hosted |
-| Any | Pull request, from the same repository or a fork | VM pool |
-| Public | Push, manual dispatch, schedule | VM pool |
-| Private or internal, trusted writers | Push or manual dispatch on the protected default branch | Host pool |
-| Private or internal | Schedule, or any other event | VM pool |
+| Case | Runner |
+| --- | --- |
+| The job needs Windows or macOS | GitHub-hosted |
+| A public repository while a fallback is active | GitHub-hosted |
+| A repository outside an organization | GitHub-hosted |
+| A data-only job on a pull request | Host pool |
+| Any other job on a pull request, from the same repository or a fork | VM pool |
+| The job needs root, a container engine, or netlink | VM pool |
+| `push`, `schedule`, or `workflow_dispatch` on the protected default branch | Host pool |
+| `schedule` or `workflow_dispatch` on any other ref | VM pool |
 
 ### Routing guard
 
-The guard is one job, `Deployed configuration`, at the start of every workflow that has lane jobs.
+The guard is one job at the start of every workflow that has lane jobs. Its name is unique to its workflow, for example `Route (data)` and `Route (code)`.
 
-- **Its code** is a Python entry point that uses only the standard library, so it needs no `uv sync`. On a pull request, the guard checks out the default branch into its own directory and runs the entry point from there with `python3 -I`. It never runs code from the pull request.
-- **Its inputs** are the event context and Actions variables: the repository's visibility, the event name, the ref and whether it is protected, the labels and runner groups of each pool, the fallback variable, and the mutation settings.
+- **Its code** is one standalone Python script that uses only the standard library, so it needs no `uv sync` and no import path. On a pull request, the guard checks out the default branch into its own directory and runs the script from there with `python3 -I`. It never runs code from the pull request.
+- **Its inputs** are the event context and Actions variables: the repository's visibility and owner type, the event name, the ref and whether it is protected, the labels and runner groups of each pool, the fallback variables, and the mutation settings. Event fields reach the script through `env:`, never through `${{ }}` inside a `run:` step, because a branch name can carry shell commands.
 - **Its outputs** are one `runs-on` value per lane, each a JSON string, and the mutation settings for the chosen runner:
 
   | Output | Value |
@@ -59,74 +70,85 @@ The guard is one job, `Deployed configuration`, at the start of every workflow t
   | `data-runner` | The same form, for the data-only lane |
   | `shards-per-job` | Mutation shards per job on the chosen code-lane runner |
 
-- **Jobs read the answer** with `runs-on: ${{ fromJSON(needs.guard.outputs.code-runner) }}`, or `data-runner` in the data-only lane. The data-only lane's workflow runs its own guard job, from its own default-branch checkout.
-- **It fails closed.** A missing or invalid setting fails the guard, and every job that needs it fails with it. No job falls back to another pool on its own.
+- **Jobs read the answer** with `runs-on: ${{ fromJSON(needs.guard.outputs.code-runner) }}`, or `data-runner` in the data-only lane.
+- **It fails closed.** A missing or invalid label, group, or mutation setting fails the guard, and every job that needs it fails with it. An absent `ENGSYS_FALLBACK` or `ENGSYS_FALLBACK_FORCE` is normal and means no fallback. Any value other than `true` fails.
 
-Runner groups enforce the routing on GitHub's side:
+Runner groups enforce the routing on GitHub's side, apart from the guard:
 
-- The VM pool's group allows only enrolled repositories, and all of their workflows. Pull request runs use merge refs, which a workflow restriction would not match.
-- The host pool's group allows only workflows loaded from the protected default branch. `pull_request_target` loads from there, so the data-only lane qualifies. A `pull_request` workflow does not, so a pull request that edits its own `runs-on` cannot reach a persistent runner.
+- The host pool's group lists each allowed workflow exactly, as `organization/repository/.github/workflows/file.yml@refs/heads/<default branch>`, with no patterns. A `pull_request` workflow runs from a merge ref, so it never matches. A pull request that edits its own `runs-on` cannot reach a persistent runner.
+- Host-pool workflows are never reusable. Each host-pool job also fails at once unless `github.event_name` is one its workflow allows, so a call from another workflow cannot use it.
+- The VM pool's group lists its enrolled repositories and allows all of their workflows, because pull request runs use merge refs that a workflow restriction would not match. Release jobs never use it.
 
-Set the fork approval policy of every public repository to **Require approval for all external contributors**. That policy does not cover organization members and collaborators, whose pull requests run at once. Read a pull request's workflow and build changes before approving its run.
+Check before enforcing that a `pull_request_target` run matches its exact workflow entry, with a test pull request from a fork.
 
 ## Data-only lane
 
-The data-only lane runs short checks on the fast persistent runners without running the pull request's code. A job may join the lane only if every rule below holds:
+The data-only lane runs short checks of a pull request on the persistent runners without executing anything from it. A job may join the lane only if every rule below holds:
 
-1. **The workflow comes from the default branch.** On pull requests, use `pull_request_target`, which always loads the workflow file from the base branch. The pull request cannot change the job list, the steps, or the tools.
-2. **The tools come from the default branch.** Install each tool at the version pinned in the default branch's lockfile, in a directory separate from the pull request's files. Never run `uv`, a build backend, or any script from inside the pull request's tree.
-3. **The settings come from the default branch.** Pass every tool the default branch's configuration explicitly, and stop it from discovering configuration in the pull request's tree. A tool that follows a path from configuration could read a host file. Allowlists and ignore files also come from the default branch, so a pull request cannot silence its own findings. A pull request's changes to tool settings take effect after it merges.
-4. **The files are inert.** Before any tool runs, list the pull request's tree from Git objects. Refuse the run if the tree holds a symbolic link or a submodule. A symbolic link could point a scanner at the runner's credentials, and the scanner could print them into a public log. Check out without Git LFS and without filters.
-5. **The job has no authority.** Set `permissions: contents: read` explicitly, because `pull_request_target` grants a write token by default. Give the job no secrets.
-6. **Its results are required.** One always-evaluated job, `Data-only gate`, in the lane's workflow checks every lane job and fails on any failed, skipped, cancelled, or missing one. Require `Data-only gate` on the default branch. Because the workflow loads from the default branch, a pull request cannot edit what the gate checks.
-7. **The event is allowed for the lane's workflows only.** GitHub blocks `pull_request_target` on public repositories by default, unless an Actions policy allows it. Name the lane's workflow files with a fixed prefix, such as `.github/workflows/data-*.yml`. Then create an Actions policy, at the repository or organization, under **Settings → Actions → Policies**:
+1. **The workflow comes from the default branch.** Use `pull_request_target`, which always loads the workflow file from the base branch, so the pull request cannot change the job list, the steps, or the tools.
+2. **The tools come from the default branch.** Check out the default branch into `trusted/` at the workflow's own commit. Install each tool there from the default branch's hash-pinned lockfile, with no package source the pull request names and without installing any project from the pull request. Never run `uv`, a build backend, a script, or an action from the pull request's files. A dependency audit parses the pull request's lockfile as data, refuses any source other than the registry, and installs nothing from it.
+3. **The settings come from the default branch.** Pass every tool the default branch's settings explicitly, and turn off its discovery of settings and ignore files in the pull request's files. Where a tool can ignore inline suppressions, such as `nosec` or allow comments, turn that on. A suppression the tool cannot ignore appears in the pull request's diff, where the code owner reviews it.
+4. **The files are inert.** Do not use a checkout action for the pull request's files. Fetch the pull request's commit into a fresh repository with Git's system and global settings disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`). List its tree from Git objects, and refuse the run if the tree holds a symbolic link or a submodule. Write out only regular files, without filters, text conversion, or Git LFS, so no attribute in the pull request can make Git run a command. Check the written files for links again before any tool runs.
+5. **The job has no authority.** Set `permissions: {}` for the workflow, and grant `contents: read` only to a job that needs it. Give the job no secrets and no deployment environment: a `pull_request_target` run's ref is the default branch, so an environment limited to the default branch would admit it.
+6. **The job cannot reach the runner's own state.** Run job processes so that they cannot read the runner's registration or credentials. Give each job a fresh home and temporary directory, no cache, and bounded output. Run every tool that can print what it finds with redaction on.
+7. **Its results are required.** One always-evaluated job, `Data-only gate`, checks every lane job expected for the event and fails on any failed, cancelled, or missing one. Require it on the default branch.
+8. **The event is allowed for the lane's workflows only.** GitHub blocks `pull_request_target` on affected public repositories by default, unless an Actions policy allows it. Create an Actions policy at the repository or organization, under **Settings → Actions → Policies**:
    - **Enforcement:** Active.
-   - **Workflows:** the lane's files only, by the prefix pattern. Never target every workflow: the event list is an allowlist, and it would block every other event for the workflows it targets.
-   - **Restrict events:** every event the lane's workflows use, such as `pull_request_target`, `push`, `schedule`, and `workflow_dispatch`.
+   - **Workflows:** each of the lane's workflow files by its exact path. Never target every workflow: the event list is an allowlist, and it would block every other event for the workflows it targets.
+   - **Restrict events:** `pull_request_target`.
 
    An organization's existing policy may already apply, so check the policy in force for each repository.
 
-What remains is the risk that a tool mishandles a hostile file. The host runner's sandbox limits the damage: it has no root, restricted network access, and its own account.
+Fork approval does not hold `pull_request_target` runs, so a fork's data-only run starts at once. Give each lane workflow a concurrency group per pull request that cancels superseded runs.
+
+The remaining risk is that a tool mishandles a hostile file. Rule 6 limits what such a fault can reach.
 
 ## Report readers
 
-A job that reads a report produced by a code-lane run reads data that the pull request controlled. It cannot run on the host pool. Put the check inside the producing job when it is a threshold on that job's own output, such as coverage after the tests. Otherwise run it on a GitHub-hosted runner in the same workflow. Its result gates merging only: it is not evidence for any later trust decision until reports are collected apart from the jobs that produced them.
+A job that reads a report produced by a code-lane run reads data that the pull request's code produced. It never runs on the host pool. Put the check inside the producing job when it is a threshold on that job's own output, such as coverage after the tests. Otherwise run it on a GitHub-hosted runner in the same workflow, with its logic checked out from the default branch. A report reader checks each report's run, attempt, and expected identity before it reads the content. Its result gates merging only. It is not evidence for any later trust decision until reports are collected apart from the jobs that produced them.
 
 ## Gates
 
-A repository requires its gate jobs, not each job. Each gate runs always and fails on any failed, skipped, cancelled, or missing job:
+A repository requires its gate jobs, not each job. Each gate runs always, lists the jobs expected for its event, and fails on any of them that failed, was cancelled, or is missing. A job that the event does not run, such as a pull-request-only check on a push, is not expected.
 
-- the data-only lane's gate, from the default branch's workflow, which a pull request cannot edit;
-- the code lane's gate, from the `pull_request` workflow, which a pull request can edit. Its protection rests on a code owner reviewing every change to workflows and CI scripts. A later release replaces it with a check that only an App can post, after it verifies the run's workflow and results.
+GitHub matches a required check by name, so any workflow in the repository can report a check with a gate's name. A pull request can add one to its own workflow. The gates therefore stop mistakes, not attacks:
+
+- `Data-only gate` comes from the default branch's workflow.
+- The code lane's gate comes from the `pull_request` workflow, which the pull request can edit.
+
+Against a pull request that edits or imitates a gate, the control is a code owner's review of every change to workflows, CI scripts, and the settings and code they read. A later release adds a check that only an App can post, after it verifies the run's workflow, revision, attempt, and expected jobs. Promotion already relies on such a check.
 
 ## Mutation
 
 The [mutation contract](mutation.md) owns the scope of each event, the shard plan, and the scoring rules. A shard is a batch of mutants, never one mutant: a mutant takes seconds to test, while a job takes far longer to start.
 
-Three Actions variables set the layout:
+These Actions variables set the layout:
 
 | Variable | Meaning |
 | --- | --- |
-| `ENGSYS_MUTATION_SHARDS_PER_JOB` | Shards one job runs in parallel on the self-hosted code-lane runner. Set it to that runner's vCPUs. |
+| `ENGSYS_MUTATION_SHARDS_PER_JOB` | Shards one job runs in parallel on the self-hosted code-lane runner. Set it from that runner's measured CPU and memory. |
 | `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` | The same, for GitHub-hosted runners during a fallback. |
-| `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run may start. |
+| `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run may start, at most 256, GitHub's matrix limit. |
 | `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard, so a small change does not pay for many shards. |
 
-The guard passes on the shards-per-job value for the runner it chose. The test job then plans the run as a named step, because it already has the environment, and outputs the job list:
+Each must be a positive whole number, or the guard fails. The test job plans the run in a named step, with planning logic from the default branch, and outputs the job list:
 
-- shards = the mutants in scope divided by `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD`, rounded up, at least one, and at most shards per job × `ENGSYS_MUTATION_MAX_JOBS`;
-- jobs = shards divided by shards per job, rounded up.
+- With no mutants in scope, the plan records a verified empty scope, no mutation job starts, and the merge job passes.
+- Otherwise, shards = mutants ÷ `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD`, rounded down, at least one, and at most shards per job × `ENGSYS_MUTATION_MAX_JOBS`. Every mutant goes to exactly one shard.
+- Jobs = shards ÷ shards per job, rounded up.
 
-Each mutation job runs its share of the shards in parallel. An always-evaluated merge job checks every shard against the plan and computes the score. It is a report reader.
+Each mutation job runs its shards in parallel, each in its own workspace. An always-evaluated merge job, a report reader, checks that every planned mutant has exactly one result and computes the score.
 
 ## Fallback
 
 Public repositories fall back to GitHub-hosted runners when the self-hosted runners are down. Self-hosted runners are faster, and GitHub-hosted runners keep work moving meanwhile. Private repositories have no fallback: their jobs wait.
 
-1. A monitor runs on the monitoring host, the machine that already scrapes the pools' metrics, which is separate from the runners. If the runners and the monitoring host share hardware, that hardware's failure stops both, so keep them apart. The monitor reads the metrics that the [operations guide](operations.md) defines, and the GitHub API, and decides that a pool is down by the conditions below.
-2. When a pool is down, the monitor sets the Actions variable `ENGSYS_FALLBACK` to `true` in each public enrolled repository. That variable is the only signal. The guard routes every new code-lane and data-only run to GitHub-hosted runners. Job and check names stay the same, so required checks need no change.
-3. At the same moment, the monitor cancels the runs waiting for a self-hosted runner and starts them again.
-4. When the pools have been healthy for a configured time, the monitor deletes `ENGSYS_FALLBACK`. Without it, the guard routes to the self-hosted runners again. Running jobs finish where they are.
+1. A monitor runs on the monitoring host, the machine that already scrapes the pools' metrics, on hardware separate from the runners. It reads the metrics that the [operations guide](operations.md) defines and the GitHub API, and decides that a pool is down by the conditions below.
+2. When a pool is down, the monitor sets the Actions variable `ENGSYS_FALLBACK` to `true` in each public enrolled repository. The guard then routes every new run of that repository to GitHub-hosted runners. Job and check names stay the same, so required checks need no change.
+3. The monitor then restarts waiting runs as described in [Restarting waiting runs](#restarting-waiting-runs).
+4. While the fallback is active, the monitor runs a canary job on each pool at a configured interval. A pool is healthy again when its canary has passed and no down condition has held for `RECOVER_SEC` (default 900). The monitor then deletes `ENGSYS_FALLBACK`. Running jobs finish where they are.
+
+An operator forces a fallback, for example for planned maintenance, by setting `ENGSYS_FALLBACK_FORCE` to `true`. The monitor never sets or deletes it.
 
 ### When a pool is down
 
@@ -135,46 +157,64 @@ Each threshold is a monitor setting. The defaults are starting points; calibrate
 | Pool | Down when any of these holds for `FALLBACK_AFTER_SEC` (default 300) |
 | --- | --- |
 | VM pool | The controller's metrics are stale: `engsys_vm_generated_timestamp_seconds` is older than `STALE_SEC` (default 120). |
-| VM pool | Jobs wait while nothing runs: `engsys_vm_demand` is above zero, `engsys_vm_running` is zero, and `engsys_vm_oldest_demand_timestamp_seconds` is older than `QUEUE_SEC` (default 600). This covers a pressure limit of zero, failing registrations, and a broken VM network. |
+| VM pool | Jobs wait while no job starts: `engsys_vm_oldest_demand_timestamp_seconds` is older than `QUEUE_SEC` (default 600), and no VM has taken a job in that time. This covers a pressure limit of zero, failing registrations, VMs that boot but never take a job, and a broken VM network. |
 | VM pool | The host's metrics cannot be scraped. |
 | Host pool | No listener of the pool's label is online: `engsys_runner_online` is zero for all of them, or GitHub reports them offline. |
 | Host pool | The listeners' metrics are stale: `engsys_metrics_generated_timestamp_seconds` is older than `STALE_SEC`. |
+| Host pool | A job has waited for the pool's label longer than `QUEUE_SEC` while no listener has taken a job. |
+| Either | The pool's canary has failed. |
 
-A busy pool is not down. Jobs that queue because every runner is working wait for one; fallback is for failure, not overflow. The pool is healthy again when no condition has held for `RECOVER_SEC` (default 900).
+A busy pool is not down. Jobs that queue while runners are completing work wait for one; fallback is for failure, not overflow.
 
-The monitor's App may write Actions variables, cancel and rerun workflows, and read the organization's self-hosted runners, and nothing more. Its key stays on the monitoring host, readable only by the monitor's account. Every job must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
+### Restarting waiting runs
+
+Restarting is a recovery step, so it follows a fixed procedure:
+
+1. It covers only the enrolled check workflows. It never touches release or deployment runs.
+2. Before it cancels a run, the monitor records the run's ID, attempt, and head commit.
+3. It cancels a run only if one of its jobs waits for a self-hosted runner. Cancelling stops the run's other jobs too; the restarted run repeats them.
+4. After the cancel completes, the monitor reruns all of the run's jobs only if the pull request's head, or the branch's tip, is still the run's commit. Otherwise a newer run exists, and it does nothing. A full rerun repeats the guard, which now chooses GitHub-hosted runners.
+5. Every step can be repeated, so a monitor that stops part way resumes from its record.
+
+### The monitor's App
+
+The monitor's App is installed only on the organizations and public repositories that fall back. It may write Actions variables, cancel and rerun workflows, and read the organization's self-hosted runners, and nothing more. Its key stays on the monitoring host, readable only by the monitor's account. GitHub grants variable access per repository, not per variable, so the guard validates every label, group, and mutation value it reads, and the monitor logs every change it makes.
+
+Every job of a public repository must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
 
 ## Promotion and deployment
 
-Promotion moves a verified default-branch commit to a deployment branch through a pull request that a code owner approves. The promotion App verifies the latest push run for that exact commit, its workflow, jobs, and results, and posts a check that only it can post. A deployment branch requires that check, the code owner's approval, and the default branch's gates. The [deployment contract](deployment.md) has the full rules.
+Promotion moves a verified default-branch commit to a deployment branch through a pull request that a code owner approves. The promotion App verifies the latest push run for that exact commit, its workflow, jobs, and results, and posts a check that only it can post. A deployment branch requires a pull request from the default branch, that check, and the code owner's approval, and blocks direct pushes, force pushes, and deletion. The gates' names can be imitated, so a deployment branch relies on the App's check rather than on them. Only an administrator may bypass it, in an emergency. The [deployment contract](deployment.md) has the full rules.
 
-Prefer pull deployment: a timer on the target fetches the deployment branch with a read-only credential and installs it, so no CI runner holds deployment credentials. A service that runs a container image deploys the image that CI built and scanned, by its digest.
+Prefer pull deployment: a timer on the target fetches the deployment branch with a read-only credential, checks that it moved forward to the promoted commit, and installs it. No CI runner then holds deployment credentials. A service that runs a container image deploys the image that CI built and scanned, by its digest.
 
 ## Job rules
 
-- Check out the exact commit under test, with `persist-credentials: false`. Grant `contents: read` and nothing more. Pin every third-party action by full commit SHA.
-- Keep credentials out of pull request reach. Put each secret in a deployment environment limited to the default branch or the deployment branches, never in repository secrets, which a same-repository pull request can read. Treat artifacts from pull request runs as untrusted data.
-- Give each check its own job, so a failure names its cause without opening the logs. A threshold on a job's own output is a named step in that job.
+- Set `permissions: {}` at the top of every workflow and grant each job only what it needs. Pin every third-party action by full commit SHA.
+- Check out the exact commit under test, with `persist-credentials: false`.
+- Pass event fields to scripts through `env:`, never through `${{ }}` inside a `run:` step.
+- Keep credentials out of pull request reach. Put each secret in a deployment environment with required reviewers, never in repository secrets, which a same-repository pull request can read. Never give a secret to a `pull_request_target` job. Treat artifacts from pull request runs as untrusted data.
+- Give each check its own job, with a name unique across the repository's workflows, so a failure names its cause without opening the logs. A threshold on a job's own output is a named step in that job.
 - Keep each VM job's `timeout-minutes` below the VM lifetime cap minus the VM idle time.
 - Carry no cache between jobs of different trust levels.
 - Read all parallelism from configuration.
 - Pin runner images to an exact operating system release, the same on the VM pool and GitHub-hosted runners.
-- Name checks once and keep the names stable. A rename needs a coordinated ruleset change.
+- Keep check names stable. A rename needs a coordinated ruleset change.
 
 ## Repository setup
 
-Each repository sets these up itself, and its CI/CD document records them.
+Each repository sets these up itself, and its CI/CD document records them. Organization, account, and runner group names stay in the private deployment inventory, not in committed documents.
 
 | Item | Setting |
 | --- | --- |
-| Actions variables | `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` for the host pool; `ENGSYS_VM_LABEL` and `ENGSYS_VM_RUNNER_GROUP` for the VM pool; `ENGSYS_HOSTED_LABEL`, an exact GitHub-hosted image such as `ubuntu-26.04`; the mutation variables above. `ENGSYS_FALLBACK` is set and deleted only by the monitor; no one sets it by hand except to force a fallback. |
-| Runner groups | The VM pool's group: public repositories allowed, selected enrolled repositories, all workflows. The host pool's group: selected repositories, workflows restricted to the default branch's files. |
+| Actions variables | `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` for the host pool; `ENGSYS_VM_LABEL` and `ENGSYS_VM_RUNNER_GROUP` for the VM pool; `ENGSYS_HOSTED_LABEL`, an exact GitHub-hosted image; the mutation variables. `ENGSYS_FALLBACK` belongs to the monitor and `ENGSYS_FALLBACK_FORCE` to operators. |
+| Runner groups | The host pool's group: selected repositories, each allowed workflow listed exactly. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
 | VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
-| Rulesets | The default branch requires a pull request, a code owner's approval, `Data-only gate`, and the code lane's gate. A deployment branch requires a pull request, a code owner's approval, the promotion App's check, and the default branch's gates. Both block force pushes and deletion. |
-| Code owners | `CODEOWNERS` covers `.github/` and every CI script, so a code owner reviews every change to workflows, gates, and the tools they run. |
-| Actions settings | The fork approval policy above, the Actions policy for the data-only lane, and no secrets or write tokens for workflows from forks. |
-| Secrets | In deployment environments limited to the branches that need them. |
+| Rulesets | The default branch requires a pull request, a code owner's approval, `Data-only gate`, and the code lane's gate. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists. All block force pushes and deletion. |
+| Code owners | `CODEOWNERS` covers `.github/`, every CI script, the tool and test settings the checks read (such as `pyproject.toml` and `conftest.py`), the code that computes coverage and mutation results, and the promotion and deployment code. |
+| Actions settings | Fork approval set to **Require approval for all external contributors**, the data-only lane's Actions policy, and no secrets or write tokens for workflows from forks. |
+| Secrets | In deployment environments with required reviewers. |
 
 ## Exceptions
 

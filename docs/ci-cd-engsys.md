@@ -1,0 +1,128 @@
+# How engsys follows the CI/CD guidance
+
+Status: proposed. This page records how engsys, a public repository, follows the [CI/CD guidance](ci-cd.md). Nothing here is built yet unless it says so. [Changes from today](#changes-from-today) lists the order of work.
+
+## Jobs
+
+engsys has two workflows that run checks. Each starts with its own guard job.
+
+| Job | Lane | Workflow and events | Runner |
+| --- | --- | --- | --- |
+| `Route (data)` | Control | `data-checks.yml`: `pull_request_target` | GitHub-hosted |
+| `Lint`, `Format`, `Static analysis`, `Dependency audit`, `Secret scan` | Data-only | `data-checks.yml` | Host pool |
+| `Data-only gate` | Control | `data-checks.yml` | GitHub-hosted |
+| `Route (code)` | Control | `ci.yml`: `pull_request`, `push` to `main`, weekly `schedule`, `workflow_dispatch` on `main` | GitHub-hosted |
+| `Lint`, `Format`, `Static analysis`, `Dependency audit`, `Secret scan` | Reviewed code | `ci.yml`, on `push`, `schedule`, and `workflow_dispatch` only | Host pool |
+| `Type check` | Code | `ci.yml` | VM pool on a pull request; host pool otherwise |
+| `Config template` | Code | `ci.yml` | As `Type check` |
+| `Unit tests` | Code | `ci.yml` | As `Type check` |
+| `Mutation tests` | Code | `ci.yml`, one job per planned group of shards | As `Type check` |
+| `Mutation score` | Report reader | `ci.yml` | GitHub-hosted |
+| `CI gate` | Control | `ci.yml` | GitHub-hosted |
+
+During a [fallback](ci-cd.md#fallback), every job that would use the host pool or the VM pool runs on GitHub-hosted runners instead.
+
+On a pull request, the static checks run in `data-checks.yml`, on the host pool, without executing anything from the pull request. On `main`, the code is reviewed, so `ci.yml` runs them as ordinary jobs on the host pool. The check names are the same in both workflows, but only the gates are required.
+
+`Type check` runs mypy, whose configuration can load plugins that run code, so it is a code-lane job. `Config template` runs engsys's own configuration validator, so it is too.
+
+`Unit tests` has three named steps: the tests under coverage, `Coverage ≥ 90%`, and `Mutation plan`, which outputs the list of mutation jobs. A failed coverage check therefore shows as its own step, apart from failed tests.
+
+The weekly `schedule` run rescans dependencies and secrets against the latest advisories, and scores mutation over the whole package. It never deploys. The monitor alerts when the last successful scheduled run is older than two weeks, because GitHub disables schedules in inactive public repositories.
+
+## The data-only lane
+
+`data-checks.yml` meets the [data-only rules](ci-cd.md#data-only-lane) this way:
+
+1. **Workflow.** It runs only on `pull_request_target`, so GitHub loads it from `main`. Its concurrency group is the pull request's number, and a new push cancels the older run.
+2. **Tools.** Each job checks out `main` into `trusted/` at the workflow's commit, with `persist-credentials: false`, and runs `uv sync --locked --only-group checks` there. That installs only the hash-pinned tools in `main`'s `uv.lock`, which a maintainer reviewed. No job runs `uv`, a script, or an action from the pull request's files.
+3. **Settings.**
+   - `ruff check` and `ruff format --check` use `--config trusted/pyproject.toml` and `--no-respect-gitignore`, so the pull request's settings and ignore files are not read.
+   - `bandit` uses `-c trusted/pyproject.toml`.
+   - `gitleaks` uses `trusted/.gitleaks.toml`, `main`'s ignore file, and `--redact`.
+   - The dependency audit parses `subject/uv.lock` as data with a reader from `trusted/`. The reader fails on any package whose source is not the registry, writes a hashed requirements list, and passes it to `pip-audit --disable-pip --require-hashes`. Nothing from the lockfile is installed.
+
+   Inline suppressions such as `# noqa` and `# nosec` appear in the pull request's diff. `CODEOWNERS` covers every file, so a maintainer reviews each one.
+4. **Inert files.** A script from `trusted/` fetches the pull request's head commit into a fresh repository, with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`. It lists the tree with `git ls-tree -r` and fails if any entry has mode `120000`, a symbolic link, or `160000`, a submodule. It then writes the regular files into `subject/` from Git objects, without filters, text conversion, or LFS, and checks `subject/` for links again. `Secret scan` reads the commits from the merge base to the head from the same repository, so a secret added and removed within the pull request is still found.
+5. **Authority.** The workflow sets `permissions: {}`. Jobs that fetch grant themselves `contents: read`. No job has a secret or an environment.
+6. **Runner state.** Job processes cannot read the listener's registration or credentials. Each job gets a fresh home and temporary directory, and the runner's tool cache is off.
+7. **Gate.** `Data-only gate` checks the five lane jobs and is required on `main`.
+8. **Policy.** An Actions policy on the repository targets `.github/workflows/data-checks.yml` only and allows `pull_request_target`.
+
+## Routing
+
+The guard is a standalone script, `ci/route.py`, that uses only the standard library. On a pull request each guard checks out `main` into `trusted/` and runs `python3 -I trusted/ci/route.py`. Event fields reach it through `env:`. It is engsys Python, so it has the same unit tests, coverage, and mutation gates as the rest. It reads these Actions variables:
+
+| Variable | Use |
+| --- | --- |
+| `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` | The host pool |
+| `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | The VM pool |
+| `ENGSYS_HOSTED_LABEL` | The exact GitHub-hosted image, the same release as the VM image |
+| `ENGSYS_FALLBACK` | Set and deleted by the monitor; absent means no fallback |
+| `ENGSYS_FALLBACK_FORCE` | Set by an operator to force a fallback; absent means none |
+| `ENGSYS_MUTATION_SHARDS_PER_JOB`, `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB`, `ENGSYS_MUTATION_MAX_JOBS`, `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The mutation layout |
+
+The values of the labels, groups, and mutation settings are deployment settings. They live in the repository's Actions variables and the private deployment inventory, not on this page.
+
+The host pool's runner group lists two workflows exactly: `data-checks.yml` and `ci.yml`, each at `refs/heads/main`. A pull request's `ci.yml` runs from a merge ref and never matches. Neither workflow is reusable, and each host-pool job fails at once on an event its workflow does not allow. The VM pool's group allows engsys and its other enrolled repositories, with all workflows.
+
+## Gates and rulesets
+
+| Branch | Requires |
+| --- | --- |
+| `main` | A pull request with a maintainer's approval; `Data-only gate`; `CI gate` |
+| `prod` | A pull request from `main` with a maintainer's approval; `engsys / verified main commit` from the promotion App; merge commits only |
+
+Both block direct pushes, force pushes, and deletion.
+
+`CI gate` expects, on a pull request, `Type check`, `Config template`, `Unit tests`, every planned `Mutation tests` job, and `Mutation score`. On `push`, `schedule`, and `workflow_dispatch`, it also expects the five static checks.
+
+A pull request can edit `ci.yml`, including `CI gate`, and could add a job with a gate's name. `CODEOWNERS` covers every file, so a maintainer reviews every such change. For `prod`, the control is the promotion App's check: it verifies the latest `push` run of `ci.yml` for the exact commit, its workflow file, attempt, and every expected job, and only the App can post it.
+
+## Mutation
+
+The [mutation contract](mutation.md) sets the scope of each event and its rules for widening scope, for example when tests, the lockfile, or configuration change. `Mutation plan` runs the planner from `trusted/`, `main`'s code, and divides the mutants into shards and the shards into jobs by the [guidance's arithmetic](ci-cd.md#mutation). `Mutation score` runs its checker from `trusted/` on a GitHub-hosted runner. It verifies that every planned mutant has exactly one result, from this run and attempt, and scores by the contract.
+
+The tests that produce the results run the pull request's code, so the score gates merging only. Promotion relies on the score from the `push` run on `main`, after a maintainer has reviewed the code.
+
+## Fallback
+
+engsys is public, so the [fallback](ci-cd.md#fallback) applies. The monitor runs on the monitoring host, on hardware separate from the runners. It sets `ENGSYS_FALLBACK` in engsys and the other public enrolled repositories, restarts their waiting check runs by the guidance's procedure, and runs a canary job on each pool before it clears the fallback. Its App is installed only on those repositories, with Actions variables write, Actions write, and organization self-hosted runners read. Its key stays on the monitoring host, and it logs every change.
+
+engsys owns the monitor's code, so a later pull request adds it as an engsys component with its own installer, tests, and gates.
+
+## Promotion and deployment
+
+engsys promotes `main` to `prod` and deploys by pull, as the [deployment contract](deployment.md) describes. A root timer on each host fetches `prod` with a read-only App token, checks that it moved forward, and installs each component. No CI runner holds a deployment credential, so engsys has no deployment exception.
+
+## Repository setup
+
+| Item | engsys |
+| --- | --- |
+| Actions variables | As in [Routing](#routing) |
+| Runner groups | A VM pool group in engsys's organization, public repositories allowed; the existing host pool group, restricted to the two workflows on `main` |
+| VM pool enrollment | engsys added to the VM pool's settings as `organization/name` |
+| Apps | The VM registrar, installed on engsys's organization; the promotion App; the deployment App, contents read on engsys only; the monitor App |
+| Rulesets | As in [Gates and rulesets](#gates-and-rulesets) |
+| Code owners | Every file, owned by the maintainers |
+| Actions settings | Fork approval for all external contributors; the data-only lane's Actions policy; no secrets or write tokens for fork workflows |
+| Secrets | None in CI. The promotion App's key stays with its operator, and the deployment and monitor keys stay on their hosts. |
+
+## Exceptions
+
+None.
+
+## Changes from today
+
+Today, pull requests run unit tests, coverage, and mutation on GitHub-hosted runners, and pushes to `main` run every check on the host runners. Every required check stays green through the change, so new checks run beside the old ones before any ruleset changes. In order:
+
+1. Merge the multi-organization VM pool (#38) and drop the `Promotion source` workflow (#37).
+2. Set up the organization: install the VM registrar App, create the VM pool's runner group, enroll engsys in the VM pool, and set the new Actions variables.
+3. Make the host runner's registration and credentials unreadable by job processes, and prove it with a test job.
+4. Add `ci/route.py` with its tests.
+5. Add `ci.yml` beside `pr-quality.yml` and `pilot-ci.yml`, with code-lane jobs on the VM pool and the planner and score checker from `trusted/`.
+6. Add `data-checks.yml`, its fetch script and lockfile reader, and the Actions policy. Test it with a pull request from a fork, including a symbolic link, a submodule, a hostile `.gitattributes`, and a non-registry lockfile entry.
+7. Update the promotion App's verifier to check `ci.yml`'s `push` run. In the same pull request, update the [deployment contract](deployment.md), the [VM runner contract](vm-runners.md), the [technical design](technical-design.md), and the [architecture](architecture.md).
+8. Switch the rulesets on `main` and `prod` to the new requirements, and test a promotion.
+9. Remove `pr-quality.yml` and `pilot-ci.yml`, then restrict the host pool's runner group to the two workflows.
+10. Add the monitor on the monitoring host.
