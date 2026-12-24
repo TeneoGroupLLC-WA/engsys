@@ -48,14 +48,14 @@ Runs on every pull request to the default branch, on GitHub's merge revision. It
 | `Deployed configuration` | Hosted | Picks the runner. |
 | `Lint`, `Format`, `Type check`, `Config template`, `Static analysis`, `Dependency audit`, `Secret scan` | VM | One job per tool, so the failing check names the cause. |
 | `Unit tests` | VM | Runs the tests once under coverage, then checks the 90% coverage threshold in the same job. |
-| `Mutation tests` | VM | Starts after `Unit tests` passes. Scores the functions the pull request changes against the 85% threshold. |
+| `Mutation tests` | VM | Starts after `Unit tests` passes. Scores the functions the pull request changes against the 85% threshold. The [mutation contract](mutation.md) sets the scope for each event. |
 | `CI gate` | Hosted | Passes only when every job above passed. |
 
 Require `CI gate` on the default branch. A pull request needs no other check, because the gate fails on any failed, skipped, cancelled, or missing job.
 
 ### Default branch
 
-Runs after every push to the protected default branch, on the pushed commit. It has the same jobs as the pull request pipeline, so the first time a check runs on a change is never after it merged. Mutation scores the whole package rather than the changed functions.
+Runs after every push to the protected default branch, on the pushed commit. It has the same jobs as the pull request pipeline, so the first time a check runs on a change is never after it merged. Mutation scores every mutant in the changed files. A scheduled or release run scores the whole package.
 
 ### Promotion
 
@@ -90,11 +90,11 @@ A root timer on each host fetches the deployment branch every five minutes with 
 | The VM pool served one organization. | It serves any number of organizations. This needs the registrar App installed in each organization, and the runner group created in each. |
 | Pull requests run only unit tests, coverage, and mutation. | Pull requests run the same jobs as the default branch. |
 | `Coverage` is a separate job that sets up a second runner to read the report from `Unit tests`. | Check coverage inside `Unit tests`. Remove `Coverage` and `PR coverage` from the rulesets that require them. |
-| Pull request and default-branch mutation both score the whole package. | Score changed functions on pull requests and the whole package on the default branch. |
+| Pull request and default-branch mutation both score the whole package. | Use the [mutation contract](mutation.md)'s scopes: changed functions on pull requests, changed files on default-branch pushes, and the whole package on a schedule. |
 | The `Promotion source` workflow used `pull_request_target`, which GitHub blocks on public repositories. | Removed. The App's check proves the promoted commit's origin. |
 
-## Decisions for the product owner
+## Decisions
 
-1. **Mutation scope on pull requests.** Changed functions are fast. Mutants that a change makes newly surviving outside its changed functions are caught only after merge, by the default-branch run, before promotion. Recommended: changed functions.
-
-Decided: each static check stays its own job, so the failing check names the cause.
+- Each static check stays its own job, so the failing check names the cause.
+- Mutation scope follows the [mutation contract](mutation.md).
+- No pool size is assumed. Each host's capacity is set in its configuration.
