@@ -13,6 +13,7 @@ from .workspace import git
 SOURCE_DIRS = (Path("src/engsys"), Path("install"), Path("ci"))
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 Symbols = dict[tuple[str, str], str]
+PRAGMA = b"no mutate"
 
 
 def module_functions(source: bytes) -> tuple[Symbols, str]:
@@ -44,8 +45,15 @@ def module_functions(source: bytes) -> tuple[Symbols, str]:
     return units, ast.dump(tree)
 
 
+def pragma_lines(source: bytes) -> list[bytes]:
+    """Return the lines that exempt code from mutation, which the syntax tree omits."""
+    return sorted(line.strip() for line in source.splitlines() if PRAGMA in line)
+
+
 def changed_functions(before: bytes, after: bytes) -> set[tuple[str, str]] | None:
     """Return changed function keys, or None when the whole module is in scope."""
+    if pragma_lines(before) != pragma_lines(after):
+        return None  # A changed exemption changes the population without changing the tree.
     try:
         old, old_structure = module_functions(before)
         new, new_structure = module_functions(after)

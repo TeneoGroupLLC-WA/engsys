@@ -78,6 +78,13 @@ def history(tmp_path):
         ),
         (b"! invalid old syntax", SECOND, None),
         (FIRST + FIRST, SECOND, None),
+        (FIRST, FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate"), None),
+        (FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate"), FIRST, None),
+        (
+            FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate"),
+            FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate") + b"# note\n",
+            set(),
+        ),
     ],
 )
 def test_changed_functions(before, after, expected):

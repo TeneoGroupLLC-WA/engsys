@@ -24,6 +24,9 @@ def checkout_identity(root: Path) -> Identity:
     files = [
         *root.glob("src/**/*.py"),
         *root.glob("install/**/*.py"),
+        *root.glob("ci/**/*.py"),
+        *root.glob("ci/*.toml"),
+        *root.glob("ci/*.ini"),
         *root.glob("tests/**/*.py"),
         *root.glob("harness_tests/**/*.py"),
     ]

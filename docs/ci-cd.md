@@ -181,7 +181,7 @@ These Actions variables set the layout:
 | `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run may start, at most 256, GitHub's matrix limit. |
 | `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard, so a small change does not pay for many shards. |
 
-Each must be a positive whole number, or the guard fails. The test job plans the run in a named step, with planning logic from the default branch, and outputs the job list:
+Each must be a positive whole number, or the guard fails. A planning job on a GitHub-hosted runner, which never runs the code under test, plans the run with the default branch's planner, reading the commit's files as data, and outputs the job list:
 
 - With no mutants in scope, the plan records a verified empty scope, no mutation job starts, and the merge job passes.
 - Otherwise, shards = mutants ÷ `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD`, rounded down, at least one, and at most shards per job × `ENGSYS_MUTATION_MAX_JOBS`. Every mutant goes to exactly one shard.
