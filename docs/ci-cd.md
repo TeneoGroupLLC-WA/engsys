@@ -4,24 +4,53 @@ Status: proposed. This page sets the rules every repository that engsys serves f
 
 ## The rule
 
-**In a public repository, nothing executes on a persistent runner: not a pull request's code, and not merged code either.**
+| Repository | Job | Runner |
+| --- | --- | --- |
+| Public | Executes repository code: a pull request's, or after merge the repository's own tests and builds | Single-use VM |
+| Public | Only reads the code, such as a linter or scanner, with trusted tools from the default branch | Persistent host runner |
+| Private | Needs root-like privileges, such as building a container image | Single-use VM |
+| Private | Everything else, executing code included | Persistent host runner |
 
-Anyone can open a pull request to a public repository, and its code may be malicious. In a private or internal repository only its writers can, and they are more trusted, so a private repository's jobs run on the host pool, executing code included. The exception is a job that needs root-like privileges and would expose them, such as building a container image: it runs on the VM pool. A job executes a pull request's code when it runs the pull request's tests, scripts, or build, installs its project, or runs a tool that loads code its configuration names, such as a type checker's plugins. Installing a package counts too: a package can run code when it is built or installed, and a pull request chooses its own dependencies. Those jobs run on a single-use runner, destroyed after the job.
+Anyone can open a pull request to a public repository, and its code may be malicious, so **a pull request's code never executes on a persistent runner**. In a private repository only its writers can open one, so its code may execute on the host pool.
 
-Prevetted packages are the exception. A persistent runner may install a package only if it is pinned by hash in the default branch's lockfile, which was reviewed before it merged. Reading a pull request's lockfile as data, for example to audit its dependencies, installs nothing and is allowed.
+A job executes code when it runs tests, scripts, or a build, installs a project, or runs a tool that loads code its configuration names, such as a type checker's plugins. Installing a package counts too: a package can run code when it is built or installed, and a pull request chooses its own dependencies. Prevetted packages are the exception: a persistent runner may install a package pinned by hash in the default branch's lockfile. Reading a pull request's lockfile as data, for example to audit its dependencies, installs nothing and is allowed.
 
-A public repository's persistent runners only read files as data: a pull request's files in the [data-only lane](#data-only-lane), and the default branch's files in the same checks on a push. Every job that executes repository code runs on a single-use runner, on every event. A private repository runs its jobs on the host pool, except those that need root-like privileges.
+Trusted tooling does execute on a public repository's persistent runners. That means the workflows, scripts, and tools from the default branch that the data checks use. Every change to them is on a [restricted path](#human-oversight), so a person approves it before it can run there. A public repository's own tests and builds run on VMs even after merge. That is stricter than the rule needs, and keeps the line simple.
 
 A pull request controls its own workflow file. A job in a `pull_request` workflow can therefore run anything, whatever the default branch's version of that job does. That is why the data-only lane uses workflows the pull request cannot edit.
 
 ## Human oversight
 
-Human attention is scarce, so these rules spend it only where the risk is high.
+Human attention is scarce, so people approve only what is high-risk:
 
-- **Deployment, promotion, and release** always need a person's approval. The deployment branch's rules and the release environment enforce it.
-- **Everything else** may be approved by an automated reviewer. It is trusted to identify risky changes and route them to a person, such as a change that weakens a gate or moves the trust boundary: runner routing, workflow triggers, permissions, secrets, or deployment access. No path rule needs to force those changes to a person.
+| Change | Who approves |
+| --- | --- |
+| Pull request to the default branch that touches no restricted path | The automated reviewer |
+| Pull request to the default branch that touches a restricted path | A code owner |
+| Pull request that the automated reviewer escalates | A person |
+| Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes |
+| Deployment after that merge | Nobody: each host pulls the deployment branch and installs it |
 
-The VMs make this safe: in a public repository, code executes only on single-use runners, during review and after merge, so a reviewer's mistake cannot make a persistent runner execute it. A persistent runner may still read and check that code as data. The rules on this page therefore never rely on a person reviewing routine changes. They rely on mechanical controls: a public repository's code never executes on a persistent runner, gates fail when a threshold is lowered, and deployment needs a check that only an App can post.
+**Restricted paths** are a narrow list that each repository records:
+- its workflows, CI scripts, and routing guard;
+- the lockfile of the trusted tools;
+- gate settings, meaning thresholds and check configuration;
+- the code that computes gate results;
+- promotion and deployment code;
+- the automated reviewer's own rules.
+
+`CODEOWNERS` lists them, and the default branch requires code owner review, so the rule is mechanical, not the reviewer's judgement. Keep the list narrow: everything else still reaches a person at release.
+
+**The release approval must not depend on which files changed.** A deployment branch shares `CODEOWNERS` with the default branch, so code owner review alone would let a release that touches no restricted path through without a person. The deployment branch's ruleset therefore requires the maintainers as reviewers for every file. Prove it with a test promotion that touches no restricted path.
+
+**The automated reviewer** must meet these conditions:
+- It has its own identity, separate from the author's.
+- Its approval counts on the default branch and never on a deployment branch.
+- It escalates risky code outside the restricted paths, and an escalation blocks the merge until a person clears it.
+- It fails closed: no review, or an incomplete one, means no approval.
+- It leaves a record of each decision.
+
+This is safe because a pull request's code executes only on single-use runners, during review and in a public repository after merge too. The trusted tooling that does execute on persistent runners is restricted. The other mechanical controls: gates fail when a threshold is lowered, and a release needs a check that only an App can post.
 
 ## Runners
 
@@ -29,7 +58,9 @@ The VMs make this safe: in a public repository, code executes only on single-use
 | --- | --- | --- |
 | GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, and a public repository's jobs during a [fallback](#fallback). |
 | VM pool | One job, then destroyed | Every job of a public repository that executes repository code, on every event, and any job that needs root, a container engine, or netlink, which the host sandbox blocks. |
-| Host pool | Persistent | A public repository's data checks, which read files without executing them, and a private repository's jobs that need no root-like privileges. |
+| Host pool | Persistent | A public repository's data checks, which read files with trusted tools, and a private repository's jobs that need no root-like privileges. |
+
+On the host pool, never share a runner account across organizations, and keep public and private repositories on separate listeners. A listener registered to an organization serves every repository its runner group allows, under one account, so those repositories' jobs may reach each other's leftover files. One account per repository is a later improvement.
 
 How many runners or VMs a host offers depends on its hardware and is set in its configuration. This guidance assumes no size, and neither may a repository's workflows. Each job takes one runner, and on the VM pool one VM boot. When jobs outnumber free runners, they queue. Size each host when planning its deployment, from the pipelines it serves and its measured memory use.
 
@@ -125,7 +156,7 @@ GitHub matches a required check by name, so any workflow in the repository can r
 - `Data-only gate` comes from the default branch's workflow.
 - The code lane's gate comes from the `pull_request` workflow, which the pull request can edit.
 
-Against a pull request that edits or imitates a gate, the controls are the reviewer, which routes such a change to a person, and a check that fails when a pull request lowers a threshold in the settings the gates read. A later release adds a check that only an App can post, after it verifies the run's workflow, revision, attempt, and expected jobs. Promotion already relies on such a check.
+Against a pull request that edits or imitates a gate, the controls are code owner review, because workflows and gate settings are restricted paths, and a threshold check. The threshold check fails when a pull request lowers a coverage, mutation, or other quality threshold. A code owner's approval clears it, so a justified change can still merge. A later release adds a check that only an App can post, after it verifies the run's workflow, revision, attempt, and expected jobs. Promotion already relies on such a check.
 
 ## Mutation
 
@@ -223,7 +254,9 @@ Every job of a public repository must run correctly on both kinds of runner: the
 
 ## Promotion and deployment
 
-Promotion moves a verified default-branch commit to a deployment branch through a pull request that a code owner approves. The promotion App verifies the latest push run for that exact commit, its workflow, jobs, and results, and posts a check that only it can post. A deployment branch requires a pull request from the default branch, that check, and the code owner's approval, and blocks direct pushes, force pushes, and deletion. The gates' names can be imitated, so a deployment branch relies on the App's check rather than on them. Only an administrator may bypass it, in an emergency. The [deployment contract](deployment.md) has the full rules.
+Promotion moves a verified default-branch commit to a deployment branch through a pull request that a maintainer approves, whatever files it changes. The promotion App verifies the latest push run for that exact commit, its workflow, jobs, and results, and posts a check that only it can post. A deployment branch requires a pull request from the default branch, that check, and a maintainer's approval through the ruleset's required reviewers, and blocks direct pushes, force pushes, and deletion. The gates' names can be imitated, so a deployment branch relies on the App's check rather than on them. Only an administrator may bypass it, in an emergency. The [deployment contract](deployment.md) has the full rules.
+
+With pull deployment, approving the pull request into the deployment branch is the only human approval in a release. Nothing after it waits for a person.
 
 Prefer pull deployment: a timer on the target fetches the deployment branch with a read-only credential, checks that it moved forward to the promoted commit, and installs it. No CI runner then holds deployment credentials. A service that runs a container image deploys the image that CI built and scanned, by its digest.
 
@@ -233,7 +266,7 @@ Prefer pull deployment: a timer on the target fetches the deployment branch with
 - Check out the exact commit under test, with `persist-credentials: false`.
 - Pass event fields to scripts through `env:`, never through `${{ }}` inside a `run:` step.
 - Never run a job that holds a secret for a pull request from a fork, on any event. GitHub withholds secrets from a fork's `pull_request` runs, but not from `pull_request_target` runs or environments. Such a job reads the guard's `pull-request-source` output and, for a fork, fails with a message asking a maintainer to scan the pull request, without receiving the secret. A maintainer clears it by running the scan from a manually triggered workflow, which fetches the pull request as data, runs on a GitHub-hosted runner, and posts the result on the pull request's head commit. Wherever a secret-holding check runs, it prints counts, never the matched text.
-- Keep credentials out of pull request reach. Put each secret in a deployment environment with required reviewers, never in repository secrets, which a same-repository pull request can read. Give a secret to a `pull_request_target` job only as a recorded exception, for a check that must run before a same-repository pull request merges. Such a job never runs for a fork, takes its code from the default branch, and reads the pull request only as Git objects. Treat artifacts from pull request runs as untrusted data.
+- Keep credentials out of pull request reach. Put each secret in a deployment environment, never in repository secrets, which a same-repository pull request can read. Require reviewers only on release credentials. Restrict the other environments by branch and workflow, so no job waits for a person. Give a secret to a `pull_request_target` job only as a recorded exception, for a check that must run before a same-repository pull request merges. Such a job never runs for a fork, takes its code from the default branch, and reads the pull request only as Git objects. Treat artifacts from pull request runs as untrusted data.
 - Give each check its own job, with a name unique across the repository's workflows, so a failure names its cause without opening the logs. A threshold on a job's own output is a named step in that job.
 - Keep each VM job's `timeout-minutes` below the VM lifetime cap minus the VM idle time.
 - Carry no cache between jobs of different trust levels.
@@ -251,10 +284,10 @@ Each repository sets these up itself, and its CI/CD document records them. Organ
 | Runner groups | The host pool's public group: selected public repositories, each allowed workflow listed exactly. A separate host pool group for private repositories, which may run all their workflows. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
 | VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings: every public repository, and a private one that has privileged jobs. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
-| Rulesets | The default branch requires a pull request, an approval, `Data-only gate`, and the code lane's gate. The approval may come from an automated reviewer, which routes risky changes to a person, as [Human oversight](#human-oversight) describes. A check fails when a pull request lowers a coverage, mutation, or other quality threshold. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists. All block force pushes and deletion. |
-| Code owners | `CODEOWNERS` covers `.github/`, every CI script, the tool and test settings the checks read (such as `pyproject.toml` and `conftest.py`), the code that computes coverage and mutation results, and the promotion and deployment code. |
+| Rulesets | The default branch requires a pull request, an approval from the automated reviewer or a person, code owner review, `Data-only gate`, the code lane's gate, and the threshold check. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists, with the maintainers as required reviewers for every file. All block force pushes and deletion. |
+| Code owners | `CODEOWNERS` lists the [restricted paths](#human-oversight) only. Keep gate settings in their own file, apart from ordinary project settings, so that a routine change to the latter needs no person. |
 | Actions settings | Fork approval set to **Require approval for all external contributors**, the data-only lane's Actions policy, and no secrets or write tokens for workflows from forks. |
-| Secrets | In deployment environments with required reviewers. |
+| Secrets | In deployment environments: release credentials with required reviewers, the rest restricted by branch and workflow. |
 
 ## Exceptions
 
