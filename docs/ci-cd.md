@@ -4,16 +4,13 @@ Status: proposed. This page sets the rules every repository that engsys serves f
 
 ## The rule
 
-**In a public repository, code from a pull request never executes on a persistent runner.**
+**In a public repository, nothing executes on a persistent runner: not a pull request's code, and not merged code either.**
 
 Anyone can open a pull request to a public repository, and its code may be malicious. In a private or internal repository only its writers can, and they are trusted, so a private repository uses no VMs: all its jobs run on the host pool. A job executes a pull request's code when it runs the pull request's tests, scripts, or build, installs its project, or runs a tool that loads code its configuration names, such as a type checker's plugins. Installing a package counts too: a package can run code when it is built or installed, and a pull request chooses its own dependencies. Those jobs run on a single-use runner, destroyed after the job.
 
 Prevetted packages are the exception. A persistent runner may install a package only if it is pinned by hash in the default branch's lockfile, which a code owner reviewed. Reading a pull request's lockfile as data, for example to audit its dependencies, installs nothing and is allowed.
 
-Two kinds of job may use the persistent runners, which are faster and cheaper. A repository may choose stricter placement, such as keeping its code jobs on the VM pool on its default branch, and records that in its own document:
-
-- **Jobs that run merged code.** Code on the protected default branch, merged through a pull request, whoever approved the merge. It is no longer a pull request's code.
-- **Jobs that read a pull request's files as data,** in the [data-only lane](#data-only-lane), from a workflow and tools that the pull request cannot change.
+A public repository's persistent runners only read files as data: a pull request's files in the [data-only lane](#data-only-lane), and the default branch's files in the same checks on a push. Every job that executes repository code runs on a single-use runner, on every event. A private repository runs all its jobs on the host pool.
 
 A pull request controls its own workflow file. A job in a `pull_request` workflow can therefore run anything, whatever the default branch's version of that job does. That is why the data-only lane uses workflows the pull request cannot edit.
 
@@ -24,15 +21,15 @@ Human attention is scarce, so these rules spend it only where the risk is high.
 - **Deployment, promotion, and release** always need a person's approval. The deployment branch's rules and the release environment enforce it.
 - **Everything else** may be approved by an automated reviewer. It is trusted to identify risky changes and route them to a person, such as a change that weakens a gate or moves the trust boundary: runner routing, workflow triggers, permissions, secrets, or deployment access. No path rule needs to force those changes to a person.
 
-The VMs make this safe: while a pull request is under review, its code executes only on single-use runners, so a reviewer's mistake cannot make a persistent runner execute it. A persistent runner may still read and check that code as data, in the [data-only lane](#data-only-lane). Only merged code executes there. The rules on this page therefore never rely on a person reviewing routine changes. They rely on mechanical controls: a pull request's code never runs on a persistent runner, gates fail when a threshold is lowered, and deployment needs a check that only an App can post.
+The VMs make this safe: in a public repository, code executes only on single-use runners, during review and after merge, so a reviewer's mistake cannot make a persistent runner execute it. A persistent runner may still read and check that code as data. The rules on this page therefore never rely on a person reviewing routine changes. They rely on mechanical controls: a public repository's code never executes on a persistent runner, gates fail when a threshold is lowered, and deployment needs a check that only an App can post.
 
 ## Runners
 
 | Runner | Lifetime | Use |
 | --- | --- | --- |
 | GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, and a public repository's jobs during a [fallback](#fallback). |
-| VM pool | One job, then destroyed | A public repository's jobs that execute a pull request's code, and its jobs that need root, a container engine, or netlink, which the host sandbox blocks. |
-| Host pool | Persistent | The data-only lane, jobs on the protected default branch, and every job of a private repository. A private repository's job that needs root is a recorded exception. |
+| VM pool | One job, then destroyed | Every job of a public repository that executes repository code, on every event. |
+| Host pool | Persistent | A public repository's data checks, which read files without executing them, and every job of a private repository. A private repository's job that needs root, a container engine, or netlink, which the host sandbox blocks, is a recorded exception. |
 
 How many runners or VMs a host offers depends on its hardware and is set in its configuration. This guidance assumes no size, and neither may a repository's workflows. Each job takes one runner, and on the VM pool one VM boot. When jobs outnumber free runners, they queue. Size each host when planning its deployment, from the pipelines it serves and its measured memory use.
 
@@ -48,7 +45,7 @@ Every job belongs to one lane. The lane decides where it runs.
 | Report reader | Reads reports or artifacts that a code-lane run produced | Same workflow as the producer | GitHub-hosted, or inside the producing job |
 | Release | Holds deployment or release credentials | Approved events and refs only | GitHub-hosted, or a dedicated runner (see [Exceptions](#exceptions)) |
 
-On a push to the default branch, the data-only lane's checks run as ordinary jobs on the host pool, because the code is reviewed.
+On a push to the default branch, the same data checks run as ordinary jobs on the host pool, because they read the files without executing them.
 
 ## Routing
 
@@ -60,11 +57,8 @@ A guard job runs first, on a GitHub-hosted runner, and picks the runner for each
 | A public repository while a fallback is active | GitHub-hosted |
 | A repository outside an organization | GitHub-hosted |
 | A private or internal repository | Host pool |
-| A data-only job on a pull request | Host pool |
-| Any other job on a pull request, from the same repository or a fork | VM pool |
-| The job needs root, a container engine, or netlink | VM pool |
-| `push`, `schedule`, or `workflow_dispatch` on the protected default branch | Host pool |
-| `schedule` or `workflow_dispatch` on any other ref | VM pool |
+| A data check: on `pull_request_target`, or on `push`, `schedule`, or `workflow_dispatch` on the protected default branch | Host pool |
+| Any job that executes repository code, on any event | VM pool |
 
 ### Routing guard
 
@@ -76,9 +70,8 @@ The guard is one job at the start of every workflow that has lane jobs. Its name
 
   | Output | Value | Present |
   | --- | --- | --- |
-  | `data-runner` | `{"group": "<group>", "labels": "<label>"}` for a self-hosted pool, or `"<image>"` for GitHub-hosted | Always |
-  | `code-runner` | The same form, for the code lane | Except on `pull_request_target` |
-  | `vm-runner` | The VM pool, or GitHub-hosted during a fallback, for jobs that need root, a container engine, or netlink | Except on `pull_request_target`, on a reviewed run of a repository that uses no VM pool, and in a private repository |
+  | `data-runner` | `{"group": "<group>", "labels": "<label>"}` for a self-hosted pool, or `"<image>"` for GitHub-hosted. The VM pool on an event that is not a data-check event | Always |
+  | `code-runner` | The same form, for jobs that execute repository code, including those that need root | Except on `pull_request_target` |
   | `pull-request-source` | `same-repository` or `fork`, from the head and base repositories. A missing head repository, as from a deleted fork, counts as a fork | On pull request events |
   | `shards-per-job` | Mutation shards per job on the chosen code-lane runner | Always |
   | `max-jobs`, `min-mutants-per-shard` | The other mutation settings, validated | Always |
