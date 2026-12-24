@@ -69,6 +69,7 @@ The guard is one job at the start of every workflow that has lane jobs. Its name
   | `code-runner` | `{"group": "<group>", "labels": "<label>"}` for a self-hosted pool, or `"<label>"` for GitHub-hosted |
   | `data-runner` | The same form, for the data-only lane |
   | `shards-per-job` | Mutation shards per job on the chosen code-lane runner |
+  | `pull-request-source` | `same-repository` or `fork` on a pull request event, from the head and base repositories; the guard fails if a pull request event lacks them |
 
 - **Jobs read the answer** with `runs-on: ${{ fromJSON(needs.guard.outputs.code-runner) }}`, or `data-runner` in the data-only lane.
 - **It fails closed.** A missing or invalid label, group, or mutation setting fails the guard, and every job that needs it fails with it. An absent `ENGSYS_FALLBACK` or `ENGSYS_FALLBACK_FORCE` is normal and means no fallback. Any value other than `true` fails.
@@ -223,6 +224,7 @@ Prefer pull deployment: a timer on the target fetches the deployment branch with
 - Set `permissions: {}` at the top of every workflow and grant each job only what it needs. Pin every third-party action by full commit SHA.
 - Check out the exact commit under test, with `persist-credentials: false`.
 - Pass event fields to scripts through `env:`, never through `${{ }}` inside a `run:` step.
+- Never run a job that holds a secret for a pull request from a fork, on any event. GitHub withholds secrets from a fork's `pull_request` runs, but not from `pull_request_target` runs or environments. Such a job reads the guard's `pull-request-source` output and, for a fork, fails with a message asking a maintainer to scan the pull request, without receiving the secret. A maintainer clears it by running the scan from a manually triggered workflow, which fetches the pull request as data, runs on a GitHub-hosted runner, and posts the result on the pull request's head commit. Wherever a secret-holding check runs, it prints counts, never the matched text.
 - Keep credentials out of pull request reach. Put each secret in a deployment environment with required reviewers, never in repository secrets, which a same-repository pull request can read. Never give a secret to a `pull_request_target` job. Treat artifacts from pull request runs as untrusted data.
 - Give each check its own job, with a name unique across the repository's workflows, so a failure names its cause without opening the logs. A threshold on a job's own output is a named step in that job.
 - Keep each VM job's `timeout-minutes` below the VM lifetime cap minus the VM idle time.
