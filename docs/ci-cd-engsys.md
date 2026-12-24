@@ -84,8 +84,8 @@ These are restricted because engsys is public: a malicious change to a workflow 
 
 | Branch | Requires |
 | --- | --- |
-| `main` | A pull request; `reviewer approved`, from the reviewer's App only; code owner review; `Data-only gate`; `CI gate`; the threshold check; no counted approvals. Branch protection lets only administrators dismiss reviews |
-| `prod` | A pull request from `main`; the maintainers as required reviewers for every file; `engsys / verified main commit` from the promotion App; merge commits only |
+| `main` | A pull request; `reviewer approved`, from the reviewer's App only; code owner review; `Data-only gate`; `CI gate`; the threshold check; one approval; stale approvals dismissed and the most recent push approved; review dismissal limited to the maintainers and the reviewer's App |
+| `prod` | A pull request from `main`; the maintainers as required reviewers for every file; stale approvals dismissed and the most recent push approved (today `prod` has the first, not the second); `engsys / verified main commit` from the promotion App; merge commits only |
 
 Both block direct pushes, force pushes, and deletion. The `main` row is *proposed, pending the pilot*: engsys pilots this approval model itself, beside another repository, and the row is settled once both pass the tests in step 9.
 
@@ -149,8 +149,8 @@ Today, pull requests run unit tests, coverage, and mutation on GitHub-hosted run
    - a fork pull request is escalated;
    - a workflow job with the same name does not satisfy the ruleset.
 
-   Until then, the maintainer review practice in the [repository guidance](../AGENTS.md), with an independent model as the reviewer, plays the automated reviewer's role. Every pull request still waits for a person, who approves only after that review.
-10. Narrow `CODEOWNERS` to the restricted paths. Switch the rulesets: on `main`, require `reviewer approved` from the reviewer's App, code owner review, and the new gates, and restrict review dismissal; on `prod`, add the maintainers as required reviewers for every file. Test a promotion that touches no restricted path and confirm that it waits for a maintainer. Only then remove the `*` entry.
+   Until then, engsys has no automated reviewer. The maintainer review practice in the [repository guidance](../AGENTS.md), with an independent model as the reviewer, informs a person's decision, but it is ad hoc: it posts no check, does not run on every pull request, and leaves no fixed record. The person's approval is the control, so every pull request waits for a person, who approves only after that review.
+10. Narrow `CODEOWNERS` to the restricted paths. Switch the rulesets: on `main`, require `reviewer approved` from the reviewer's App, code owner review, and the new gates, and restrict review dismissal; on `prod`, add the maintainers as required reviewers for every file and require approval of the most recent push. Test a promotion that touches no restricted path and confirm that it waits for a maintainer. Only then remove the `*` entry.
 11. Remove `pr-quality.yml` and `pilot-ci.yml`, then restrict the host pool's runner group to the two workflows.
 12. Deploy the host runner listeners by pull, like the other components.
 13. Add the monitor on the monitoring host.
