@@ -46,7 +46,7 @@ Runs on every pull request to the default branch, on GitHub's merge revision. It
 | Job | Runs | Gate |
 | --- | --- | --- |
 | `Deployed configuration` | Hosted | Picks the runner. |
-| `Static checks` | VM | Lint, format, type check, config template, static analysis, dependency audit, and secret scan, as separate steps in one job. Every tool runs even after one fails, and the job fails if any did. |
+| `Lint`, `Format`, `Type check`, `Config template`, `Static analysis`, `Dependency audit`, `Secret scan` | VM | One job per tool, so the failing check names the cause. |
 | `Unit tests` | VM | Runs the tests once under coverage, then checks the 90% coverage threshold in the same job. |
 | `Mutation tests` | VM | Starts after `Unit tests` passes. Scores the functions the pull request changes against the 85% threshold. |
 | `CI gate` | Hosted | Passes only when every job above passed. |
@@ -76,7 +76,7 @@ A root timer on each host fetches the deployment branch every five minutes with 
 
 - Check out the exact commit under test, with `persist-credentials: false`. Grant `contents: read` and nothing more. Pin every third-party action by full commit SHA.
 - Give pull request jobs no secrets. Jobs that hold deployment or release credentials never run on the VM pool or the host pool.
-- On a VM, keep the number of jobs small. Each job boots its own VM, so a pipeline of many small jobs waits for many boots and fills the pool. Combine steps that share a setup into one job, and report each tool as its own step.
+- Give each check its own job, so a failure names its cause without opening the logs. On the VM pool each job boots its own VM, so a pipeline's static checks queue behind each other when the pool is small. That is the accepted cost of clear failures.
 - Keep each job's `timeout-minutes` below the VM lifetime cap minus the VM idle time.
 - Carry no cache between jobs of different trust levels. VM jobs start without a download cache.
 - Name checks once and keep the names stable. A rename needs a coordinated change to the rulesets that require it.
@@ -89,12 +89,12 @@ A root timer on each host fetches the deployment branch every five minutes with 
 | The VM pool served one organization. | It serves any number of organizations. This needs the registrar App installed in each organization, and the runner group created in each. |
 | Pull requests run only unit tests, coverage, and mutation. | Pull requests run the same jobs as the default branch. |
 | `Coverage` is a separate job that sets up a second runner to read the report from `Unit tests`. | Check coverage inside `Unit tests`. Remove `Coverage` and `PR coverage` from the rulesets that require them. |
-| Seven static checks each run as their own job. | Run them as steps of one `Static checks` job. |
 | Pull request and default-branch mutation both score the whole package. | Score changed functions on pull requests and the whole package on the default branch. |
 | The `Promotion source` workflow used `pull_request_target`, which GitHub blocks on public repositories. | Removed. The App's check proves the promoted commit's origin. |
 
 ## Decisions for the product owner
 
-1. **One `Static checks` job, or seven.** One job saves six VM boots per pipeline but shows a single check in the pull request. The failing tool appears in the job's steps and summary. Recommended: one job.
-2. **Mutation scope on pull requests.** Changed functions are fast. Mutants that a change makes newly surviving outside its changed functions are caught only after merge, by the default-branch run, before promotion. Recommended: changed functions.
-3. **VM pool size.** Two VMs are shared with other organizations' jobs. A pipeline needs two VMs at its widest point. Raise the cap once the memory telemetry supports it.
+1. **Mutation scope on pull requests.** Changed functions are fast. Mutants that a change makes newly surviving outside its changed functions are caught only after merge, by the default-branch run, before promotion. Recommended: changed functions.
+2. **VM pool size.** Two VMs are shared with other organizations' jobs. A pipeline wants nine VMs at its widest point: seven static checks, the unit tests, and the guard's successors start together. With two VMs they queue. Raise the cap once the memory telemetry supports it.
+
+Decided: each static check stays its own job, so the failing check names the cause.
