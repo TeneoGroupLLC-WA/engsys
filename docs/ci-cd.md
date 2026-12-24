@@ -76,7 +76,8 @@ A root timer on each host fetches the deployment branch every five minutes with 
 
 - Check out the exact commit under test, with `persist-credentials: false`. Grant `contents: read` and nothing more. Pin every third-party action by full commit SHA.
 - Give pull request jobs no secrets. Jobs that hold deployment or release credentials never run on the VM pool or the host pool.
-- Give each check its own job, so a failure names its cause without opening the logs. On the VM pool each job boots its own VM, so a pipeline's static checks queue behind each other when the pool is small. That is the accepted cost of clear failures.
+- Give each check its own job, so a failure names its cause without opening the logs. Each job takes one runner, and on the VM pool one VM boot. When jobs outnumber the free runners, they queue.
+- Assume no pool size. How many runners or VMs a host offers depends on its hardware and is set in its configuration. Size each host when planning its deployment, from the pipelines it serves and its measured memory use.
 - Keep each job's `timeout-minutes` below the VM lifetime cap minus the VM idle time.
 - Carry no cache between jobs of different trust levels. VM jobs start without a download cache.
 - Name checks once and keep the names stable. A rename needs a coordinated change to the rulesets that require it.
@@ -85,7 +86,7 @@ A root timer on each host fetches the deployment branch every five minutes with 
 
 | Today | Change |
 | --- | --- |
-| engsys pull requests run on GitHub-hosted runners. Its default-branch jobs run on two persistent host runners, although engsys is public. | Route every engsys Linux job to the VM pool. Retire the two host runners once the VM pool has carried a week of engsys runs. |
+| engsys pull requests run on GitHub-hosted runners. Its default-branch jobs run on persistent host runners, although engsys is public. | Route every engsys Linux job to the VM pool. Retire those host runners once the VM pool has carried a week of engsys runs. |
 | The VM pool served one organization. | It serves any number of organizations. This needs the registrar App installed in each organization, and the runner group created in each. |
 | Pull requests run only unit tests, coverage, and mutation. | Pull requests run the same jobs as the default branch. |
 | `Coverage` is a separate job that sets up a second runner to read the report from `Unit tests`. | Check coverage inside `Unit tests`. Remove `Coverage` and `PR coverage` from the rulesets that require them. |
@@ -95,6 +96,5 @@ A root timer on each host fetches the deployment branch every five minutes with 
 ## Decisions for the product owner
 
 1. **Mutation scope on pull requests.** Changed functions are fast. Mutants that a change makes newly surviving outside its changed functions are caught only after merge, by the default-branch run, before promotion. Recommended: changed functions.
-2. **VM pool size.** Two VMs are shared with other organizations' jobs. A pipeline wants eight VMs at its widest point, because the seven static checks and the unit tests start together. With two VMs they queue. Raise the cap once the memory telemetry supports it.
 
 Decided: each static check stays its own job, so the failing check names the cause.
