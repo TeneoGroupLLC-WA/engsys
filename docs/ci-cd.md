@@ -19,12 +19,10 @@ A pull request controls its own workflow file. A job in a `pull_request` workflo
 
 ## Human oversight
 
-Human attention is scarce, so these rules spend it only where the risk is high. A person approves:
+Human attention is scarce, so these rules spend it only where the risk is high.
 
-- every deployment, promotion, and release;
-- every change that weakens a gate or moves the trust boundary: runner routing, workflow triggers, permissions, secrets, deployment access, and the workflows and CI scripts that set them.
-
-Routine iterative work may be approved by an automated reviewer that escalates risky changes to a person. That covers ordinary code, tests, and new inline suppressions. The rules on this page therefore never rely on a person reviewing routine changes. They rely on mechanical controls: a pull request's code never runs on a persistent runner, gates fail when a threshold is lowered, and deployment needs a check that only an App can post.
+- **Deployment, promotion, and release** always need a person's approval. The deployment branch's rules and the release environment enforce it.
+- **Everything else** may be approved by an automated reviewer. It is trusted to identify risky changes and route them to a person, such as a change that weakens a gate or moves the trust boundary: runner routing, workflow triggers, permissions, secrets, or deployment access. No path rule needs to force those changes to a person. The rules on this page therefore never rely on a person reviewing routine changes. They rely on mechanical controls: a pull request's code never runs on a persistent runner, gates fail when a threshold is lowered, and deployment needs a check that only an App can post.
 
 ## Runners
 
@@ -130,7 +128,7 @@ GitHub matches a required check by name, so any workflow in the repository can r
 - `Data-only gate` comes from the default branch's workflow.
 - The code lane's gate comes from the `pull_request` workflow, which the pull request can edit.
 
-Against a pull request that edits or imitates a gate, the controls are a person's approval of every change to workflows and CI scripts, and a check that fails when a pull request lowers a threshold in the settings the gates read, as [Repository setup](#repository-setup) describes. A later release adds a check that only an App can post, after it verifies the run's workflow, revision, attempt, and expected jobs. Promotion already relies on such a check.
+Against a pull request that edits or imitates a gate, the controls are the reviewer, which routes such a change to a person, and a check that fails when a pull request lowers a threshold in the settings the gates read. A later release adds a check that only an App can post, after it verifies the run's workflow, revision, attempt, and expected jobs. Promotion already relies on such a check.
 
 ## Mutation
 
@@ -256,7 +254,7 @@ Each repository sets these up itself, and its CI/CD document records them. Organ
 | Runner groups | The host pool's group: selected repositories, each allowed workflow listed exactly. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
 | VM pool enrollment | For a public repository, the host operator adds it, as `organization/name`, to the VM pool's settings. Private repositories are not enrolled. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
-| Rulesets | The default branch requires a pull request, an approval, `Data-only gate`, and the code lane's gate. The approval may come from an automated reviewer for routine work. A person approves the high-risk changes that [Human oversight](#human-oversight) lists: by required code owner review on those paths, or by a rule the repository records, such as a gate that fails on those changes until a maintainer merges them by bypass. A check fails when a pull request lowers a coverage, mutation, or other quality threshold. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists. All block force pushes and deletion. |
+| Rulesets | The default branch requires a pull request, an approval, `Data-only gate`, and the code lane's gate. The approval may come from an automated reviewer, which routes risky changes to a person, as [Human oversight](#human-oversight) describes. A check fails when a pull request lowers a coverage, mutation, or other quality threshold. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists. All block force pushes and deletion. |
 | Code owners | `CODEOWNERS` covers `.github/`, every CI script, the tool and test settings the checks read (such as `pyproject.toml` and `conftest.py`), the code that computes coverage and mutation results, and the promotion and deployment code. |
 | Actions settings | Fork approval set to **Require approval for all external contributors**, the data-only lane's Actions policy, and no secrets or write tokens for workflows from forks. |
 | Secrets | In deployment environments with required reviewers. |
