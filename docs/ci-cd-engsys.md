@@ -78,14 +78,16 @@ engsys follows the guidance's [oversight model](ci-cd.md#human-oversight).
 - the promotion and deployment code: `install/propose_gates.py`, `install/deploy.py`, `install/deploy_apply.py`, and `install/install_deploy.py`;
 - the automated reviewer's own rules.
 
-The rest of `install/` and `src/` goes to the automated reviewer. A person still approves it at release.
+These are restricted because engsys is public: a malicious change to a workflow or CI script would run in trusted jobs after merge, on the host pool or with the promotion App's authority. The rest of `install/` and `src/` goes to the automated reviewer alone. A person still approves it at release.
 
 | Branch | Requires |
 | --- | --- |
-| `main` | A pull request; an approval from the automated reviewer or a person; code owner review; `Data-only gate`; `CI gate`; the threshold check |
+| `main` | A pull request; `reviewer approved`, from the reviewer's App only; code owner review; `Data-only gate`; `CI gate`; the threshold check. Only administrators may dismiss reviews |
 | `prod` | A pull request from `main`; the maintainers as required reviewers for every file; `engsys / verified main commit` from the promotion App; merge commits only |
 
-Both block direct pushes, force pushes, and deletion.
+Both block direct pushes, force pushes, and deletion. The `main` row is *proposed, pending the pilot* of this approval model in another repository.
+
+The automated reviewer approves every pull request to `main`. A code owner is added for a restricted path, and a person for an escalation, never instead of the reviewer. It escalates every pull request from a fork.
 
 `CI gate` expects, on a pull request, `Type check`, `Config template`, `Unit tests`, every planned `Mutation tests` job, and `Mutation score`. On `push`, `schedule`, and `workflow_dispatch`, it also expects the five static checks.
 
@@ -138,8 +140,15 @@ Today, pull requests run unit tests, coverage, and mutation on GitHub-hosted run
 6. Add `ci.yml` beside `pr-quality.yml` and `pilot-ci.yml`, with code-lane jobs on the VM pool and the planner and score checker from `trusted/`.
 7. Add `data-checks.yml`, its fetch script and lockfile reader, and the Actions policy. Test it with a pull request from a fork, including a symbolic link, a submodule, a hostile `.gitattributes`, and a non-registry lockfile entry.
 8. Update the promotion App's verifier to check `ci.yml`'s `push` run. In the same pull request, update the [deployment contract](deployment.md), the [VM runner contract](vm-runners.md), the [technical design](technical-design.md), and the [architecture](architecture.md).
-9. Add the automated reviewer, meeting the [guidance's conditions](ci-cd.md#human-oversight). Its approval counts on `main` only. Until it exists, every pull request waits for a person.
-10. Narrow `CODEOWNERS` to the restricted paths. Switch the rulesets: on `main`, add code owner review and the new gates; on `prod`, add the maintainers as required reviewers for every file. Test a promotion that touches no restricted path and confirm that it waits for a maintainer. Only then remove the `*` entry.
+9. Add the automated reviewer, meeting the [guidance's conditions](ci-cd.md#human-oversight), and its App-posted `reviewer approved` check. Test the check before relying on it:
+   - it fails on a new push;
+   - it fails on a missing or incomplete review;
+   - an escalation stays blocked after the review request is removed;
+   - a fork pull request is escalated;
+   - a workflow job with the same name does not satisfy the ruleset.
+
+   Until the check is required, every pull request waits for a person, and a person approves a restricted change only after the automated reviewer has.
+10. Narrow `CODEOWNERS` to the restricted paths. Switch the rulesets: on `main`, require `reviewer approved` from the reviewer's App, code owner review, and the new gates, and restrict review dismissal; on `prod`, add the maintainers as required reviewers for every file. Test a promotion that touches no restricted path and confirm that it waits for a maintainer. Only then remove the `*` entry.
 11. Remove `pr-quality.yml` and `pilot-ci.yml`, then restrict the host pool's runner group to the two workflows.
 12. Deploy the host runner listeners by pull, like the other components.
 13. Add the monitor on the monitoring host.

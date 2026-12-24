@@ -21,19 +21,19 @@ A pull request controls its own workflow file. A job in a `pull_request` workflo
 
 ## Human oversight
 
-Human attention is scarce, so people approve only what is high-risk:
+Human attention is scarce, so people approve only what is high-risk. **The automated reviewer approves every pull request to the default branch.** A person is added on top of it for restricted paths and escalations, never instead of it. Otherwise a restricted change could merge with no system check.
 
 | Change | Who approves |
 | --- | --- |
 | Pull request to the default branch that touches no restricted path | The automated reviewer |
-| Pull request to the default branch that touches a restricted path | A code owner |
-| Pull request that the automated reviewer escalates | A person |
+| Pull request to the default branch that touches a restricted path | The automated reviewer and a code owner |
+| Pull request that the automated reviewer escalates | The automated reviewer and a person |
 | Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes |
 | Deployment after that merge | Nobody: each host pulls the deployment branch and installs it |
 
 **Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards.
 
-**Restricted paths** are a narrow list that each repository records:
+**Restricted paths** are what a malicious change could use to reach trusted jobs. In a public repository, trusted jobs run the default branch's workflows, CI scripts, and tools on persistent runners, and with write tokens or the promotion App's authority. A change to them that merged would run there afterwards. The list is narrow, and each repository records its own:
 - its workflows, CI scripts, and routing guard;
 - the lockfile of the trusted tools;
 - gate settings, meaning thresholds and check configuration;
@@ -46,11 +46,15 @@ Human attention is scarce, so people approve only what is high-risk:
 **The release approval must not depend on which files changed.** A deployment branch shares `CODEOWNERS` with the default branch, so code owner review alone would let a release that touches no restricted path through without a person. The deployment branch's ruleset therefore requires the maintainers as reviewers for every file. Prove it with a test promotion that touches no restricted path.
 
 **The automated reviewer** must meet these conditions:
-- It has its own identity, separate from the author's.
-- Its approval counts on the default branch and never on a deployment branch.
-- It escalates risky code outside the restricted paths, and an escalation blocks the merge until a person clears it.
-- It fails closed: no review, or an incomplete one, means no approval.
+- It has its own identity, an App separate from the author's.
+- It approves through a required check, `reviewer approved`, that only its App posts. The default branch's ruleset requires that check with the App as its only accepted source. Approvals counted by number are not enough: GitHub counts any eligible approval, so one from a code owner alone would satisfy "an approval from the reviewer or a person". A workflow must never post the check, because a pull request can add a workflow job with the same name.
+- The check passes only when the reviewer has approved the current head and a person has approved any escalation of that head. It fails closed: a new push, or a missing or incomplete review, makes it fail until the reviewer reviews again.
+- It escalates by requesting changes and requesting a person's review. An escalated head stays blocked by the check even if the review request is removed. Restrict who can dismiss reviews, or anyone with write access can dismiss the requested changes.
+- It escalates every pull request from a fork, because a path rule cannot catch a malicious change elsewhere, such as in a lockfile.
+- Its check counts on the default branch and never on a deployment branch.
 - It leaves a record of each decision.
+
+*Proposed, pending the pilot:* these GitHub settings (the App-sourced check, review dismissal restrictions, and code owner review on restricted paths alongside it) are being piloted in one repository. Treat them as proposed until the pilot's tests pass. The approval rule itself is settled. During the pilot, a repository may keep `CODEOWNERS` covering every file: that is a rollout step, not a conflict with this guidance.
 
 This is safe because a pull request's code executes only on single-use runners, during review and in a public repository after merge too. The trusted tooling that does execute on persistent runners is restricted. The other mechanical controls: gates fail when a threshold is lowered, and a release needs a check that only an App can post.
 
@@ -286,7 +290,7 @@ Each repository sets these up itself, and its CI/CD document records them. Organ
 | Runner groups | The host pool's public group: selected public repositories, each allowed workflow listed exactly. A separate host pool group for private repositories, which may run all their workflows. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
 | VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings: every public repository, and a private one that has privileged jobs. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
-| Rulesets | The default branch requires a pull request, an approval from the automated reviewer or a person, code owner review, `Data-only gate`, the code lane's gate, and the threshold check. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists, with the maintainers as required reviewers for every file. All block force pushes and deletion. |
+| Rulesets | *Proposed, pending the pilot.* The default branch requires a pull request, the `reviewer approved` check with the reviewer's App as its only source, code owner review, `Data-only gate`, the code lane's gate, and the threshold check. Only administrators may dismiss reviews. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists, with the maintainers as required reviewers for every file. All block force pushes and deletion. |
 | Code owners | `CODEOWNERS` lists the [restricted paths](#human-oversight) only. Keep gate settings in their own file, apart from ordinary project settings, so that a routine change to the latter needs no person. |
 | Actions settings | Fork approval set to **Require approval for all external contributors**, the data-only lane's Actions policy, and no secrets or write tokens for workflows from forks. |
 | Secrets | In deployment environments: release credentials with required reviewers, the rest restricted by branch and workflow. |
