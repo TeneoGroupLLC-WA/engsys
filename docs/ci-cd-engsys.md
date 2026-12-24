@@ -82,7 +82,7 @@ These are restricted because engsys is public: a malicious change to a workflow 
 
 | Branch | Requires |
 | --- | --- |
-| `main` | A pull request; `reviewer approved`, from the reviewer's App only; code owner review; `Data-only gate`; `CI gate`; the threshold check. Only administrators may dismiss reviews |
+| `main` | A pull request; `reviewer approved`, from the reviewer's App only; code owner review; `Data-only gate`; `CI gate`; the threshold check; no counted approvals. Branch protection lets only administrators dismiss reviews |
 | `prod` | A pull request from `main`; the maintainers as required reviewers for every file; `engsys / verified main commit` from the promotion App; merge commits only |
 
 Both block direct pushes, force pushes, and deletion. The `main` row is *proposed, pending the pilot* of this approval model in another repository.
