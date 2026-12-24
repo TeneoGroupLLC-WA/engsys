@@ -244,8 +244,8 @@ Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/
 
 The [deploy service](deployment.md#deploy-the-engsys-host-services) keeps the pressure governor and the VM pool at the deployment branch's tip. Set it up once, after installing those components by hand.
 
-1. In the repository's **Settings > Deploy keys**, add a read-only key. Put its private half at `/etc/engsys/deploy/github-deploy-key`, owned by root with mode `0600`.
-2. Create `/etc/engsys/deploy` with mode `0700`. In it, write `deploy.env` with `ENGSYS_DEPLOY_REPOSITORY`, `ENGSYS_DEPLOY_KEY_FILE`, and optionally `ENGSYS_DEPLOY_INTERVAL_MIN`, `ENGSYS_METRICS_TEXTFILE_DIR`, and the log settings. Copy the settings each component uses into `pressure.env` and `vm.env`. Each file must be owned by root with mode `0600`. A missing component file leaves that component alone.
+1. Create a GitHub App owned by the organization, with webhooks off and one repository permission, **Contents: Read-only**. Install it on the engsys repository only. Generate a private key and put it at `/etc/engsys/deploy/github-app.pem`, owned by root with mode `0600`. Note the App ID. Use a separate App from any other host service, so its key can only read this repository.
+2. Create `/etc/engsys/deploy` with mode `0700`. In it, write `deploy.env` with `ENGSYS_DEPLOY_REPOSITORY`, `ENGSYS_DEPLOY_APP_ID`, `ENGSYS_DEPLOY_APP_KEY_FILE`, and optionally `ENGSYS_DEPLOY_INTERVAL_MIN`, `ENGSYS_METRICS_TEXTFILE_DIR`, and the log settings. Copy the settings each component uses into `pressure.env` and `vm.env`. Each file must be owned by root with mode `0600`. A missing component file leaves that component alone.
 3. If you wrote `vm.env`, then from a checkout of the deployment branch's tip, upgrade the VM pool by hand with `--apply --restart --now`, at a quiet time: it ends running VM jobs. This step is required for a pool the deploy service will manage. An older controller cannot drain for the deploy service's restart, and an older installer could leave the controller running code older than its files, which the deploy service cannot detect.
 4. Preview, then install the service from a checkout of the deployment branch. This installer runs as root, because the settings are root-only:
 
@@ -254,7 +254,7 @@ sudo PYTHONPATH=src python3 -B -m install.install_deploy
 sudo PYTHONPATH=src python3 -B -m install.install_deploy --apply
 ```
 
-It installs `/usr/local/lib/engsys/deploy/engsys-deploy.pyz`, GitHub's host key in `/etc/engsys/deploy/known_hosts`, `engsys-deploy.service`, and `engsys-deploy.timer`, and starts the timer. Follow the first run with `journalctl --namespace=engsys-deploy -f`. After that, each deployed release reinstalls the service, so change its settings by editing `deploy.env`.
+It installs `/usr/local/lib/engsys/deploy/engsys-deploy.pyz`, `engsys-deploy.service`, and `engsys-deploy.timer`, and starts the timer. Follow the first run with `journalctl --namespace=engsys-deploy -f`. After that, each deployed release reinstalls the service, so change its settings by editing `deploy.env`.
 
 ## Propose a repository's gate installation
 

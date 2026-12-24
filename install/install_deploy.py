@@ -99,7 +99,7 @@ def check_key(path: Path) -> None:
     try:
         deploy.check_private(path)
     except FileNotFoundError as error:
-        raise InstallError(f"Put the read-only deploy key at {path}.") from error
+        raise InstallError(f"Put the read-only GitHub App's private key at {path}.") from error
     except deploy.DeployError as error:
         raise InstallError(str(error)) from error
 
@@ -147,7 +147,6 @@ def install(values: dict[str, str], *, apply: bool, root: Path, start: bool = Tr
     with TemporaryDirectory(prefix="engsys-deploy-") as folder:
         stage = Path(folder)
         staged = {
-            "known_hosts": deploy.GITHUB_HOST_KEY + "\n",
             SERVICE: service_unit(),
             TIMER: timer_unit(config.interval_min),
         }
@@ -158,7 +157,6 @@ def install(values: dict[str, str], *, apply: bool, root: Path, start: bool = Tr
         # The journal step checks its folders, so run it before the program changes.
         publish_journal(NAMESPACE, retention, stage)
         publish(stage / "engsys-deploy.pyz", PROGRAM)
-        publish(stage / "known_hosts", deploy.KNOWN_HOSTS)
         publish(stage / SERVICE, SYSTEMD / SERVICE)
         publish(stage / TIMER, SYSTEMD / TIMER)
     command("systemctl", "daemon-reload", sudo=True)

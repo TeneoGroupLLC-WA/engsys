@@ -10,8 +10,9 @@ import pytest
 from install import deploy
 
 VALUES = {
-    "ENGSYS_DEPLOY_REPOSITORY": "git@github.com:example-org/engsys.git",
-    "ENGSYS_DEPLOY_KEY_FILE": "/etc/engsys/deploy/github-deploy-key",
+    "ENGSYS_DEPLOY_REPOSITORY": "example-org/engsys",
+    "ENGSYS_DEPLOY_APP_ID": "12345",
+    "ENGSYS_DEPLOY_APP_KEY_FILE": "/etc/engsys/deploy/github-app.pem",
 }
 CONFIG = deploy.parse(VALUES)
 EXAMPLE = "a" * 40
@@ -19,8 +20,9 @@ EXAMPLE = "a" * 40
 
 def test_parse_applies_defaults():
     assert CONFIG == deploy.Config(
-        "git@github.com:example-org/engsys.git",
-        Path("/etc/engsys/deploy/github-deploy-key"),
+        "example-org/engsys",
+        "12345",
+        Path("/etc/engsys/deploy/github-app.pem"),
         "main",
         "prod",
         5,
@@ -43,13 +45,17 @@ def test_parse_applies_defaults():
     ("change", "message"),
     [
         ({"ENGSYS_DEPLOY_REPOSITORY": "https://github.com/a/b.git"}, "ENGSYS_DEPLOY_REPOSITORY"),
-        ({"ENGSYS_DEPLOY_REPOSITORY": "git@github.com:a/b.git; x"}, "ENGSYS_DEPLOY_REPOSITORY"),
-        ({"ENGSYS_DEPLOY_KEY_FILE": "relative/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
-        ({"ENGSYS_DEPLOY_KEY_FILE": "/etc/../root/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
-        ({"ENGSYS_DEPLOY_KEY_FILE": "/home/ops/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
-        ({"ENGSYS_DEPLOY_KEY_FILE": "/root/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
-        ({"ENGSYS_DEPLOY_KEY_FILE": "/var/tmp/key"}, "ENGSYS_DEPLOY_KEY_FILE"),
-        ({"ENGSYS_DEPLOY_KEY_FILE": "/etc/key file"}, "ENGSYS_DEPLOY_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_REPOSITORY": "a/b; x"}, "ENGSYS_DEPLOY_REPOSITORY"),
+        ({"ENGSYS_DEPLOY_REPOSITORY": "a/.."}, "ENGSYS_DEPLOY_REPOSITORY"),
+        ({"ENGSYS_DEPLOY_REPOSITORY": "a"}, "ENGSYS_DEPLOY_REPOSITORY"),
+        ({"ENGSYS_DEPLOY_APP_ID": "0"}, "ENGSYS_DEPLOY_APP_ID"),
+        ({"ENGSYS_DEPLOY_APP_ID": "12a"}, "ENGSYS_DEPLOY_APP_ID"),
+        ({"ENGSYS_DEPLOY_APP_KEY_FILE": "relative/key"}, "ENGSYS_DEPLOY_APP_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_APP_KEY_FILE": "/etc/../root/key"}, "ENGSYS_DEPLOY_APP_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_APP_KEY_FILE": "/home/ops/key"}, "ENGSYS_DEPLOY_APP_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_APP_KEY_FILE": "/root/key"}, "ENGSYS_DEPLOY_APP_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_APP_KEY_FILE": "/var/tmp/key"}, "ENGSYS_DEPLOY_APP_KEY_FILE"),
+        ({"ENGSYS_DEPLOY_APP_KEY_FILE": "/etc/key file"}, "ENGSYS_DEPLOY_APP_KEY_FILE"),
         ({"ENGSYS_DEPLOY_SOURCE_BRANCH": "a/b"}, "two branch names"),
         ({"ENGSYS_DEPLOY_TARGET_BRANCH": "-x"}, "two branch names"),
         ({"ENGSYS_DEPLOY_TARGET_BRANCH": "main"}, "two branch names"),
@@ -141,13 +147,8 @@ def test_snapshot_requires_the_deploy_settings(tmp_path):
         deploy.snapshot(tmp_path, tmp_path / "snapshot")
 
 
-def test_git_environment_pins_the_key_and_host_and_ignores_user_config():
+def test_git_environment_ignores_user_config_and_holds_no_token():
     environment = deploy.Git(CONFIG, Path("/var/lib/engsys-deploy/repository.git")).environment()
-    assert environment["GIT_SSH_COMMAND"] == (
-        "ssh -F /dev/null -i /etc/engsys/deploy/github-deploy-key -o IdentitiesOnly=yes "
-        "-o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes "
-        "-o UserKnownHostsFile=/etc/engsys/deploy/known_hosts -o GlobalKnownHostsFile=none"
-    )
     assert environment["HOME"] == "/var/lib/engsys-deploy"
     assert environment["GIT_TERMINAL_PROMPT"] == "0"
     assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
@@ -160,20 +161,25 @@ def test_git_environment_pins_the_key_and_host_and_ignores_user_config():
         "GIT_TERMINAL_PROMPT",
         "GIT_CONFIG_NOSYSTEM",
         "GIT_CONFIG_GLOBAL",
-        "GIT_SSH_COMMAND",
     }
 
 
 def test_fetch_creates_the_repository_then_fetches_both_branches(monkeypatch, tmp_path):
     calls = []
 
+    environments = []
+
     def run(argv, **options):
         calls.append((argv, options["timeout"]))
+        environments.append(options["env"])
         return SimpleNamespace(stdout=b"")
 
     monkeypatch.setattr(deploy.subprocess, "run", run)
     repository = tmp_path / "repository.git"
-    git = deploy.Git(CONFIG, repository)
+    with pytest.raises(deploy.DeployError, match="No credential"):
+        deploy.Git(CONFIG, repository).fetch()
+    assert calls == [] and not repository.exists()
+    git = deploy.Git(CONFIG, repository, credential=lambda: "ghs_token")
     git.fetch()
     assert calls[0] == (("git", f"--git-dir={repository}", "init", "--quiet", "--bare"), 60)
     attributes = repository / "info" / "attributes"
@@ -190,15 +196,162 @@ def test_fetch_creates_the_repository_then_fetches_both_branches(monkeypatch, tm
             "--no-tags",
             "--prune",
             "--",
-            "git@github.com:example-org/engsys.git",
+            "https://github.com/example-org/engsys.git",
             "+refs/heads/prod:refs/deploy/target",
             "+refs/heads/main:refs/deploy/source",
         ),
         deploy.FETCH_TIMEOUT_SEC,
     )
+    assert "GIT_CONFIG_COUNT" not in environments[0]
+    fetching = environments[1]
+    assert fetching == git.environment() | {
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+        # base64 of "x-access-token:ghs_token"
+        "GIT_CONFIG_VALUE_0": "Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hzX3Rva2Vu",
+        "GIT_CONFIG_KEY_1": "http.followRedirects",
+        "GIT_CONFIG_VALUE_1": "false",
+        "GIT_ALLOW_PROTOCOL": "https",
+    }
+    assert not any("ghs_token" in part for part in calls[1][0])
     calls.clear()
     git.fetch()
     assert [argv[2] for argv, _ in calls] == ["fetch"]
+
+
+class Response:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self.payload
+
+
+def github(answers):
+    requests = []
+
+    def opener(request, timeout):
+        requests.append((request, timeout))
+        answer = answers[len(requests) - 1]
+        if isinstance(answer, BaseException):
+            raise answer
+        return Response(answer)
+
+    return opener, requests
+
+
+def test_app_token_asks_only_to_read_the_deployed_repository():
+    opener, requests = github([b'{"id": 77}', b'{"token": "ghs_' + b"a" * 36 + b'"}'])
+    signed = []
+
+    def sign(key, data):
+        signed.append((key, data))
+        return b"signature"
+
+    token = deploy.app_token(CONFIG, opener=opener, sign=sign, clock=lambda: 1000.4)
+    assert token == "ghs_" + "a" * 36
+    key, data = signed[0]
+    assert key == Path("/etc/engsys/deploy/github-app.pem")
+    header, body = data.decode().split(".")
+    assert json.loads(deploy.base64.urlsafe_b64decode(header + "==")) == {
+        "alg": "RS256",
+        "typ": "JWT",
+    }
+    assert json.loads(deploy.base64.urlsafe_b64decode(body + "==")) == {
+        "iat": 940,
+        "exp": 1540,
+        "iss": "12345",
+    }
+    first, second = (request for request, _ in requests)
+    assert first.get_method() == "GET"
+    assert first.full_url == "https://api.github.com/repos/example-org/engsys/installation"
+    assert first.data is None
+    assert first.get_header("Authorization") == f"Bearer {data.decode()}.c2lnbmF0dXJl"
+    assert first.get_header("User-agent") == "engsys-deploy"
+    assert first.get_header("X-github-api-version") == "2022-11-28"
+    assert first.get_header("Content-type") is None
+    assert second.get_method() == "POST"
+    assert second.full_url == "https://api.github.com/app/installations/77/access_tokens"
+    assert json.loads(second.data) == {
+        "repositories": ["engsys"],
+        "permissions": {"contents": "read"},
+    }
+    assert second.get_header("Content-type") == "application/json"
+    assert [timeout for _, timeout in requests] == [30, 30]
+
+
+@pytest.mark.parametrize(
+    ("answers", "message"),
+    [
+        (
+            [deploy.urllib.error.HTTPError("u", 404, "no", None, None)],
+            "GitHub returned 404 for GET /repos/example-org/engsys/installation",
+        ),
+        ([OSError("down")], "could not be reached for GET .*: down"),
+        ([b"not json"], "could not be reached"),
+        ([b"[]"], "unexpected answer for GET"),
+        ([b'{"id": 7}', b'{"token": 5}'], "no usable installation token"),
+        ([b'{"id": 7}', b'{"token": "short"}'], "no usable installation token"),
+        ([b'{"id": 7}', b'{"token": "ghs_aaaaaaaaaaaaaaaaaaaa\\nX"}'], "no usable"),
+    ],
+)
+def test_app_token_reports_failures(answers, message):
+    opener, _ = github(answers)
+    with pytest.raises(deploy.DeployError, match=message):
+        deploy.app_token(CONFIG, opener=opener, sign=lambda key, data: b"s")
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        (SimpleNamespace(returncode=1, stdout=b"x"), "could not sign a token.$"),
+        (SimpleNamespace(returncode=0, stdout=b""), "could not sign a token.$"),
+        (OSError("missing"), "could not sign a token: missing"),
+        (subprocess.TimeoutExpired("openssl", 30), "could not sign a token: "),
+    ],
+)
+def test_sign_rs256_reports_failures(monkeypatch, result, message):
+    def run(*args, **options):
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    monkeypatch.setattr(deploy.subprocess, "run", run)
+    with pytest.raises(deploy.DeployError, match=message):
+        deploy.sign_rs256(Path("/etc/k.pem"), b"data")
+
+
+def test_sign_rs256_signs_with_openssl(monkeypatch):
+    seen = []
+
+    def run(argv, **options):
+        seen.append((argv, options))
+        return SimpleNamespace(returncode=0, stdout=b"sig")
+
+    monkeypatch.setattr(deploy.subprocess, "run", run)
+    assert deploy.sign_rs256(Path("/etc/k.pem"), b"data") == b"sig"
+    assert seen == [
+        (
+            ("/usr/bin/openssl", "dgst", "-sha256", "-sign", "/etc/k.pem"),
+            {"input": b"data", "capture_output": True, "timeout": 30, "check": False},
+        )
+    ]
+
+
+def test_sign_rs256_signs_with_a_real_key(tmp_path):
+    key = tmp_path / "key.pem"
+    made = subprocess.run(
+        ("openssl", "genrsa", "-out", str(key), "2048"), capture_output=True, check=False
+    )
+    if made.returncode or not Path("/usr/bin/openssl").exists():
+        pytest.skip("openssl is not available")
+    assert len(deploy.sign_rs256(key, b"data")) == 256
 
 
 def test_run_checks_and_captures_with_the_clean_environment(monkeypatch, tmp_path):
@@ -572,12 +725,14 @@ def paths(monkeypatch, tmp_path):
         + f"\nENGSYS_METRICS_TEXTFILE_DIR={tmp_path / 'textfile'}\n",
     )
     (tmp_path / "textfile").mkdir()
-    key = settings / "github-deploy-key"
+    key = settings / "github-app.pem"
     private(key, "key")
     settings.chmod(0o700)
     private(
         settings / "deploy.env",
-        "\n".join(f"{k}={v}" for k, v in (VALUES | {"ENGSYS_DEPLOY_KEY_FILE": str(key)}).items())
+        "\n".join(
+            f"{k}={v}" for k, v in (VALUES | {"ENGSYS_DEPLOY_APP_KEY_FILE": str(key)}).items()
+        )
         + f"\nENGSYS_METRICS_TEXTFILE_DIR={tmp_path / 'textfile'}\n",
     )
     monkeypatch.setattr(deploy, "OWNER", os.geteuid())
@@ -631,8 +786,8 @@ def test_run_fails_on_a_failed_or_errored_pass(monkeypatch, paths, outcome):
 
 
 def test_run_keeps_a_hold_without_retry_and_skips_metrics_without_an_exporter(monkeypatch, paths):
-    key = paths.settings / "github-deploy-key"
-    values = VALUES | {"ENGSYS_DEPLOY_KEY_FILE": str(key)}
+    key = paths.settings / "github-app.pem"
+    values = VALUES | {"ENGSYS_DEPLOY_APP_KEY_FILE": str(key)}
     private(paths.settings / "deploy.env", "\n".join(f"{k}={v}" for k, v in values.items()))
     seen = {}
 
@@ -676,6 +831,8 @@ def test_run_wires_the_real_stage_and_apply(monkeypatch, paths):
     assert state.settings is None
     assert (paths.state / "settings" / "deploy.env").is_file()
     assert seen["stage"][1] == EXAMPLE and isinstance(seen["stage"][0], deploy.Git)
+    monkeypatch.setattr(deploy, "app_token", lambda config: f"token-{config.app_id}")
+    assert seen["stage"][0].credential() == "token-12345"
 
 
 def test_run_steps_aside_for_a_running_deploy(monkeypatch, paths, capsys):
@@ -747,13 +904,13 @@ def test_check_private_accepts_a_sticky_shared_folder_above(monkeypatch, tmp_pat
 
 
 def test_run_counts_an_unusable_key_as_an_error_and_writes_metrics(monkeypatch, paths, capsys):
-    (paths.settings / "github-deploy-key").chmod(0o644)
+    (paths.settings / "github-app.pem").chmod(0o644)
     monkeypatch.setattr(deploy, "deploy", lambda *args, **options: pytest.fail("ran"))
     assert deploy.run() == 1
     assert deploy.load_state(paths.state / "state.json").counts == {"error": 1}
     text = (paths.root / "textfile" / deploy.METRICS).read_text()
     assert 'engsys_deploy_outcome{outcome="error"} 1' in text
-    assert "Cannot use the deploy key" in capsys.readouterr().err
+    assert "Cannot use the App key" in capsys.readouterr().err
 
 
 def test_run_reads_its_settings_from_the_snapshot(monkeypatch, paths):
