@@ -32,7 +32,7 @@ PYTHON_CHECKS = {
     "lint": ("ruff", "check", "."),
     "format": ("ruff", "format", "--check", "."),
     "type": ("mypy",),
-    "static-analysis": ("bandit", "-r", "src", "install", "--severity-level", "medium"),
+    "static-analysis": ("bandit", "-r", "src", "install", "ci", "--severity-level", "medium"),
 }
 
 
