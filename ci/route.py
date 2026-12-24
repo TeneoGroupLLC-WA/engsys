@@ -172,6 +172,10 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
         outputs["code-runner"] = github
         outputs["vm-runner"] = github
         shards = hosted_shards
+    elif visibility != "public":
+        # Only trusted writers can open a pull request here, so nothing uses a VM.
+        outputs["data-runner"] = selector(host, HOST)
+        outputs["code-runner"] = outputs["data-runner"]
     elif event == "pull_request_target":
         outputs["data-runner"] = selector(host, HOST)
     elif is_reviewed:

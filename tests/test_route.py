@@ -168,7 +168,7 @@ def test_public_fallback_routes_everything_to_github_hosted(
 def test_private_repositories_have_no_fallback(visibility: str) -> None:
     values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_FALLBACK="true")
     outputs = route.route(values)
-    assert outputs["code-runner"] == VM
+    assert outputs["code-runner"] == HOST
     assert outputs["shards-per-job"] == "4"
     assert route.route(reviewed(ENGSYS_REPOSITORY_VISIBILITY=visibility))["code-runner"] == HOST
 
@@ -510,7 +510,7 @@ def test_a_vm_only_organization_runs_pull_requests() -> None:
 @pytest.mark.parametrize("visibility", ["private", "internal"])
 def test_hosted_label_is_optional_for_private_repositories(visibility: str) -> None:
     values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_HOSTED_LABEL=None)
-    assert route.route(values)["code-runner"] == VM
+    assert route.route(values)["code-runner"] == HOST
     values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_HOSTED_LABEL="bad")
     assert "ENGSYS_HOSTED_LABEL" in failure(values)
 
@@ -580,3 +580,34 @@ def test_pull_requests_do_not_need_the_protection_flag() -> None:
 def test_malformed_head_repositories_fail(head: str) -> None:
     values = settings(GITHUB_REPOSITORY="example-org/kite", ENGSYS_HEAD_REPOSITORY=head)
     assert failure(values) == "Invalid ENGSYS_HEAD_REPOSITORY."
+
+
+@pytest.mark.parametrize("visibility", ["private", "internal"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        settings(),
+        reviewed(),
+        settings(
+            ENGSYS_ALLOWED_EVENTS="pull_request_target",
+            GITHUB_EVENT_NAME="pull_request_target",
+        ),
+        reviewed(GITHUB_REF="refs/heads/feature"),
+    ],
+)
+def test_private_repositories_use_only_the_host_pool(
+    visibility: str, values: dict[str, str]
+) -> None:
+    outputs = route.route({**values, "ENGSYS_REPOSITORY_VISIBILITY": visibility})
+    assert outputs["data-runner"] == HOST
+    assert outputs["code-runner"] == HOST
+    assert "vm-runner" not in outputs
+
+
+def test_private_repositories_need_the_host_pool() -> None:
+    values = settings(
+        ENGSYS_REPOSITORY_VISIBILITY="private",
+        ENGSYS_RUNNER_LABEL=None,
+        ENGSYS_GITHUB_RUNNER_GROUP=None,
+    )
+    assert failure(values) == "This run needs ENGSYS_RUNNER_LABEL and ENGSYS_GITHUB_RUNNER_GROUP."
