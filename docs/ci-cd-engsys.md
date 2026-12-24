@@ -149,7 +149,7 @@ Today, pull requests run unit tests, coverage, and mutation on GitHub-hosted run
    - a fork pull request is escalated;
    - a workflow job with the same name does not satisfy the ruleset.
 
-   Until the check is required, every pull request waits for a person, and a person approves a restricted change only after the automated reviewer has.
+   Until then, the maintainer review practice in the [repository guidance](../AGENTS.md), with an independent model as the reviewer, plays the automated reviewer's role. Every pull request still waits for a person, who approves only after that review.
 10. Narrow `CODEOWNERS` to the restricted paths. Switch the rulesets: on `main`, require `reviewer approved` from the reviewer's App, code owner review, and the new gates, and restrict review dismissal; on `prod`, add the maintainers as required reviewers for every file. Test a promotion that touches no restricted path and confirm that it waits for a maintainer. Only then remove the `*` entry.
 11. Remove `pr-quality.yml` and `pilot-ci.yml`, then restrict the host pool's runner group to the two workflows.
 12. Deploy the host runner listeners by pull, like the other components.
