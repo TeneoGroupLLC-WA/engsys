@@ -79,8 +79,11 @@ def command(
     stdin: str | None = None,
     quiet: bool = False,
 ) -> str:
-    """Run a command and fail on a nonzero exit. `quiet` hides an expected error message."""
-    argv = ("sudo", "--", *args) if sudo else args
+    """Run a command and fail on a nonzero exit. `quiet` hides an expected error message.
+
+    `sudo` asks for root. The deploy service already runs as root, so it runs the command as is.
+    """
+    argv = ("sudo", "--", *args) if sudo and os.geteuid() != 0 else args
     return (
         subprocess.run(
             argv,

@@ -23,6 +23,7 @@ from .install_runner import SYSTEMD, check_root, directory, root_text
 
 HOME = pressure.SETTINGS.parent
 PROGRAM = HOME / "pressure.py"
+RESTART_OWED = HOME / "restart-owed"
 SERVICE = "engsys-pressure.service"
 KEYS = re.compile(r"ENGSYS_(?:PRESSURE_[A-Z0-9_]+|VM_MAX|VM_MEMORY_MIB|VM_HOST_RESERVE_MIB)")
 
@@ -105,6 +106,11 @@ def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bo
         command("systemctl", "show", "-p", "ActiveState", "--value", SERVICE, capture=True).strip()
         == "active"
     )
+    # Mark a restart as owed before any code or unit changes, and clear it only after the
+    # restart, so an interrupted apply cannot leave old code running under matching files.
+    owed = not current or not active or RESTART_OWED.exists()
+    if owed:
+        command("touch", "--", str(RESTART_OWED), sudo=True)
     with TemporaryDirectory(prefix="engsys-pressure-") as folder:
         stage = Path(folder)
         staged = {"settings.env": content, SERVICE: unit(exporter)}
@@ -117,7 +123,9 @@ def install(values: dict[str, str], exporter: Path, total_mib: int, *, apply: bo
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "enable", SERVICE, sudo=True)
     # A settings-only change keeps the running governor. Its state survives a restart too.
-    command("systemctl", "reload" if current and active else "restart", SERVICE, sudo=True)
+    command("systemctl", "restart" if owed else "reload", SERVICE, sudo=True)
+    if owed:
+        command("rm", "-f", "--", str(RESTART_OWED), sudo=True)
 
 
 def main(argv: list[str] | None = None) -> int:
