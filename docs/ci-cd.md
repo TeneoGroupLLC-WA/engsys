@@ -95,6 +95,6 @@ A root timer on each host fetches the deployment branch every five minutes with 
 ## Decisions for the product owner
 
 1. **Mutation scope on pull requests.** Changed functions are fast. Mutants that a change makes newly surviving outside its changed functions are caught only after merge, by the default-branch run, before promotion. Recommended: changed functions.
-2. **VM pool size.** Two VMs are shared with other organizations' jobs. A pipeline wants nine VMs at its widest point: seven static checks, the unit tests, and the guard's successors start together. With two VMs they queue. Raise the cap once the memory telemetry supports it.
+2. **VM pool size.** Two VMs are shared with other organizations' jobs. A pipeline wants eight VMs at its widest point, because the seven static checks and the unit tests start together. With two VMs they queue. Raise the cap once the memory telemetry supports it.
 
 Decided: each static check stays its own job, so the failing check names the cause.
