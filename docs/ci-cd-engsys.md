@@ -87,9 +87,9 @@ The tests that produce the results run the pull request's code, so the score gat
 
 ## Fallback
 
-engsys is public, so the [fallback](ci-cd.md#fallback) applies. The monitor runs on the monitoring host, on hardware separate from the runners. It sets `ENGSYS_FALLBACK` in engsys and the other public enrolled repositories, restarts their waiting check runs by the guidance's procedure, and runs a canary job on each pool before it clears the fallback. Its App is installed only on those repositories, with Actions variables write, Actions write, and organization self-hosted runners read. Its key stays on the monitoring host, and it logs every change.
+engsys is public, so the [fallback](ci-cd.md#fallback) applies. engsys builds [the monitor](ci-cd.md#the-monitor) as a shared component: a later pull request adds it with its own installer, tests, and gates, and it runs on the monitoring host, on hardware separate from the runners.
 
-engsys owns the monitor's code, so a later pull request adds it as an engsys component with its own installer, tests, and gates.
+As a repository the monitor covers, engsys provides what the guidance lists. Its restartable check workflows are `ci.yml` and `data-checks.yml`. engsys also holds the canary workflow, `canary.yml`, which runs on `workflow_dispatch` only, takes the pool to test as an input, and checks out nothing.
 
 ## Promotion and deployment
 

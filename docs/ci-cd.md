@@ -10,7 +10,7 @@ Anyone can open a pull request, and its code may be malicious. A job executes a 
 
 Prevetted packages are the exception. A persistent runner may install a package only if it is pinned by hash in the default branch's lockfile, which a code owner reviewed. Reading a pull request's lockfile as data, for example to audit its dependencies, installs nothing and is allowed.
 
-Two kinds of job may use the persistent runners, which are faster and cheaper:
+Two kinds of job may use the persistent runners, which are faster and cheaper. A repository may choose stricter placement, such as keeping its code jobs on the VM pool on its default branch, and records that in its own document:
 
 - **Jobs that run reviewed code.** Code on the protected default branch merged through a reviewed pull request. This holds for public repositories too.
 - **Jobs that read a pull request's files as data,** in the [data-only lane](#data-only-lane), from a workflow and tools that the pull request cannot change.
@@ -87,7 +87,7 @@ The data-only lane runs short checks of a pull request on the persistent runners
 
 1. **The workflow comes from the default branch.** Use `pull_request_target`, which always loads the workflow file from the base branch, so the pull request cannot change the job list, the steps, or the tools.
 2. **The tools come from the default branch.** Check out the default branch into `trusted/` at the workflow's own commit. Install each tool there from the default branch's hash-pinned lockfile, with no package source the pull request names and without installing any project from the pull request. Never run `uv`, a build backend, a script, or an action from the pull request's files. A dependency audit parses the pull request's lockfile as data, refuses any source other than the registry, and installs nothing from it.
-3. **The settings come from the default branch.** Pass every tool the default branch's settings explicitly, and turn off its discovery of settings and ignore files in the pull request's files. Where a tool can ignore inline suppressions, such as `nosec` or allow comments, turn that on. A suppression the tool cannot ignore appears in the pull request's diff, where the code owner reviews it.
+3. **The settings come from the default branch.** Pass every tool the default branch's settings explicitly, and turn off its discovery of settings and ignore files in the pull request's files. A person reviews every inline suppression a pull request adds, such as `noqa`, `nosec`, or an allow comment, so a pull request cannot silence its own findings unseen. Either a code owner reviews every file, or a data-only check lists the suppressions the pull request adds and fails until a code owner approves them. Turning off inline suppressions altogether also meets this rule, where existing code allows it.
 4. **The files are inert.** Do not use a checkout action for the pull request's files. Fetch the pull request's commit into a fresh repository with Git's system and global settings disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`). List its tree from Git objects, and refuse the run if the tree holds a symbolic link or a submodule. Write out only regular files, without filters, text conversion, or Git LFS, so no attribute in the pull request can make Git run a command. Check the written files for links again before any tool runs.
 5. **The job has no authority.** Set `permissions: {}` for the workflow, and grant `contents: read` only to a job that needs it. Give the job no secrets and no deployment environment: a `pull_request_target` run's ref is the default branch, so an environment limited to the default branch would admit it.
 6. **The job cannot reach the runner's own state.** Run job processes so that they cannot read the runner's registration or credentials. Give each job a fresh home and temporary directory, no cache, and bounded output. Run every tool that can print what it finds with redaction on.
@@ -176,9 +176,39 @@ Restarting is a recovery step, so it follows a fixed procedure:
 4. After the cancel completes, the monitor reruns all of the run's jobs only if the pull request's head, or the branch's tip, is still the run's commit. Otherwise a newer run exists, and it does nothing. A full rerun repeats the guard, which now chooses GitHub-hosted runners.
 5. Every step can be repeated, so a monitor that stops part way resumes from its record.
 
-### The monitor's App
+### The monitor
 
-The monitor's App is installed only on the organizations and public repositories that fall back. It may write Actions variables, cancel and rerun workflows, and read the organization's self-hosted runners, and nothing more. Its key stays on the monitoring host, readable only by the monitor's account. GitHub grants variable access per repository, not per variable, so the guard validates every label, group, and mutation value it reads, and the monitor logs every change it makes.
+engsys builds the monitor as a shared platform component, with its own installer, tests, and gates. One monitor serves every public repository that the pools serve.
+
+**Its App** has these permissions and no others:
+
+| Permission | Access | Use |
+| --- | --- | --- |
+| Repository: Variables | Read and write | Set and delete `ENGSYS_FALLBACK` |
+| Repository: Actions | Read and write | Find waiting runs, cancel and rerun them, and start canary runs |
+| Repository: Metadata | Read | Required by GitHub |
+| Organization: Self-hosted runners | Read | See whether each pool's runners are online |
+
+It is installed on the organizations whose repositories fall back, for the selected public repositories only. Its key stays on the monitoring host, readable only by the monitor's account. GitHub grants variable access per repository, not per variable, so the guard validates every label, group, and mutation value it reads, and the monitor logs every change it makes.
+
+**Its configuration** lives on the monitoring host:
+
+- the repositories it covers: every public repository its App is installed on, or a list of `organization/name` entries that narrows them;
+- for each repository, the check workflows it may restart, by file name. A repository with none listed still falls back, but its waiting runs are not restarted;
+- the canary repository and workflow for each pool;
+- the pools' metrics endpoints and the thresholds above.
+
+An operator can set or clear `ENGSYS_FALLBACK_FORCE` in every covered repository with one monitor command, for planned maintenance.
+
+**Each repository provides:**
+
+1. Public visibility. The monitor ignores private repositories.
+2. The App installed on it.
+3. A guard that reads `ENGSYS_FALLBACK` and `ENGSYS_FALLBACK_FORCE` and routes to GitHub-hosted runners when either is `true`, with `ENGSYS_HOSTED_LABEL` and `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` set.
+4. Jobs that pass on GitHub-hosted runners, as described below.
+5. A list of its check workflows that the monitor may restart. Release, deployment, and promotion workflows are never on it.
+
+The canary workflow lives in one repository the operator chooses. It runs on `workflow_dispatch` only, executes nothing from any pull request, and reports success when a runner of the pool takes it.
 
 Every job of a public repository must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
 
