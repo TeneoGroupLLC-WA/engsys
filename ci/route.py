@@ -3,9 +3,10 @@
 This script is the routing guard of the CI/CD guidance. It uses only the
 standard library, so a workflow can run it from the default branch's checkout
 with ``python3 -I`` and without installing anything. It reads the event context
-and Actions variables from the environment and prints ``key=value`` lines for
-``$GITHUB_OUTPUT``. Any missing or invalid setting that a chosen route needs
-stops the run.
+and Actions variables from the environment, and prints ``key=value`` lines for
+``$GITHUB_OUTPUT``. Workflows pass event fields through ``env:``, never by
+expanding them inside a shell step. Any missing or invalid setting that a
+chosen route needs stops the run.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,254}")
 EVENT = re.compile(r"[a-z_]+")
 COUNT = re.compile(r"[1-9][0-9]{0,5}")
 REVIEWED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
+PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 MATRIX_LIMIT = 256
 
 
@@ -84,6 +87,20 @@ def reviewed(values: Mapping[str, str], event: str) -> bool:
     )
 
 
+def pull_request_source(values: Mapping[str, str]) -> str:
+    """Say whether a pull request comes from this repository or a fork.
+
+    A deleted fork leaves no head repository, so a missing one counts as a fork.
+    """
+    repository = values.get("GITHUB_REPOSITORY", "")
+    if not REPOSITORY.fullmatch(repository):
+        raise RouteError("Missing or invalid GITHUB_REPOSITORY.")
+    head = values.get("ENGSYS_HEAD_REPOSITORY", "")
+    if head.lower() == repository.lower():
+        return "same-repository"
+    return "fork"
+
+
 def route(values: Mapping[str, str]) -> dict[str, str]:
     """Return the outputs for one run, or raise RouteError."""
     event = values.get("GITHUB_EVENT_NAME", "")
@@ -126,6 +143,8 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
         outputs["vm-runner"] = vm
         shards = count(values, "ENGSYS_MUTATION_SHARDS_PER_JOB")
 
+    if event in PULL_REQUEST_EVENTS:
+        outputs["pull-request-source"] = pull_request_source(values)
     outputs["shards-per-job"] = str(shards)
     outputs["max-jobs"] = str(count(values, "ENGSYS_MUTATION_MAX_JOBS", limit=MATRIX_LIMIT))
     outputs["min-mutants-per-shard"] = str(count(values, "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD"))

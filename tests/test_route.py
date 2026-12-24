@@ -22,6 +22,8 @@ def settings(**changes: str | None) -> dict[str, str]:
         "GITHUB_EVENT_NAME": "pull_request",
         "GITHUB_REF": "refs/pull/7/merge",
         "GITHUB_REF_PROTECTED": "false",
+        "GITHUB_REPOSITORY": "example-org/example",
+        "ENGSYS_HEAD_REPOSITORY": "example-org/example",
         "ENGSYS_DEFAULT_BRANCH": "main",
         "ENGSYS_REPOSITORY_VISIBILITY": "public",
         "ENGSYS_OWNER_TYPE": "Organization",
@@ -68,6 +70,7 @@ def test_pull_request_runs_code_on_the_vm_pool() -> None:
         "data-runner": VM,
         "code-runner": VM,
         "vm-runner": VM,
+        "pull-request-source": "same-repository",
         "shards-per-job": "4",
         "max-jobs": "3",
         "min-mutants-per-shard": "150",
@@ -85,6 +88,7 @@ def test_pull_request_target_reads_data_on_the_host_pool() -> None:
     )
     assert route.route(values) == {
         "data-runner": HOST,
+        "pull-request-source": "same-repository",
         "shards-per-job": "4",
         "max-jobs": "3",
         "min-mutants-per-shard": "150",
@@ -324,7 +328,7 @@ def test_main_prints_outputs(capsys: pytest.CaptureFixture[str]) -> None:
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == f"data-runner={VM}"
     assert lines[-1] == "min-mutants-per-shard=150"
-    assert len(lines) == 6
+    assert len(lines) == 7
 
 
 def test_main_reports_failure(capsys: pytest.CaptureFixture[str]) -> None:
@@ -352,3 +356,49 @@ def test_script_runs_isolated_without_the_project() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[1] == f"code-runner={VM}"
+
+
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+@pytest.mark.parametrize(
+    ("head", "source"),
+    [
+        ("example-org/example", "same-repository"),
+        ("Example-Org/Example", "same-repository"),
+        ("someone/example", "fork"),
+        ("example-org/example2", "fork"),
+        ("", "fork"),
+        (None, "fork"),
+    ],
+)
+def test_pull_request_source(event: str, head: str | None, source: str) -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS=event, GITHUB_EVENT_NAME=event, ENGSYS_HEAD_REPOSITORY=head
+    )
+    assert route.route(values)["pull-request-source"] == source
+
+
+def test_pull_request_source_survives_fallback() -> None:
+    values = settings(ENGSYS_FALLBACK="true", ENGSYS_HEAD_REPOSITORY="someone/example")
+    assert route.route(values)["pull-request-source"] == "fork"
+
+
+@pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
+def test_other_events_have_no_pull_request_source(event: str) -> None:
+    values = reviewed(GITHUB_EVENT_NAME=event, GITHUB_REPOSITORY=None)
+    assert "pull-request-source" not in route.route(values)
+
+
+@pytest.mark.parametrize(
+    "repository",
+    [None, "", "example", "/example", "example-org/", "a/b/c", "a b/c", "o/" + "r" * 101],
+)
+def test_pull_request_needs_the_repository(repository: str | None) -> None:
+    message = failure(settings(GITHUB_REPOSITORY=repository))
+    assert message == "Missing or invalid GITHUB_REPOSITORY."
+
+
+def test_long_repository_names_are_accepted() -> None:
+    name = "o" * 100 + "/" + "r" * 100
+    values = settings(GITHUB_REPOSITORY=name, ENGSYS_HEAD_REPOSITORY=name)
+    assert route.route(values)["pull-request-source"] == "same-repository"
+    assert failure(settings(GITHUB_REPOSITORY="o" * 101 + "/r")).startswith("Missing")
