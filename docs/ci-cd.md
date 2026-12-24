@@ -54,7 +54,7 @@ Human attention is scarce, so people approve only what is high-risk. **The autom
 - Its check counts on the default branch and never on a deployment branch.
 - It leaves a record of each decision.
 
-*Proposed, pending the pilot:* these GitHub settings (the App-sourced check, review dismissal restrictions, and code owner review on restricted paths alongside it) are being piloted in one repository. Treat them as proposed until the pilot's tests pass. The approval rule itself is settled. During the pilot, a repository may keep `CODEOWNERS` covering every file: that is a rollout step, not a conflict with this guidance.
+*Proposed, pending the pilot:* these GitHub settings (the App-sourced check, review dismissal restrictions, and code owner review on restricted paths alongside it) are being piloted, in engsys and another repository. Treat them as proposed until the pilot's tests pass. The approval rule itself is settled. During the pilot, a repository may keep `CODEOWNERS` covering every file: that is a rollout step, not a conflict with this guidance.
 
 This is safe because a pull request's code executes only on single-use runners, during review and in a public repository after merge too. The trusted tooling that does execute on persistent runners is restricted. The other mechanical controls: gates fail when a threshold is lowered, and a release needs a check that only an App can post.
 

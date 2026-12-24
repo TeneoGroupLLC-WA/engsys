@@ -85,7 +85,7 @@ These are restricted because engsys is public: a malicious change to a workflow 
 | `main` | A pull request; `reviewer approved`, from the reviewer's App only; code owner review; `Data-only gate`; `CI gate`; the threshold check; no counted approvals. Branch protection lets only administrators dismiss reviews |
 | `prod` | A pull request from `main`; the maintainers as required reviewers for every file; `engsys / verified main commit` from the promotion App; merge commits only |
 
-Both block direct pushes, force pushes, and deletion. The `main` row is *proposed, pending the pilot* of this approval model in another repository.
+Both block direct pushes, force pushes, and deletion. The `main` row is *proposed, pending the pilot*: engsys pilots this approval model itself, beside another repository, and the row is settled once both pass the tests in step 9.
 
 The automated reviewer approves every pull request to `main`. A code owner is added for a restricted path, and a person for an escalation, never instead of the reviewer. It escalates every pull request from a fork.
 
