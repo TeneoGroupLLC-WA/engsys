@@ -10,12 +10,19 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
-WORKFLOW_NAMES = ["ci.yml", "canary.yml"]
-GATES = [("ci.yml", "CI gate", {"data", "mutation"})]
+WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml"]
+GATES = [("ci.yml", "CI gate", {"data", "mutation"}), ("data-checks.yml", "Data-only gate", set())]
 
 MATRICES = {
     ("ci.yml", "data"): ["Lint", "Format", "Static analysis", "Dependency audit", "Secret scan"],
     ("ci.yml", "code"): ["Type check", "Config template"],
+    ("data-checks.yml", "checks"): [
+        "Lint",
+        "Format",
+        "Static analysis",
+        "Dependency audit",
+        "Secret scan",
+    ],
 }
 
 
