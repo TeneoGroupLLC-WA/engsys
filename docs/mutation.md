@@ -1,6 +1,6 @@
 # Diff-scoped mutation testing
 
-Use Python to plan, execute, and score `mutmut` runs. Keep `Mutation tests` separate from `Coverage` and `Unit tests` in GitHub. The posture for engsys-owned Python code is at least 90% line coverage and 85% mutation score, measured on their documented scopes. Use a repository-wide mutation run to establish the baseline and recheck it on a schedule or before release. The PR gate uses changed functions so unchanged, well-tested code cannot hide weak tests for a change.
+Use Python to plan, execute, and score `mutmut` runs. Keep `Mutation tests` separate from `Unit tests`, which also checks coverage, in GitHub. The posture for engsys-owned Python code is at least 90% line coverage and 85% mutation score, measured on their documented scopes. Use a repository-wide mutation run to establish the baseline and recheck it on a schedule or before release. The PR gate uses changed functions so unchanged, well-tested code cannot hide weak tests for a change.
 
 | Event | Mutation scope |
 | --- | --- |
