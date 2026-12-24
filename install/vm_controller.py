@@ -56,6 +56,9 @@ API_TIMEOUT = 20
 # registration before the controller stops the VM itself.
 FINISH_GRACE_SEC = 120
 RECONCILE_EVERY = 20
+# After a failed registration, an organization's jobs wait this long, so an organization whose
+# registrations keep failing cannot hold the oldest-first queue against the others.
+REGISTER_BACKOFF_SEC = 60
 MAX_SLOTS = 16
 PAGE = 100
 MAX_PAGES = 10
@@ -81,7 +84,6 @@ DEFAULTS = {
     "ENGSYS_PRESSURE_SAMPLE_SEC": "5",
 }
 REQUIRED = (
-    "ENGSYS_VM_ORGANIZATION",
     "ENGSYS_VM_REPOSITORIES",
     "ENGSYS_VM_LABEL",
     "ENGSYS_VM_RUNNER_GROUP",
@@ -100,7 +102,8 @@ LAUNCHER_KEYS = (
     "ENGSYS_VM_SUBNET",
     "ENGSYS_VM_DNS_RESOLVERS",
 )
-OPTIONAL = ("ENGSYS_VM_HOST_ID",)
+# ENGSYS_VM_ORGANIZATION is the owner of repositories listed without one.
+OPTIONAL = ("ENGSYS_VM_HOST_ID", "ENGSYS_VM_ORGANIZATION")
 
 
 class SettingsError(ValueError):
@@ -121,8 +124,10 @@ class ApiError(RuntimeError):
 
 @dataclass(frozen=True)
 class Settings:
+    # The owner of repositories listed without one, or "".
     organization: str
-    repositories: tuple[str, ...]
+    # Enrolled repositories as (organization, name), one organization spelling each.
+    repositories: tuple[tuple[str, str], ...]
     label: str
     runner_group: str
     image: Path
@@ -148,6 +153,22 @@ class Settings:
         return f"{RUNNER_PREFIX}{self.host_id}_"
 
     @property
+    def organizations(self) -> tuple[str, ...]:
+        """The organizations the pool serves, in the order they are first listed."""
+        return tuple(dict.fromkeys(owner for owner, _ in self.repositories))
+
+    @property
+    def legacy_owner(self) -> str | None:
+        """The organization of slot records written before slots named theirs: such a
+        controller served only ENGSYS_VM_ORGANIZATION."""
+        if self.organization:
+            return self.organization
+        return self.organizations[0] if len(self.organizations) == 1 else None
+
+    def repositories_of(self, organization: str) -> list[str]:
+        return [name for owner, name in self.repositories if same(owner, organization)]
+
+    @property
     def footprint_mib(self) -> int:
         """Memory one VM may use on the host: its guest memory and its overhead."""
         return self.memory_mib + self.overhead_mib
@@ -156,6 +177,11 @@ class Settings:
 # The image builder's base disk size. An overlay cannot be smaller than its base.
 MIN_DISK_GIB = 16
 OVERHEAD_RANGE = (256, 16384)
+
+
+def same(one: str, other: str) -> bool:
+    """GitHub compares organization names without case."""
+    return one.lower() == other.lower()
 
 
 def default_host_id() -> str:
@@ -183,18 +209,30 @@ def parse(values: dict[str, str]) -> Settings:
     for key in REQUIRED:
         if not values.get(key):
             raise SettingsError(f"Set {key}.")
-    organization = values["ENGSYS_VM_ORGANIZATION"]
-    if not OWNER.fullmatch(organization):
+    organization = values.get("ENGSYS_VM_ORGANIZATION", "")
+    if organization and not OWNER.fullmatch(organization):
         raise SettingsError("Set ENGSYS_VM_ORGANIZATION to a GitHub organization name.")
-    repositories: list[str] = []
+    spelling: dict[str, str] = {}
+    repositories: list[tuple[str, str]] = []
     for entry in values["ENGSYS_VM_REPOSITORIES"].split(","):
         owner, _, name = entry.strip().rpartition("/")
-        if owner and owner.lower() != organization.lower():
-            raise SettingsError(f"Repository {entry.strip()} is outside ENGSYS_VM_ORGANIZATION.")
+        owner = owner or organization
+        if not owner:
+            raise SettingsError(
+                "Name each repository in ENGSYS_VM_REPOSITORIES as organization/name, "
+                "or set ENGSYS_VM_ORGANIZATION for names without one."
+            )
+        if not OWNER.fullmatch(owner):
+            raise SettingsError(f"Repository {entry.strip()} names an invalid organization.")
         if not REPOSITORY.fullmatch(name) or name in (".", ".."):
-            raise SettingsError("Set ENGSYS_VM_REPOSITORIES to repository names, comma-separated.")
-        if name.lower() not in (known_name.lower() for known_name in repositories):
-            repositories.append(name)
+            raise SettingsError(
+                "Set ENGSYS_VM_REPOSITORIES to repositories, comma-separated, "
+                "each organization/name or a name in ENGSYS_VM_ORGANIZATION."
+            )
+        # Use one spelling per organization, so each has one client and one slot owner.
+        owner = spelling.setdefault(owner.lower(), owner)
+        if not any(same(owner, o) and same(name, n) for o, n in repositories):
+            repositories.append((owner, name))
     for key, pattern in (
         ("ENGSYS_VM_LABEL", LABEL),
         ("ENGSYS_VM_RUNNER_GROUP", GROUP),
@@ -295,17 +333,19 @@ Opener = Callable[..., Any]
 
 
 class GitHub:
-    """The organization's GitHub API, as the registrar App."""
+    """One organization's GitHub API, as the registrar App's installation there."""
 
     def __init__(
         self,
         settings: Settings,
+        organization: str,
         *,
         opener: Opener = urllib.request.urlopen,
         sign: Callable[[Path, bytes], bytes] = sign_rs256,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.settings = settings
+        self.organization = organization
         self.opener = opener
         self.sign = sign
         self.clock = clock
@@ -352,7 +392,7 @@ class GitHub:
         if self.token and self.clock() < self.expires - 300:
             return self.token
         app = self.jwt()
-        organization = urllib.parse.quote(self.settings.organization)
+        organization = urllib.parse.quote(self.organization)
         installation = self.send("GET", f"/orgs/{organization}/installation", app)
         # Ask only for what the controller uses: job status in the enrolled repositories
         # and the organization's self-hosted runners.
@@ -361,7 +401,7 @@ class GitHub:
             f"/app/installations/{int(installation['id'])}/access_tokens",
             app,
             {
-                "repositories": list(self.settings.repositories),
+                "repositories": self.settings.repositories_of(self.organization),
                 "permissions": {"actions": "read", "organization_self_hosted_runners": "write"},
             },
         )
@@ -389,8 +429,8 @@ class GitHub:
         A run can change status between the two scans, so jobs are keyed by ID.
         """
         found: dict[int, float | None] = {}
-        for repository in self.settings.repositories:
-            base = f"/repos/{self.settings.organization}/{repository}/actions"
+        for repository in self.settings.repositories_of(self.organization):
+            base = f"/repos/{self.organization}/{repository}/actions"
             for status in ("queued", "in_progress"):
                 for run in self.pages(f"{base}/runs?status={status}", "workflow_runs"):
                     jobs = self.pages(f"{base}/runs/{int(run['id'])}/jobs?filter=latest", "jobs")
@@ -402,7 +442,7 @@ class GitHub:
 
     def runner_group(self) -> int:
         if self.group_id is None:
-            path = f"/orgs/{self.settings.organization}/actions/runner-groups"
+            path = f"/orgs/{self.organization}/actions/runner-groups"
             for group in self.pages(path, "runner_groups"):
                 if group["name"] == self.settings.runner_group:
                     self.group_id = int(group["id"])
@@ -417,7 +457,7 @@ class GitHub:
         """Create a single-use runner and return its ID and encoded configuration."""
         created = self.call(
             "POST",
-            f"/orgs/{self.settings.organization}/actions/runners/generate-jitconfig",
+            f"/orgs/{self.organization}/actions/runners/generate-jitconfig",
             {
                 "name": name,
                 "runner_group_id": self.runner_group(),
@@ -432,9 +472,7 @@ class GitHub:
         # Authorize first, so a missing installation is not mistaken for a removed runner.
         token = self.authorize()
         try:
-            found = self.send(
-                "GET", f"/orgs/{self.settings.organization}/actions/runners/{runner}", token
-            )
+            found = self.send("GET", f"/orgs/{self.organization}/actions/runners/{runner}", token)
         except ApiError as error:
             if error.status == 404:
                 return None
@@ -442,7 +480,7 @@ class GitHub:
         return bool(found["busy"])
 
     def runners(self) -> dict[int, str]:
-        path = f"/orgs/{self.settings.organization}/actions/runners"
+        path = f"/orgs/{self.organization}/actions/runners"
         return {
             int(runner["id"]): str(runner["name"])
             for runner in self.pages(path, "runners")
@@ -452,12 +490,67 @@ class GitHub:
     def remove(self, runner: int) -> None:
         token = self.authorize()
         try:
-            self.send(
-                "DELETE", f"/orgs/{self.settings.organization}/actions/runners/{runner}", token
-            )
+            self.send("DELETE", f"/orgs/{self.organization}/actions/runners/{runner}", token)
         except ApiError as error:
             if error.status != 404:
                 raise
+
+
+class Fleet:
+    """The GitHub API of every organization the pool serves, one client each.
+
+    A failure in one organization's API does not stop polling the others."""
+
+    def __init__(
+        self, settings: Settings, make: Callable[[Settings, str], GitHub] = GitHub
+    ) -> None:
+        self.settings = settings
+        self.clients = {owner.lower(): make(settings, owner) for owner in settings.organizations}
+
+    def client(self, organization: str) -> GitHub:
+        try:
+            return self.clients[organization.lower()]
+        except KeyError:
+            raise ApiError(f"The pool does not serve {organization}.") from None
+
+    def ask(self, organization: str, request: Callable[[GitHub], Any]) -> Any:
+        """Run one request, reporting a malformed reply as an API error of that organization,
+        so it is isolated like any other failure there."""
+        client = self.client(organization)
+        try:
+            return request(client)
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise ApiError(f"GitHub sent an unexpected reply in {organization}: {error}") from error
+
+    def queued(self) -> tuple[dict[int, tuple[str, float | None]], list[str]]:
+        """Return queued VM jobs by job ID, with their organization and queue time, and the
+        organizations whose poll failed."""
+        found: dict[int, tuple[str, float | None]] = {}
+        failed: list[str] = []
+        for client in self.clients.values():
+            try:
+                jobs = self.ask(client.organization, lambda found: found.queued())
+            except ApiError as error:
+                failed.append(f"{client.organization}: {error}")
+                continue
+            found.update({job: (client.organization, moment) for job, moment in jobs.items()})
+        return found, failed
+
+    def register(self, organization: str, name: str) -> tuple[int, str]:
+        # A malformed reply leaves the outcome unknown: the runner may exist.
+        result: tuple[int, str] = self.ask(organization, lambda client: client.register(name))
+        return result
+
+    def busy(self, organization: str, runner: int) -> bool | None:
+        result: bool | None = self.ask(organization, lambda client: client.busy(runner))
+        return result
+
+    def runners(self, organization: str) -> dict[int, str]:
+        result: dict[int, str] = self.ask(organization, lambda client: client.runners())
+        return result
+
+    def remove(self, organization: str, runner: int) -> None:
+        self.ask(organization, lambda client: client.remove(runner))
 
 
 class Launcher(Protocol):
@@ -492,6 +585,8 @@ class Slot:
 
     runner: int | None
     name: str
+    # The organization that registered the runner.
+    organization: str
     started: float
     memory_mib: int
     disk_gib: int
@@ -545,8 +640,11 @@ def load_orphans(path: Path) -> dict[int, str]:
     }
 
 
-def load_state(path: Path) -> dict[int, Slot]:
-    """Read the slots the controller started. Each record is written before its VM boots."""
+def load_state(path: Path, legacy_owner: str | None = None) -> dict[int, Slot]:
+    """Read the slots the controller started. Each record is written before its VM boots.
+
+    A record without an organization gets legacy_owner, the only organization the
+    controller that wrote it could serve."""
     if not path.exists():
         return {}
     saved = json.loads(path.read_text(encoding="utf-8"))
@@ -564,6 +662,14 @@ def load_state(path: Path) -> dict[int, Slot]:
 
     slots = {}
     for index, record in saved["slots"].items():
+        if isinstance(record, dict) and "organization" not in record:
+            if not legacy_owner:
+                # Discarding the records would stop VMs whose jobs are running.
+                raise SettingsError(
+                    "The VM state predates several organizations: set ENGSYS_VM_ORGANIZATION "
+                    "to the organization that served those VMs."
+                )
+            record = record | {"organization": legacy_owner}
         if not isinstance(record, dict) or set(record) != {item.name for item in fields(Slot)}:
             raise ValueError("The VM state file has an invalid slot.")
         slot = Slot(**record)
@@ -571,6 +677,8 @@ def load_state(path: Path) -> dict[int, Slot]:
             not (slot.runner is None or count(slot.runner))
             or not isinstance(slot.name, str)
             or not slot.name.startswith(RUNNER_PREFIX)
+            or not isinstance(slot.organization, str)
+            or not OWNER.fullmatch(slot.organization)
             or not moment(slot.started)
             or not all(
                 count(value)
@@ -659,7 +767,7 @@ class Controller:
     def __init__(
         self,
         settings: Settings,
-        github: GitHub,
+        github: Fleet,
         launcher: Launcher,
         *,
         state: Path = STATE,
@@ -682,8 +790,12 @@ class Controller:
         self.free_disk = free_disk
         self.image_check = image_check
         self.log = log
+        loaded = False
         try:
-            self.slots = load_state(state)
+            self.slots = load_state(state, settings.legacy_owner)
+            loaded = bool(self.slots)
+        except SettingsError:
+            raise
         except (OSError, ValueError, KeyError, TypeError) as error:
             # Reconciliation then stops every VM and removes every registration.
             log(f"Ignored an unusable VM state file: {error}")
@@ -693,6 +805,13 @@ class Controller:
         except (OSError, ValueError) as error:
             log(f"Ignored an unusable orphan list: {error}")
             self.orphans = {}
+        served = {organization.lower() for organization in settings.organizations}
+        for runner, owner in sorted(self.orphans.items()):
+            if owner.lower() not in served:
+                log(
+                    f"Runner {runner} of {owner} remains registered, and the pool no longer "
+                    f"serves {owner}: remove it in GitHub."
+                )
         self.counters = Counters()
         self.demand = 0
         self.oldest: float | None = None
@@ -707,6 +826,13 @@ class Controller:
         self.drain_token = ""
         # Runners whose abnormal end is already reported, so a retried teardown counts it once.
         self.reported: set[str] = set()
+        # When each organization whose registration failed may register again. Meanwhile
+        # the other organizations' jobs still start.
+        self.paused: dict[str, float] = {}
+        if loaded:
+            # Record the owner given to records from before slots named theirs, so a later
+            # change of the default organization cannot reassign them.
+            self.save()
 
     def save(self) -> None:
         records = {str(index): asdict(slot) for index, slot in sorted(self.slots.items())}
@@ -766,10 +892,10 @@ class Controller:
             return
         if slot.runner is not None:
             try:
-                self.github.remove(slot.runner)
+                self.github.remove(slot.organization, slot.runner)
             except ApiError as error:
                 # Keep the ID, so the removal is retried even after a host ID change.
-                self.orphans[slot.runner] = self.settings.organization
+                self.orphans[slot.runner] = slot.organization
                 self.log(
                     f"Slot {index} is free; reconciliation removes runner {slot.name} "
                     f"once GitHub allows it: {error}"
@@ -790,7 +916,7 @@ class Controller:
             busy: bool | None = False
             if slot.runner is not None and not slot.stopped:
                 try:
-                    busy = self.github.busy(slot.runner)
+                    busy = self.github.busy(slot.organization, slot.runner)
                     known = True
                 except ApiError as error:
                     # Without GitHub's view, enforce only the exit and the lifetime cap: an
@@ -879,8 +1005,9 @@ class Controller:
             return "disk"
         return None
 
-    def start(self) -> bool:
-        """Start one VM if admission still allows it. Return whether to try another."""
+    def start(self, organization: str) -> bool:
+        """Start one VM for the organization if admission still allows it. Return whether to
+        try another. A failed registration skips only this organization for the pass."""
         free = set(range(self.settings.maximum)) - set(self.slots)
         if not free:
             Counters.bump(self.counters.deferrals, "limit")
@@ -905,6 +1032,7 @@ class Controller:
         self.slots[index] = Slot(
             runner=None,
             name=name,
+            organization=organization,
             started=now,
             memory_mib=self.settings.memory_mib,
             disk_gib=self.settings.disk_gib,
@@ -913,18 +1041,20 @@ class Controller:
         )
         self.save()
         try:
-            runner, config = self.github.register(name)
+            runner, config = self.github.register(organization, name)
         except ApiError as error:
             Counters.bump(self.counters.starts, "register")
+            self.paused[organization.lower()] = self.clock() + REGISTER_BACKOFF_SEC
             if error.status is None or error.status >= 500:
                 # GitHub may have created the runner. Keep the record so reconciliation
                 # can find and remove it.
-                self.log(f"Runner registration outcome is unknown: {error}")
+                self.log(f"Runner registration outcome in {organization} is unknown: {error}")
             else:
                 del self.slots[index]
                 self.save()
                 self.log(f"Runner registration failed: {error}")
-            return False
+            return True
+        self.paused.pop(organization.lower(), None)
         self.slots[index].runner = runner
         self.save()
         # Registration can be slow: check the stop request and a fresh limit before booting.
@@ -970,37 +1100,60 @@ class Controller:
         unrecorded VM, so no running VM loses its registration.
         """
         self.retry_orphans()
-        pending = {slot.name: index for index, slot in self.slots.items() if slot.runner is None}
-        tracked = {slot.name for slot in self.slots.values()}
-        remote = self.github.runners()
+        pending = {
+            (slot.organization.lower(), slot.name): index
+            for index, slot in self.slots.items()
+            if slot.runner is None
+        }
+        tracked = {(slot.organization.lower(), slot.name) for slot in self.slots.values()}
+        # Registered names by organization, for the organizations whose listing succeeded.
+        listed: dict[str, set[str]] = {}
         changed = False
-        for runner, name in remote.items():
-            if name in pending:
-                self.slots[pending[name]].runner, changed = runner, True
-            elif name not in tracked and self.swept and runner not in self.orphans:
-                try:
-                    self.github.remove(runner)
-                except ApiError as error:
-                    self.log(f"Stray runner registration {name} remains: {error}")
-                else:
-                    self.log(f"Removed stray runner registration {name}.")
+        failed = []
+        for organization in self.settings.organizations:
+            try:
+                remote = self.github.runners(organization)
+            except ApiError as error:
+                failed.append(f"{organization}: {error}")
+                continue
+            key = organization.lower()
+            listed[key] = set(remote.values())
+            for runner, name in remote.items():
+                if (key, name) in pending:
+                    self.slots[pending[key, name]].runner, changed = runner, True
+                elif (
+                    (key, name) not in tracked
+                    and self.swept
+                    and not same(self.orphans.get(runner, ""), organization)
+                ):
+                    try:
+                        self.github.remove(organization, runner)
+                    except ApiError as error:
+                        self.log(f"Stray runner registration {name} remains: {error}")
+                    else:
+                        self.log(f"Removed stray runner registration {name}.")
         if changed:
             self.save()
-        for name, index in pending.items():
-            if name not in remote.values():
+        served = {organization.lower() for organization in self.settings.organizations}
+        for (key, name), index in pending.items():
+            # A record of an organization the pool no longer serves cannot be confirmed.
+            if key not in served or (key in listed and name not in listed[key]):
                 self.teardown(index, "unregistered")
+        if failed:
+            # The other organizations are reconciled; the next pass retries these.
+            raise ApiError("; ".join(failed))
 
     def retry_orphans(self) -> None:
         """Retry removing registrations GitHub refused, by ID, apart from the runner listing.
 
         A registration of another organization waits until the pool serves it again."""
-        live = {slot.runner for slot in self.slots.values()}
-        organization = self.settings.organization.lower()
+        live = {(slot.organization.lower(), slot.runner) for slot in self.slots.values()}
+        served = {organization.lower() for organization in self.settings.organizations}
         for runner, owner in sorted(self.orphans.items()):
-            if owner.lower() != organization or runner in live:
+            if owner.lower() not in served or (owner.lower(), runner) in live:
                 continue
             try:
-                self.github.remove(runner)
+                self.github.remove(owner, runner)
             except ApiError as error:
                 self.log(f"Runner {runner} remains registered: {error}")
                 continue
@@ -1046,18 +1199,44 @@ class Controller:
                 # Teardown and admission still run; the next reconciliation retries.
                 self.log(f"Reconciliation failed: {error}")
         self.observe(now)
-        queued = self.github.queued()
-        times = [moment for moment in queued.values() if moment is not None]
+        queued, failed = self.github.queued()
+        for problem in failed:
+            self.counters.poll_errors += 1
+            self.log(f"Polling failed for {problem}")
+        times = [moment for _, moment in queued.values() if moment is not None]
         self.oldest = min(times) if times else None
         self.demand = len(queued)
-        waiting = sum(1 for slot in self.slots.values() if slot.waiting)
-        unserved = max(0, len(queued) - waiting)
+        unserved = self.unserved(queued)
         if unserved and self.draining:
             Counters.bump(self.counters.deferrals, "draining")
             return
-        for _ in range(unserved):
-            if self.stopping or not self.start():
+        for organization in unserved:
+            if self.paused.get(organization.lower(), -math.inf) > self.clock():
+                continue
+            if self.stopping or not self.start(organization):
                 break
+
+    def unserved(self, queued: dict[int, tuple[str, float | None]]) -> list[str]:
+        """Return the organization of each queued job no waiting VM covers, oldest job first.
+
+        A waiting VM of an organization can take any of its queued jobs, so each one covers
+        that organization's oldest uncovered job."""
+
+        def age(moment: float | None) -> float:
+            return math.inf if moment is None else moment
+
+        waiting: dict[str, int] = {}
+        for slot in self.slots.values():
+            if slot.waiting:
+                key = slot.organization.lower()
+                waiting[key] = waiting.get(key, 0) + 1
+        jobs: dict[str, list[tuple[float, str]]] = {}
+        for organization, moment in queued.values():
+            jobs.setdefault(organization.lower(), []).append((age(moment), organization))
+        uncovered = [
+            job for key, found in jobs.items() for job in sorted(found)[waiting.get(key, 0) :]
+        ]
+        return [organization for _, organization in sorted(uncovered)]
 
     def shutdown(self) -> None:
         """Tear down every VM when the operator stops the pool: local VMs first, so a
@@ -1130,7 +1309,7 @@ def reload_settings(
     controller: Controller,
     path: Path,
     total: Callable[[], int],
-    client: Callable[[Settings], GitHub],
+    client: Callable[[Settings], Fleet],
 ) -> None:
     """Apply changed settings to new starts. Running VMs keep the values they started with."""
     try:
@@ -1139,9 +1318,16 @@ def reload_settings(
         controller.log(f"Kept the previous settings: {error}")
         return
     current = controller.settings
-    owner = (fresh.organization, fresh.host_id) != (current.organization, current.host_id)
-    if owner and controller.slots:
-        controller.log("Kept the previous settings: drain the VMs before changing the owner.")
+    served = {organization.lower() for organization in fresh.organizations}
+    owners = [slot.organization for slot in controller.slots.values()]
+    # A registration whose removal GitHub refused is retried only in a served organization.
+    owners += list(controller.orphans.values())
+    dropped = any(owner.lower() not in served for owner in owners)
+    if (controller.slots and fresh.host_id != current.host_id) or dropped:
+        controller.log(
+            "Kept the previous settings: drain the VMs before changing the host ID, and "
+            "before dropping an organization, wait until its runners are removed."
+        )
         return
     if fresh.overhead_mib != current.overhead_mib:
         # The launcher caps memory with the overhead it started with; admission must match.
@@ -1171,7 +1357,7 @@ def run(
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
     passes: int | None = None,
-    client: Callable[[Settings], GitHub] = GitHub,
+    client: Callable[[Settings], Fleet] = Fleet,
     total: Callable[[], int] = lambda: meminfo("MemTotal"),
 ) -> None:
     settings = load_settings(settings_path, total)
