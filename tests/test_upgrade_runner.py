@@ -335,7 +335,7 @@ def test_busy_is_false_without_a_worker(cgroups):
 
 
 def test_busy_finds_a_worker_in_any_child_group(cgroups):
-    (cgroups.group / "cgroup.procs").write_text("99\n")
+    (cgroups.group / "child" / "cgroup.procs").write_text("99\n")
     cgroups.process(10, "Runner.Listener")
     cgroups.process(11, "Runner.Worker", cgroups.group / "child")
     assert upgrade.busy("engsys-x.service") is True
@@ -355,6 +355,11 @@ def systemctl(monkeypatch):
     return calls
 
 
+def idle(service, answer):
+    assert service == "engsys-example-org.service"
+    return answer
+
+
 class Clock:
     def __init__(self):
         self.now = 100.0
@@ -368,7 +373,7 @@ class Clock:
 
 
 def test_drain_stops_an_idle_listener_while_frozen(monkeypatch, systemctl):
-    monkeypatch.setattr(upgrade, "busy", lambda service: False)
+    monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, False))
     clock = Clock()
     upgrade.drain(item(), clock.sleep, clock)
     service = "engsys-example-org.service"
@@ -381,7 +386,7 @@ def test_drain_stops_an_idle_listener_while_frozen(monkeypatch, systemctl):
 
 def test_drain_waits_for_the_job_and_thaws_after_a_late_start(monkeypatch, systemctl, capsys):
     answers = iter([True, False, True, False, False])
-    monkeypatch.setattr(upgrade, "busy", lambda service: next(answers))
+    monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, next(answers)))
     clock = Clock()
     upgrade.drain(item(), clock.sleep, clock)
     service = "engsys-example-org.service"
@@ -394,7 +399,7 @@ def test_drain_waits_for_the_job_and_thaws_after_a_late_start(monkeypatch, syste
 
 
 def test_drain_gives_up_at_the_limit_and_leaves_the_listener_running(monkeypatch, systemctl):
-    monkeypatch.setattr(upgrade, "busy", lambda service: True)
+    monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, True))
     clock = Clock()
     with pytest.raises(InstallError) as error:
         upgrade.drain(item(drain_sec=30), clock.sleep, clock)
@@ -407,7 +412,7 @@ def test_drain_gives_up_at_the_limit_and_leaves_the_listener_running(monkeypatch
 
 
 def test_drain_thaws_when_the_stop_fails(monkeypatch):
-    monkeypatch.setattr(upgrade, "busy", lambda service: False)
+    monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, False))
     calls = []
 
     def command(*args, **kwargs):
@@ -417,8 +422,9 @@ def test_drain_thaws_when_the_stop_fails(monkeypatch):
         return ""
 
     monkeypatch.setattr(upgrade, "command", command)
+    clock = Clock()
     with pytest.raises(subprocess.CalledProcessError):
-        upgrade.drain(item())
+        upgrade.drain(item(), clock.sleep, clock)
     assert calls == ["freeze", "stop", "thaw"]
 
 

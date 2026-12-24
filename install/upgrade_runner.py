@@ -110,8 +110,10 @@ def release() -> dict[str, str]:
 def record(data: Path) -> dict[str, object]:
     """What the last upgrade installed, or nothing for a listener installed before records."""
     text = installed_text(data / RECORD)
+    if not text:
+        return {}
     try:
-        saved = json.loads(text) if text else {}
+        saved = json.loads(text)
     except ValueError:
         return {}
     return saved if isinstance(saved, dict) else {}
@@ -196,7 +198,7 @@ def check(item: Listener) -> None:
     try:
         prepared = json.loads(read_plan(data))
         if not isinstance(prepared, dict):
-            raise ValueError("not an object")
+            raise ValueError
     except ValueError as error:
         raise InstallError(f"The prepared settings of {item.service} are unreadable.") from error
     requested = json.loads(plan(spec))
@@ -298,7 +300,7 @@ def publish_files(item: Listener, stage: Path) -> None:
     saved = record(data)
     folder = stage / spec.unit
     folder.mkdir()
-    previous = saved.get("entries", [])
+    previous = saved.get("entries")
     entries = [str(name) for name in previous] if isinstance(previous, list) else []
     if {key: value for key, value in saved.items() if key != "entries"} != release():
         bundle = packages(folder)
