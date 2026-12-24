@@ -534,6 +534,24 @@ def host(monkeypatch, tmp_path, commands):
     monkeypatch.setattr(installer, "check_key", lambda path: commands.append(("key", path)))
     monkeypatch.setattr(installer, "check_host", lambda chosen: None)
     monkeypatch.setattr(installer, "installed_rules", lambda: state.rules)
+    # By default the installed program and units match this release.
+    state.code = installer.hashlib.sha256(installer.zipapp(SOURCE)).hexdigest()
+    monkeypatch.setattr(installer, "installed_digest", lambda path: state.code)
+    state.units = None
+    monkeypatch.setattr(
+        installer,
+        "installed_text",
+        lambda path: (
+            state.units
+            if state.units is not None
+            else {
+                installer.SYSTEMD / installer.NETWORK_UNIT: installer.network_unit(),
+                installer.SYSTEMD / installer.CONTROLLER_UNIT: installer.controller_unit(
+                    Path(state.values["ENGSYS_METRICS_TEXTFILE_DIR"])
+                ),
+            }.get(path, "")
+        ),
+    )
     monkeypatch.setattr(
         installer, "require_slots_stopped", lambda: commands.append(("slots stopped",))
     )
@@ -542,6 +560,24 @@ def host(monkeypatch, tmp_path, commands):
     state.rules = vm_network.rules(vm_network.parse(VALUES))
     state.image = image
     return state
+
+
+@pytest.mark.parametrize(
+    ("code", "units", "named"),
+    [
+        ("old", None, "the VM program"),
+        (None, "old", "engsys-vm-network.service, engsys-vm.service"),
+    ],
+)
+def test_install_requires_restart_for_new_code_or_units_on_a_running_pool(host, code, units, named):
+    host.active = True
+    host.previous = installer.vm_settings(host.values)
+    if code:
+        host.code = code
+    host.units = units
+    with pytest.raises(installer.InstallError, match=f"Changing {named} needs a restart"):
+        installer.install(host.values, apply=True, source=SOURCE)
+    assert host.published == {}
 
 
 def test_install_dry_run_validates_and_reports_only(host, capsys):
@@ -615,7 +651,7 @@ def test_install_reloads_a_running_controller_when_nothing_needs_a_restart(host,
     installer.install(host.values, apply=True, source=SOURCE)
     assert host.commands[-1] == ("systemctl", "reload", "engsys-vm.service")
     assert ("systemctl", "stop", "engsys-vm.service") not in host.commands
-    assert "rerun with --restart" in capsys.readouterr().out
+    assert "Settings reloaded. Running VMs keep going." in capsys.readouterr().out
 
 
 def test_install_refuses_restart_only_changes_while_vms_may_run(host):
@@ -1059,3 +1095,86 @@ def test_publish_journal_bounds_a_namespace_and_applies_it(monkeypatch, tmp_path
         ("publish", "/etc/systemd/journald@engsys-vm.conf.d/retention.conf", "limits"),
         ("systemctl", "try-restart", "systemd-journald@engsys-vm.service"),
     ]
+
+
+@pytest.fixture
+def installed(monkeypatch):
+    """A running pool whose installed files match VALUES and this code."""
+    chosen = installer.vm_settings(VALUES)
+    exporter = Path(VALUES["ENGSYS_METRICS_TEXTFILE_DIR"])
+    files = {
+        installer.SYSTEMD / installer.NETWORK_UNIT: installer.network_unit(),
+        installer.SYSTEMD / installer.CONTROLLER_UNIT: installer.controller_unit(exporter),
+        installer.UDEV: installer.udev_rule("engsys-vm"),
+        installer.journal_config(vm_launcher.LOG_NAMESPACE): installer.journal_retention(VALUES),
+    }
+    state = {
+        "active": True,
+        "settings": dict(chosen),
+        "rules": vm_network.rules(vm_network.parse(chosen)),
+        "digest": installer.hashlib.sha256(installer.zipapp(SOURCE)).hexdigest(),
+        "files": files,
+    }
+    monkeypatch.setattr(installer, "controller_active", lambda: state["active"])
+    monkeypatch.setattr(installer, "installed_settings", lambda: state["settings"])
+    monkeypatch.setattr(installer, "installed_rules", lambda: state["rules"])
+    monkeypatch.setattr(installer, "installed_digest", lambda path: state["digest"])
+    monkeypatch.setattr(installer, "installed_text", lambda path: state["files"].get(path, ""))
+    return state
+
+
+def test_pending_is_none_when_code_and_settings_match(installed):
+    assert installer.pending(VALUES, SOURCE) == "none"
+
+
+def test_pending_starts_a_stopped_pool_and_disables_a_switched_off_one(installed):
+    installed["active"] = False
+    assert installer.pending(VALUES, SOURCE) == "start"
+    off = VALUES | {"ENGSYS_VM_ENABLED": "false"}
+    assert installer.pending(off, SOURCE) == "none"
+    installed["active"] = True
+    assert installer.pending(off, SOURCE) == "disable"
+
+
+def test_pending_restarts_for_new_code_units_rules_or_restart_settings(installed):
+    installed["digest"] = "0" * 64
+    assert installer.pending(VALUES, SOURCE) == "restart"
+    installed["digest"] = installer.hashlib.sha256(installer.zipapp(SOURCE)).hexdigest()
+    installed["rules"] = ""
+    assert installer.pending(VALUES, SOURCE) == "restart"
+    installed["rules"] = vm_network.rules(vm_network.parse(installer.vm_settings(VALUES)))
+    unit = installer.SYSTEMD / installer.CONTROLLER_UNIT
+    saved = installed["files"].pop(unit)
+    assert installer.pending(VALUES, SOURCE) == "restart"
+    installed["files"][unit] = saved
+    network = installer.SYSTEMD / installer.NETWORK_UNIT
+    saved = installed["files"].pop(network)
+    assert installer.pending(VALUES, SOURCE) == "restart"
+    installed["files"][network] = saved
+    assert installer.pending(VALUES | {"ENGSYS_VM_VCPUS": "2"}, SOURCE) == "restart"
+
+
+def test_pending_reloads_for_other_settings_the_udev_rule_or_log_limits(installed):
+    assert installer.pending(VALUES | {"ENGSYS_VM_MAX": "1"}, SOURCE) == "reload"
+    installed["files"][installer.UDEV] = ""
+    assert installer.pending(VALUES, SOURCE) == "reload"
+    installed["files"][installer.UDEV] = installer.udev_rule("engsys-vm")
+    assert installer.pending(VALUES | {"ENGSYS_LOG_RETENTION_DAYS": "3"}, SOURCE) == "reload"
+
+
+def test_installed_text_and_digest_read_quietly_as_root(monkeypatch):
+    seen = []
+
+    def command(*args, **options):
+        seen.append((args, options))
+        if args[-1] == "/missing":
+            raise subprocess.CalledProcessError(1, args)
+        return "abc123  /x\n" if args[0] == "sha256sum" else "text\n"
+
+    monkeypatch.setattr(installer, "command", command)
+    assert installer.installed_text(Path("/x")) == "text\n"
+    assert installer.installed_digest(Path("/x")) == "abc123"
+    assert installer.installed_text(Path("/missing")) == ""
+    assert installer.installed_digest(Path("/missing")) == ""
+    assert seen[0] == (("cat", "--", "/x"), {"sudo": True, "capture": True, "quiet": True})
+    assert seen[1] == (("sha256sum", "--", "/x"), {"sudo": True, "capture": True, "quiet": True})

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import grp
+import hashlib
 import io
 import json
 import os
@@ -29,6 +30,7 @@ from .install_common import (
     InstallError,
     command,
     guard_operator,
+    journal_config,
     journal_retention,
     require_ubuntu,
     settings,
@@ -240,6 +242,49 @@ def controller_active() -> bool:
         "systemctl", "show", "-p", "ActiveState", "--value", CONTROLLER_UNIT, capture=True
     )
     return state.strip() in ("active", "reloading", "activating")
+
+
+def installed_text(path: Path) -> str:
+    """A root-only file's text, or nothing when it is missing."""
+    try:
+        return command("cat", "--", str(path), sudo=True, capture=True, quiet=True)
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def installed_digest(path: Path) -> str:
+    try:
+        listing = command("sha256sum", "--", str(path), sudo=True, capture=True, quiet=True)
+    except subprocess.CalledProcessError:
+        return ""
+    return listing.split(" ", 1)[0]
+
+
+def pending(values: dict[str, str], source: Path) -> str:
+    """What applying these settings and this code would take: none, reload, restart, start, or
+    disable. The deploy service uses it to leave an unchanged pool alone."""
+    if not enabled(values):
+        return "disable" if controller_active() else "none"
+    chosen = vm_settings(values)
+    if not controller_active():
+        return "start"
+    exporter = Path(values.get("ENGSYS_METRICS_TEXTFILE_DIR", ""))
+    previous = installed_settings()
+    restart = (
+        any(previous.get(key) != chosen.get(key) for key in RESTART_KEYS)
+        or installed_rules() != vm_network.rules(vm_network.parse(chosen))
+        or installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest()
+        or installed_text(SYSTEMD / NETWORK_UNIT) != network_unit()
+        or installed_text(SYSTEMD / CONTROLLER_UNIT) != controller_unit(exporter)
+    )
+    if restart:
+        return "restart"
+    reload = (
+        previous != chosen
+        or installed_text(UDEV) != udev_rule(chosen["ENGSYS_VM_GROUP"])
+        or installed_text(journal_config(vm_launcher.LOG_NAMESPACE)) != journal_retention(values)
+    )
+    return "reload" if reload else "none"
 
 
 def enabled(values: dict[str, str]) -> bool:
@@ -596,6 +641,18 @@ def install(
     # New code can generate different rules for the same settings.
     if installed_rules() != vm_network.rules(vm_network.parse(chosen)):
         changed.append("the VM network rules")
+    # A reload keeps the running code and unit, so a change to either waits for a restart.
+    # The files on disk then always match a running controller.
+    # Build the program once, so the bundle checked is the bundle published.
+    bundle = zipapp(source)
+    if installed_digest(PROGRAM) != hashlib.sha256(bundle).hexdigest():
+        changed.append("the VM program")
+    for name, text in (
+        (NETWORK_UNIT, network_unit()),
+        (CONTROLLER_UNIT, controller_unit(exporter)),
+    ):
+        if installed_text(SYSTEMD / name) != text:
+            changed.append(name)
     if active and changed and not restart:
         raise InstallError(
             f"Changing {', '.join(changed)} needs a restart. Rerun with --restart, which waits "
@@ -623,7 +680,7 @@ def install(
         }
         for name, text in staged.items():
             (stage / name).write_text(text, encoding="utf-8")
-        (stage / "engsys-vm.pyz").write_bytes(zipapp(source))
+        (stage / "engsys-vm.pyz").write_bytes(bundle)
         if active and restart:
             if not now:
                 # Let running jobs finish first. Running VMs keep the lifetime they started
@@ -670,10 +727,7 @@ def install(
         end_drain()
     if active and not restart:
         command("systemctl", "reload", CONTROLLER_UNIT, sudo=True)
-        print(
-            "Settings reloaded. Running VMs keep the code they started with. To use new code, "
-            "let VM jobs finish, then rerun with --restart."
-        )
+        print("Settings reloaded. Running VMs keep going.")
     else:
         command("systemctl", "start", CONTROLLER_UNIT, sudo=True)
 

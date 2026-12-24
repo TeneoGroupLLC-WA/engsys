@@ -43,6 +43,18 @@ PYTHONPATH=src python3 -B -m install.install_pressure --env-file .env --apply
 
 The installer copies only the governor's keys to `/etc/engsys/pressure/settings.env` and runs `engsys-pressure.service`. It writes `engsys-pressure.prom` to the textfile directory. When only the settings change, the installer reloads the running governor. When the program changes, it restarts the governor, which resumes from its saved state. If the governor rejects reloaded settings, it keeps its previous settings and logs the error to its journal, the bounded `engsys-pressure` namespace: `journalctl --namespace=engsys-pressure`. Check `engsys_pressure_generated_timestamp_seconds` for freshness, and `engsys_pressure_state` for the ladder's condition.
 
+## Watch the deploy service
+
+When `deploy.env` sets `ENGSYS_METRICS_TEXTFILE_DIR`, each run of the [deploy service](deployment.md#deploy-the-engsys-host-services) writes `engsys-deploy.prom`:
+
+| Metric | Meaning |
+| --- | --- |
+| `engsys_deploy_runs_total{outcome}` | Runs by outcome: `deployed`, `current` (nothing new), `held` (skipped a held release), `failed` (a check or apply failed, so the release is now held), and `error` (a fetch or staging failure, retried next run) |
+| `engsys_deploy_outcome{outcome}` | `1` for the last run's outcome |
+| `engsys_deploy_held` | `1` while a release is held |
+| `engsys_deploy_last_success_timestamp_seconds` | When a release last deployed |
+| `engsys_deploy_generated_timestamp_seconds` | When the last run ended. A stale value means the timer stopped, or a run is waiting for VM jobs to drain. |
+
 ## Additional planned observations
 
 | Area | Metrics |
@@ -50,7 +62,7 @@ The installer copies only the governor's keys to `/etc/engsys/pressure/settings.
 | Runner availability and queue | `engsys_runner_slots`, `engsys_runner_online`, `engsys_runner_busy`, `engsys_jobs_queued`, `engsys_oldest_queued_timestamp_seconds`, `engsys_job_queue_duration_seconds` histogram |
 | Check outcomes and speed | `engsys_checks_total{check,outcome}`, `engsys_check_duration_seconds{check}` histogram, `engsys_last_success_timestamp_seconds{component}` |
 | Mutation workload and capacity | `engsys_mutation_shards_total{outcome}`, `engsys_mutation_shards_active`, `engsys_mutation_shard_duration_seconds` histogram, `engsys_mutants_total{scope,outcome}`, `engsys_admission_deferrals_total{reason}`, `engsys_mutation_parallelism_limit` |
-| Promotion and deployment | `engsys_promotions_total{outcome}`, `engsys_deployments_total{outcome}`, `engsys_deployment_duration_seconds` histogram, `engsys_deployment_healthy`, `engsys_deployment_held` |
+| Promotion and container deployment | `engsys_promotions_total{outcome}`, `engsys_deployments_total{outcome}`, `engsys_deployment_duration_seconds` histogram, `engsys_deployment_healthy`, `engsys_deployment_held` |
 | Export, logging, and maintenance | `engsys_metrics_generated_timestamp_seconds`, `engsys_log_bytes{component}`, `engsys_log_rotation_total{outcome}`, `engsys_last_rotation_timestamp_seconds`, `engsys_log_maintenance_timestamp_seconds` |
 
 Report local unit health separately from GitHub's runner online state. The hosted `Deployed configuration` job validates Actions variables and the dispatch ref. The operator checks live registration in GitHub during the pilot. When automated GitHub observations are enabled, run the metrics collector under its own identity with a read-only credential. Use Actions read access for job observations and the registration scope's runner-list read permission for runner state. Keep the credential outside the CI service. Leave those observations missing until their source is configured. [GitHub Actions workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs) · [Self-hosted runners API](https://docs.github.com/en/rest/actions/self-hosted-runners)
@@ -66,7 +78,7 @@ Every local log stream must have one owner and a configured size or file-count b
 | Python service, registrar, deploy, and metrics logs | Write stdout and stderr to a bounded service journal where available. Apply equivalent size and age limits with the OS logging facility. If a file sink is required, give rotation to one writer and use Python's rotating handler or the system rotator with a supported reopen mechanism. |
 | Runner service, diagnostics, and transient work logs | Use a runner journal namespace with its own size and age limits. Keep runner diagnostics on the dedicated data mount. Run diagnostic expiry under the owner's UID, keep it within the configured filesystem, and avoid traversing symlinks or removing active files. Limit closed diagnostics and work logs by age and total size. Export bounded diagnostics before retiring a runner. [systemd journal namespaces](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#LogNamespace=) |
 | Container stdout/stderr and app logs | Configure a rotating container logging driver with explicit size and file-count bounds. Send service logs to stdout/stderr or assign any application-owned files an explicit rotation policy. Retain the previous healthy image independently of log pruning. [Docker local logging driver](https://docs.docker.com/engine/logging/drivers/local/) |
-| engsys host services | Each installer gives its services their own journal namespace, bounded by `ENGSYS_LOG_MAX_BYTES` × (`ENGSYS_LOG_BACKUP_COUNT` + 1) and `ENGSYS_LOG_RETENTION_DAYS`, rotates its files daily, and restarts that namespace's journal only when the limits change. The size limit always holds. journald applies the age limit when it rotates, which needs a write, so a namespace that has been silent for days can keep its last entries longer. The pressure governor uses `engsys-pressure`, host job admission uses `engsys-job-slots`, and the VM controller, VM network, and VM consoles use `engsys-vm`. Rerun an installer after changing the log settings. Host job admission moves its logs into its namespace on the next `--refresh`, and applies changed limits on any apply. Read a namespace with `journalctl --namespace=<name>`. |
+| engsys host services | Each installer gives its services their own journal namespace, bounded by `ENGSYS_LOG_MAX_BYTES` × (`ENGSYS_LOG_BACKUP_COUNT` + 1) and `ENGSYS_LOG_RETENTION_DAYS`, rotates its files daily, and restarts that namespace's journal only when the limits change. The size limit always holds. journald applies the age limit when it rotates, which needs a write, so a namespace that has been silent for days can keep its last entries longer. The pressure governor uses `engsys-pressure`, host job admission uses `engsys-job-slots`, the VM controller, VM network, and VM consoles use `engsys-vm`, and the deploy service uses `engsys-deploy`. Rerun an installer after changing the log settings. Host job admission moves its logs into its namespace on the next `--refresh`, and applies changed limits on any apply. Read a namespace with `journalctl --namespace=<name>`. |
 | VM guest logs | Kept on the guest's overlay, capped by `ENGSYS_VM_DISK_GIB`, and deleted with the VM. Guest consoles go to the `engsys-vm` namespace. |
 | CI reports, artifacts, and hosted logs | Set the shortest useful retention in the workflow or repository settings and cap generated log sizes. Treat exported archives and later review transcripts as separate retained streams with age and size limits. |
 
