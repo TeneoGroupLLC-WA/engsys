@@ -1,6 +1,6 @@
 # CI/CD guidance
 
-Status: proposed. This page sets the rules every repository that engsys serves follows to build, test, promote, and deploy code. It says what must be true, not which jobs a repository has. Each repository records how it follows these rules in its own document. [How engsys follows this guidance](ci-cd-engsys.md) is the reference example. The pull request that implements this page updates the [technical design](technical-design.md), [architecture](architecture.md), and [deployment](deployment.md) contracts where it changes them.
+Status: proposed. This page sets the rules every repository that engsys serves follows to build, test, promote, and deploy code. It says what must be true, not which jobs a repository has. Each repository records how it follows these rules in its own document. The pull request that implements this page updates the [technical design](technical-design.md), [architecture](architecture.md), and [deployment](deployment.md) contracts where it changes them.
 
 ## The rule
 
