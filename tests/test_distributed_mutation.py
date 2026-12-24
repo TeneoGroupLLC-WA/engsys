@@ -269,6 +269,11 @@ def test_cli_plans_runs_and_merges(tmp_path, repo, monkeypatch, capsys):
     assert cli.main(arguments) == 0
     assert "Mutation: 100.00%" in capsys.readouterr().out
     assert read_json(merged)["killed"] == int(lines["mutants"])
+    # Re-running only the score in a later attempt keeps the earlier plan's evidence.
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    assert cli.main(arguments) == 0
+    assert "Mutation: 100.00%" in capsys.readouterr().out
+    monkeypatch.delenv("GITHUB_RUN_ATTEMPT")
     job_report.write_text(json.dumps({"fragments": "nope"}))
     assert cli.main(arguments) == 2
     assert "no fragment list" in capsys.readouterr().err

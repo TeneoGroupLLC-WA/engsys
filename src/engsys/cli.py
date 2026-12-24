@@ -270,7 +270,9 @@ def execute(args: argparse.Namespace, root: Path) -> int:
             for item in fragment_list(read_json(path))
         ]
         results = mutation.merge_distributed(root, planned, fragments, args.scope, args.base)
-        identity = mutation.check_identity(root, args.scope, args.base)
+        # merge_distributed checked the run; a rerun of this job scores the planned attempt.
+        current = mutation.check_identity(root, args.scope, args.base)
+        identity = replace(current, attempt=planned.identity.attempt)
         score = mutation_result(results, identity, args.scope, args.base)
         write_json(args.report, results)
     elif args.check == "mutation":

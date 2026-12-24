@@ -13,19 +13,27 @@ from .workspace import git
 SOURCE_DIRS = (Path("src/engsys"), Path("install"), Path("ci"))
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 Symbols = dict[tuple[str, str], str]
-PRAGMA = b"no mutate"
+PRAGMA = re.compile(rb"no\s*mutate", re.IGNORECASE)
 
 
 def module_functions(source: bytes) -> tuple[Symbols, str]:
     """Return mutable units and the remaining module structure independently."""
     tree = ast.parse(source)
+    lines = source.splitlines()
     units: Symbols = {}
 
     def record(owner: str, function: Function) -> None:
         key = (owner, function.name)
         if key in units:
             raise EvidenceError("Ambiguous function identity.")
-        units[key] = ast.dump(function)
+        # The tree omits comments, so a unit also carries the exemptions inside it.
+        start, end = function.lineno, function.end_lineno or function.lineno
+        exempt = [
+            (number - start, lines[number - 1].strip())
+            for number in range(start, end + 1)
+            if PRAGMA.search(lines[number - 1])
+        ]
+        units[key] = ast.dump(function) + repr(exempt)
 
     body = []
     for node in tree.body:
@@ -47,7 +55,7 @@ def module_functions(source: bytes) -> tuple[Symbols, str]:
 
 def pragma_lines(source: bytes) -> list[bytes]:
     """Return the lines that exempt code from mutation, which the syntax tree omits."""
-    return sorted(line.strip() for line in source.splitlines() if PRAGMA in line)
+    return sorted(line.strip() for line in source.splitlines() if PRAGMA.search(line))
 
 
 def changed_functions(before: bytes, after: bytes) -> set[tuple[str, str]] | None:

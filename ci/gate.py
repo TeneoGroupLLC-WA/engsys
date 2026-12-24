@@ -1,7 +1,9 @@
 """Decide a workflow gate from the results of the jobs it needs.
 
 Every needed job must succeed. A job may be skipped only when the workflow names it with
-``--may-skip`` for this run, so a job added to ``needs`` is required by default.
+``--may-skip`` for this run, so a job added to ``needs`` is required by default. The
+default branch's copy of this script also names each gate's mandatory jobs, so a workflow
+change that drops one from ``needs`` fails the gate instead of shrinking it.
 """
 
 from __future__ import annotations
@@ -11,6 +13,13 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
+
+REQUIRED = {
+    "CI gate": frozenset(
+        {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"}
+    ),
+    "Data-only gate": frozenset({"route", "checks", "thresholds"}),
+}
 
 
 class GateError(Exception):
@@ -34,13 +43,13 @@ def results(text: str) -> dict[str, str]:
     return found
 
 
-def failures(found: Mapping[str, str], may_skip: set[str]) -> list[str]:
+def failures(found: Mapping[str, str], may_skip: set[str], required: frozenset[str]) -> list[str]:
     """Return the jobs that block the gate, with their results."""
     unknown = may_skip - found.keys()
     if unknown:
         names = ", ".join(sorted(unknown))
         raise GateError(f"May-skip names a job the gate does not need: {names}")
-    blocked = []
+    blocked = [f"{name} (missing)" for name in sorted(required - found.keys())]
     for name, result in sorted(found.items()):
         if result == "success" or (result == "skipped" and name in may_skip):
             continue
@@ -57,7 +66,10 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
     args = parser.parse_args(argv)
     environ = os.environ if environ is None else environ
     try:
-        blocked = failures(results(environ.get("ENGSYS_NEEDS", "")), set(args.may_skip))
+        if args.name not in REQUIRED:
+            raise GateError("This script does not know that gate.")
+        found = results(environ.get("ENGSYS_NEEDS", ""))
+        blocked = failures(found, set(args.may_skip), REQUIRED[args.name])
     except GateError as error:
         print(f"{args.name}: {error}", file=sys.stderr)
         return 1

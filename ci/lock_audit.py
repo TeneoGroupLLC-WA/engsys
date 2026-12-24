@@ -28,6 +28,29 @@ class LockError(Exception):
     """The lockfile cannot be audited safely."""
 
 
+def normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def references(package: dict[str, object]) -> set[str]:
+    """Return the names of the packages that this package's dependency lists name."""
+    lists: list[object] = [package.get("dependencies", [])]
+    for key in ("optional-dependencies", "dev-dependencies"):
+        groups = package.get(key, {})
+        if not isinstance(groups, dict):
+            raise LockError("A package's dependency groups are not a table.")
+        lists.extend(groups.values())
+    found: set[str] = set()
+    for entries in lists:
+        if not isinstance(entries, list):
+            raise LockError("A package's dependencies are not a list.")
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                raise LockError("A dependency entry has no name.")
+            found.add(normalized(entry["name"]))
+    return found
+
+
 def hashes(package: dict[str, object]) -> list[str]:
     artifacts: list[object] = []
     sdist = package.get("sdist")
@@ -53,7 +76,8 @@ def requirements(text: str) -> list[str]:
     """Return one hashed ``name==version`` requirement per registry package.
 
     A uv lockfile always lists the project itself, so a file without exactly one project
-    entry is refused rather than read as having nothing to audit.
+    entry is refused rather than read as having nothing to audit. Every dependency that
+    an entry names must have its own entry, so a file cannot drop the packages it uses.
     """
     try:
         data = tomllib.loads(text)
@@ -64,12 +88,16 @@ def requirements(text: str) -> list[str]:
         raise LockError("The lockfile has no package list.")
     lines: dict[tuple[str, str], str] = {}
     projects = 0
+    listed: set[str] = set()
+    wanted: set[str] = set()
     for package in packages:
         if not isinstance(package, dict):
             raise LockError("A lockfile package is not a table.")
         name, version, source = package.get("name"), package.get("version"), package.get("source")
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise LockError("A lockfile package has an invalid name.")
+        listed.add(normalized(name))
+        wanted |= references(package)
         if source in PROJECT_SOURCES:
             projects += 1
             continue
@@ -81,6 +109,8 @@ def requirements(text: str) -> list[str]:
         lines[(name.lower(), version)] = f"{name}=={version} {pins}"
     if projects != 1:
         raise LockError("The lockfile must list exactly one project entry.")
+    if wanted - listed:
+        raise LockError("A dependency has no package entry: " + ", ".join(sorted(wanted - listed)))
     return [lines[key] for key in sorted(lines)]
 
 

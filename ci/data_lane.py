@@ -35,6 +35,19 @@ def run(command: Sequence[str], cwd: Path) -> int:
     return subprocess.run(tuple(command), cwd=cwd, check=False).returncode
 
 
+def run_without_warnings(command: Sequence[str], cwd: Path) -> int:
+    """Run a tool whose warnings can quote the subject's comments, and count them instead."""
+    done = subprocess.run(tuple(command), cwd=cwd, check=False, stderr=subprocess.PIPE)
+    lines = len(done.stderr.splitlines())
+    if lines:
+        name = Path(command[0]).name
+        print(
+            f"{name} wrote {lines} warning lines, hidden as they can quote the subject.",
+            file=sys.stderr,
+        )
+    return done.returncode
+
+
 def tool(tools: Path, name: str) -> str:
     path = tools / name
     if not path.is_file():
@@ -149,6 +162,7 @@ def main(
     environ: Mapping[str, str] | None = None,
     execute: Run = run,
     version: Callable[[str, Mapping[str, str]], str] = gitleaks_version,
+    quiet: Run = run_without_warnings,
 ) -> int:
     parser = argparse.ArgumentParser(prog="data_lane")
     parser.add_argument("check", choices=CHECKS)
@@ -169,6 +183,8 @@ def main(
             return secret_scan(
                 gitleaks, subject, args.git_dir, args.range, execute, version(gitleaks, environ)
             )
+        if args.check == "static-analysis":
+            execute = quiet
         return execute(command(args.check, trusted, tools, subject), subject)
     except (LaneError, OSError, subprocess.CalledProcessError) as error:
         print(f"{args.check}: ERROR: {error}", file=sys.stderr)

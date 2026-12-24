@@ -1,10 +1,9 @@
 """Provide the pinned Gitleaks release in the trusted tools' bin directory.
 
 Run it from the default branch's checkout: ``python3 -I trusted/ci/install_gitleaks.py
---bin <dir>``. A persistent runner's job ``PATH`` starts with the copy its installer
-verified, so if the ``gitleaks`` on ``PATH`` reports the pinned version it is linked.
-Otherwise, as on GitHub-hosted runners, it downloads the release archive, checks its
-SHA-256 before reading it, and extracts only the ``gitleaks`` binary.
+--bin <dir>``. It downloads the release archive, checks its SHA-256 before reading it,
+and extracts only the ``gitleaks`` binary. It never uses a ``gitleaks`` found on
+``PATH``, since nothing proves that copy is the pinned release.
 """
 
 from __future__ import annotations
@@ -13,8 +12,6 @@ import argparse
 import hashlib
 import io
 import os
-import shutil
-import subprocess
 import sys
 import tarfile
 import urllib.request
@@ -29,7 +26,6 @@ URL = (
 )
 MAX_ARCHIVE = 64 * 1024 * 1024
 Download = Callable[[str], bytes]
-Version = Callable[[str], str]
 
 
 class InstallError(Exception):
@@ -58,28 +54,10 @@ def binary(archive: bytes) -> bytes:
         return stream.read()
 
 
-def reported_version(path: str) -> str:
-    try:
-        return subprocess.run(
-            (path, "version"), capture_output=True, text=True, check=True, timeout=30
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
-def install(
-    directory: Path,
-    fetch: Download = download,
-    local: str | None = None,
-    version: Version = reported_version,
-) -> Path:
+def install(directory: Path, fetch: Download = download) -> Path:
     target = directory / "gitleaks"
     if target.exists() or target.is_symlink():
         raise InstallError("Gitleaks is already installed in that directory.")
-    if local is not None and version(local) == VERSION:
-        directory.mkdir(parents=True, exist_ok=True)
-        target.symlink_to(Path(local).resolve())
-        return target
     data = binary(fetch(URL))
     directory.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
@@ -88,17 +66,12 @@ def install(
     return target
 
 
-def main(
-    argv: Sequence[str] | None = None,
-    fetch: Download = download,
-    which: Callable[[str], str | None] = shutil.which,
-    version: Version = reported_version,
-) -> int:
+def main(argv: Sequence[str] | None = None, fetch: Download = download) -> int:
     parser = argparse.ArgumentParser(prog="install_gitleaks")
     parser.add_argument("--bin", type=Path, required=True, help="the trusted tools' bin dir")
     args = parser.parse_args(argv)
     try:
-        path = install(args.bin, fetch, which("gitleaks"), version)
+        path = install(args.bin, fetch)
     except (InstallError, OSError, KeyError, tarfile.TarError) as error:
         print(f"Gitleaks install failed: {error}", file=sys.stderr)
         return 1

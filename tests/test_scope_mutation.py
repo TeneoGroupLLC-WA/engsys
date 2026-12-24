@@ -85,6 +85,12 @@ def history(tmp_path):
             FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate") + b"# note\n",
             set(),
         ),
+        (
+            b"def a():\n    return 1  # pragma: no mutate\n\n\ndef b():\n    return 1\n",
+            b"def a():\n    return 1\n\n\ndef b():\n    return 1  # pragma: no mutate\n",
+            {("", "a"), ("", "b")},
+        ),
+        (FIRST, FIRST.replace(b"+ 5", b"+ 5  # Pragma:No Mutate"), None),
     ],
 )
 def test_changed_functions(before, after, expected):

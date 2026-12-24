@@ -250,6 +250,10 @@ version = 1
 name = "example"
 version = "0.1.0"
 source = {{ editable = "." }}
+dependencies = [{{ name = "alpha" }}]
+
+[package.dev-dependencies]
+dev = [{{ name = "beta" }}]
 
 [[package]]
 name = "Alpha"
@@ -304,6 +308,10 @@ def test_lock_requirements_pin_every_registry_package():
         (("wheels = [{", "wheels = 3\nx = [{"), "not a list"),
         (('{ url = "https://files.example/beta.whl", hash', '{ url = "u", other'), "no hash"),
         (("[[package]]", "[[nothing]]"), "no package list"),
+        (('dev = [{ name = "beta" }]', 'dev = [{ name = "gamma" }]'), "no package entry: gamma"),
+        (('dev = [{ name = "beta" }]', "dev = 3"), "not a list"),
+        (('dev = [{ name = "beta" }]', "dev = [3]"), "no name"),
+        (("[package.dev-dependencies]\ndev = ", "dev-dependencies = "), "not a table"),
     ],
 )
 def test_lock_requirements_refuse_unsafe_entries(change, message):
@@ -450,6 +458,7 @@ def test_added_skips_the_no_newline_marker_and_defaults_counts_to_one():
         (b'"b/caf\\303\\251.py"', "caf\u00e9.py"),
         (b'"b/bell\\a.py"', "bell\a.py"),
         (b"b/plain.py", "plain.py"),
+        (b"b/with space.py\t", "with space.py"),
         (b'"b"', None),
         (b'"a/x.py"', None),
         (b"/dev/null", None),
@@ -459,7 +468,9 @@ def test_new_path_unquotes_git_paths(header, path):
     assert suppressions.new_path(header) == path
 
 
-@pytest.mark.parametrize("header", [b'"b/bad\\q.py"', b'"b/end\\"', b'"b/short\\12"'])
+@pytest.mark.parametrize(
+    "header", [b'"b/bad\\q.py"', b'"b/end\\"', b'"b/short\\12"', b'"b/big\\400.py"']
+)
 def test_new_path_refuses_malformed_quoting(header):
     with pytest.raises(ValueError, match="malformed quoted path"):
         suppressions.new_path(header)
@@ -470,6 +481,18 @@ def test_unquote_leaves_unquoted_and_short_names():
     assert suppressions.unquote(b'"x') == b'"x'
     assert suppressions.unquote(b'x"') == b'x"'
     assert suppressions.unquote(b'""') == b""
+
+
+def test_suppressions_names_a_path_with_a_space(tmp_path, origin):
+    root, _base, head = origin
+    (root / "with space.py").write_text("y = 2  # nosec\n")
+    run_git(root, "add", "-A")
+    run_git(root, "commit", "-qm", "space")
+    after = run_git(root, "rev-parse", "HEAD")
+    report = tmp_path / "space.json"
+    arguments = ["--git-dir", str(root / ".git"), "--base", head, "--head", after]
+    assert suppressions.main([*arguments, "--report", str(report)]) == 0
+    assert json.loads(report.read_text()) == [{"path": "with space.py", "line": 1, "kind": "nosec"}]
 
 
 def test_suppressions_main_reads_the_git_diff(tmp_path, origin, capsys):
@@ -776,6 +799,37 @@ def test_secret_scan_refuses_bad_input(tmp_path, git_dir, log_range, version, me
         data_lane.secret_scan("g", tmp_path, git, log_range, lambda c, d: 0, version)
 
 
+def test_static_analysis_hides_warnings_that_quote_the_subject(lane, tmp_path, capfd):
+    trusted, tools, subject = lane
+    (subject / "src").mkdir(exist_ok=True)
+    common = ["--trusted", str(trusted), "--tools", str(tools), "--subject", str(subject)]
+
+    def refuse(command, cwd):
+        raise AssertionError("static analysis must not print the tool's warnings")
+
+    seen = []
+
+    def quiet(command, cwd):
+        seen.append(command[0])
+        return 3
+
+    assert data_lane.main(["static-analysis", *common], {}, refuse, quiet=quiet) == 3
+    assert seen == [str(tools / "bandit")]
+    tool = tmp_path / "bandit"
+    script = "import sys\nprint('SECRET-MARKER', file=sys.stderr)\nprint('a:1: B1 [HIGH] x')\n"
+    tool.write_text(f"#!{sys.executable}\n{script}raise SystemExit(4)\n")
+    tool.chmod(0o755)
+    assert data_lane.run_without_warnings([str(tool)], tmp_path) == 4
+    out, err = capfd.readouterr()
+    assert "a:1: B1 [HIGH] x" in out and "SECRET-MARKER" not in err
+    assert "bandit wrote 1 warning lines" in err
+    silent = tmp_path / "silent"
+    silent.write_text(f"#!{sys.executable}\n")
+    silent.chmod(0o755)
+    assert data_lane.run_without_warnings([str(silent)], tmp_path) == 0
+    assert capfd.readouterr().err == ""
+
+
 def test_lane_main_runs_one_check(lane, capsys):
     trusted, tools, subject = lane
     seen = []
@@ -861,6 +915,13 @@ def needs(**jobs: str) -> str:
     return json.dumps({name: {"result": result, "outputs": {}} for name, result in jobs.items()})
 
 
+@pytest.fixture
+def test_gate(monkeypatch):
+    """A gate named G that requires job a, beside the real gates."""
+    monkeypatch.setitem(gate.REQUIRED, "G", frozenset({"a"}))
+    monkeypatch.setitem(gate.REQUIRED, "Open", frozenset())
+
+
 @pytest.mark.parametrize(
     ("jobs", "may_skip", "blocked"),
     [
@@ -872,19 +933,36 @@ def needs(**jobs: str) -> str:
         ({"b": "failure", "a": "skipped"}, [], ["a (skipped)", "b (failure)"]),
     ],
 )
-def test_gate_requires_every_needed_job(jobs, may_skip, blocked, capsys):
+def test_gate_requires_every_needed_job(jobs, may_skip, blocked, capsys, test_gate):
     argv = [
         "--name",
-        "CI gate",
+        "Open",
         *(item for name in may_skip for item in ("--may-skip", name)),
     ]
     code = gate.main(argv, {"ENGSYS_NEEDS": needs(**jobs)})
     out, err = capsys.readouterr()
     assert code == (1 if blocked else 0)
     if blocked:
-        assert err == "CI gate: jobs did not succeed: " + ", ".join(blocked) + "\n"
+        assert err == "Open: jobs did not succeed: " + ", ".join(blocked) + "\n"
     else:
-        assert out == "CI gate: PASS\n"
+        assert out == "Open: PASS\n"
+
+
+@pytest.mark.parametrize(("name", "jobs"), sorted(gate.REQUIRED.items()))
+def test_gate_requires_its_mandatory_jobs(name, jobs, capsys):
+    every = dict.fromkeys(jobs, "success")
+    assert gate.main(["--name", name], {"ENGSYS_NEEDS": needs(**every)}) == 0
+    for job in sorted(jobs):
+        fewer = {key: value for key, value in every.items() if key != job} or {"extra": "success"}
+        assert gate.main(["--name", name], {"ENGSYS_NEEDS": needs(**fewer)}) == 1
+        assert f"{job} (missing)" in capsys.readouterr().err
+
+
+def test_gate_names_both_gates():
+    assert gate.REQUIRED == {
+        "CI gate": {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"},
+        "Data-only gate": {"route", "checks", "thresholds"},
+    }
 
 
 @pytest.mark.parametrize(
@@ -896,14 +974,20 @@ def test_gate_requires_every_needed_job(jobs, may_skip, blocked, capsys):
         ('{"a": 3}', [], "Job a has no result"),
         ('{"a": {"result": null}}', [], "Job a has no result"),
         (needs(a="success"), ["--may-skip", "z"], "does not need: z"),
+        (needs(b="success"), [], "a (missing)"),
     ],
 )
-def test_gate_fails_closed_on_bad_input(text, argv, message, capsys):
+def test_gate_fails_closed_on_bad_input(text, argv, message, capsys, test_gate):
     assert gate.main(["--name", "G", *argv], {"ENGSYS_NEEDS": text}) == 1
     assert message in capsys.readouterr().err
 
 
-def test_gate_reads_the_environment(monkeypatch, capsys):
+def test_gate_refuses_an_unknown_gate(capsys):
+    assert gate.main(["--name", "Other"], {"ENGSYS_NEEDS": needs(a="success")}) == 1
+    assert "does not know that gate" in capsys.readouterr().err
+
+
+def test_gate_reads_the_environment(monkeypatch, capsys, test_gate):
     monkeypatch.setenv("ENGSYS_NEEDS", needs(a="success"))
     assert gate.main(["--name", "G"]) == 0
     assert capsys.readouterr().out == "G: PASS\n"
@@ -921,10 +1005,6 @@ def archive(members: dict[str, bytes], kind: bytes = tarfile.REGTYPE) -> bytes:
             info.type = kind
             bundle.addfile(info, io.BytesIO(data))
     return buffer.getvalue()
-
-
-def no_local(name):
-    return None
 
 
 @pytest.fixture
@@ -946,7 +1026,7 @@ def test_install_gitleaks_writes_only_the_verified_binary(tmp_path, pinned, caps
         urls.append(url)
         return data
 
-    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch, no_local) == 0
+    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch) == 0
     target = tmp_path / "bin" / "gitleaks"
     assert target.read_bytes() == b"\x7fELF binary"
     assert os.access(target, os.X_OK)
@@ -956,7 +1036,7 @@ def test_install_gitleaks_writes_only_the_verified_binary(tmp_path, pinned, caps
         "gitleaks_8.30.1_linux_x64.tar.gz"
     ]
     assert "Installed Gitleaks 8.30.1" in capsys.readouterr().err
-    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch, no_local) == 1
+    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch) == 1
     assert "already installed" in capsys.readouterr().err
 
 
@@ -967,13 +1047,13 @@ def test_install_gitleaks_refuses_a_wrong_archive(tmp_path, pinned, capsys, monk
         (b"x" * (install_gitleaks.MAX_ARCHIVE + 1), "larger than expected"),
     ):
         fetch = (lambda archive: lambda url: archive)(data)
-        assert install_gitleaks.main(["--bin", str(tmp_path / "a")], fetch, no_local) == 1
+        assert install_gitleaks.main(["--bin", str(tmp_path / "a")], fetch) == 1
         assert message in capsys.readouterr().err
     missing = pinned(archive({"other": b"x"}))
-    assert install_gitleaks.main(["--bin", str(tmp_path / "b")], lambda url: missing, no_local) == 1
+    assert install_gitleaks.main(["--bin", str(tmp_path / "b")], lambda url: missing) == 1
     assert "Gitleaks install failed" in capsys.readouterr().err
     link = pinned(archive({"gitleaks": b""}, tarfile.SYMTYPE))
-    assert install_gitleaks.main(["--bin", str(tmp_path / "c")], lambda url: link, no_local) == 1
+    assert install_gitleaks.main(["--bin", str(tmp_path / "c")], lambda url: link) == 1
     assert "no regular gitleaks file" in capsys.readouterr().err
     assert not (tmp_path / "a" / "gitleaks").exists()
 
@@ -1002,47 +1082,12 @@ def test_install_gitleaks_download_reads_at_most_the_limit(monkeypatch):
     assert sizes == [install_gitleaks.MAX_ARCHIVE + 1]
 
 
-def test_install_gitleaks_links_the_runner_copy_with_the_pinned_version(tmp_path, capsys):
-    local = tmp_path / "data" / "gitleaks"
-    local.parent.mkdir()
-    local.write_text("")
-    looked = []
-
-    def which(name):
-        looked.append(name)
-        return str(local)
-
-    def refuse(url):
-        raise AssertionError("no download when the runner provides the pinned binary")
-
-    def version(path):
-        assert path == str(local)
-        return "8.30.1"
-
-    argv = ["--bin", str(tmp_path / "bin")]
-    assert install_gitleaks.main(argv, refuse, which, version) == 0
-    target = tmp_path / "bin" / "gitleaks"
-    assert target.is_symlink() and target.resolve() == local.resolve()
-    assert looked == ["gitleaks"]
-    assert install_gitleaks.main(argv, refuse, which, version) == 1
-    assert "already installed" in capsys.readouterr().err
-
-
-def test_install_gitleaks_downloads_when_the_runner_copy_differs(tmp_path, pinned):
+def test_install_gitleaks_refuses_an_existing_target(tmp_path, pinned, capsys):
     data = pinned(archive({"gitleaks": b"verified"}))
-    target = install_gitleaks.install(
-        tmp_path / "bin", lambda url: data, str(tmp_path / "old"), lambda path: "8.0.0"
-    )
-    assert not target.is_symlink() and target.read_bytes() == b"verified"
-
-
-def test_reported_version_reads_the_tool_and_hides_failures(tmp_path):
-    tool = tmp_path / "tool"
-    tool.write_text(f"#!{sys.executable}\nprint(' 8.30.1 ')\n")
-    tool.chmod(0o755)
-    assert install_gitleaks.reported_version(str(tool)) == "8.30.1"
-    assert install_gitleaks.reported_version(str(tmp_path / "missing")) == ""
-    failing = tmp_path / "failing"
-    failing.write_text(f"#!{sys.executable}\nraise SystemExit(3)\n")
-    failing.chmod(0o755)
-    assert install_gitleaks.reported_version(str(failing)) == ""
+    argv = ["--bin", str(tmp_path / "bin")]
+    assert install_gitleaks.main(argv, lambda url: data) == 0
+    assert install_gitleaks.main(argv, lambda url: data) == 1
+    assert "already installed" in capsys.readouterr().err
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "gitleaks").symlink_to(tmp_path / "nowhere")
+    assert install_gitleaks.main(["--bin", str(tmp_path / "other")], lambda url: data) == 1

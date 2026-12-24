@@ -46,7 +46,8 @@ def unquote(name: bytes) -> bytes:
             index += 1
             continue
         code = body[index + 1 : index + 4]
-        if len(code) == 3 and all(ord("0") <= digit <= ord("7") for digit in code):
+        octal = len(code) == 3 and all(ord("0") <= digit <= ord("7") for digit in code)
+        if octal and int(code, 8) <= 0xFF:
             out.append(int(code, 8))
             index += 4
         elif code[:1] and code[0] in ESCAPES:
@@ -58,8 +59,12 @@ def unquote(name: bytes) -> bytes:
 
 
 def new_path(name: bytes) -> str | None:
-    """Return the new side's path from a ``+++`` header, or None for a deleted file."""
-    name = unquote(name)
+    """Return the new side's path from a ``+++`` header, or None for a deleted file.
+
+    Git ends the header with a tab when the name holds a space. A tab in the name itself
+    is always quoted, so a trailing tab is never part of the path.
+    """
+    name = unquote(name.removesuffix(b"\t"))
     if not name.startswith(b"b/"):
         return None
     return name[2:].decode("utf-8", "replace")
