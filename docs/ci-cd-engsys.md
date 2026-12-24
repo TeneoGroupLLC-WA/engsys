@@ -16,6 +16,8 @@ engsys has two workflows that run checks. Each starts with its own guard job.
 | `Type check` | Code | `ci.yml` | VM pool |
 | `Config template` | Code | `ci.yml` | VM pool |
 | `Unit tests` | Code | `ci.yml` | VM pool |
+| `Coverage` | Report reader | `ci.yml` | GitHub-hosted |
+| `Mutation plan` | Control | `ci.yml` | GitHub-hosted |
 | `Mutation tests` | Code | `ci.yml`, one job per planned group of shards | VM pool |
 | `Mutation score` | Report reader | `ci.yml` | GitHub-hosted |
 | `CI gate` | Control | `ci.yml` | GitHub-hosted |
@@ -26,7 +28,7 @@ On a pull request, the static checks run in `data-checks.yml`, on the host pool,
 
 `Type check` runs mypy, whose configuration can load plugins that run code, so it is a code-lane job. `Config template` runs engsys's own configuration validator, so it is too.
 
-`Unit tests` has three named steps: the tests under coverage, `Coverage ≥ 90%`, and `Mutation plan`, which outputs the list of mutation jobs. A failed coverage check therefore shows as its own step, apart from failed tests.
+`Unit tests` has two named steps: the tests under coverage, and `Coverage ≥ 90%`, so a failed coverage check shows apart from failed tests. That step only catches mistakes, because the pull request's code ran in the same job. `Coverage` re-checks the uploaded report on a GitHub-hosted runner with `main`'s threshold, and `CI gate` relies on it. `Mutation plan` is its own job on a GitHub-hosted runner, which never runs engsys's code: it runs `main`'s planner over the pull request's files as data and outputs the list of mutation jobs.
 
 The weekly `schedule` run rescans dependencies and secrets against the latest advisories, and scores mutation over the whole package. It never deploys. The monitor alerts when the last successful scheduled run is older than two weeks, because GitHub disables schedules in inactive public repositories.
 
@@ -89,7 +91,7 @@ Both block direct pushes, force pushes, and deletion. The `main` row is *propose
 
 The automated reviewer approves every pull request to `main`. A code owner is added for a restricted path, and a person for an escalation, never instead of the reviewer. It escalates every pull request from a fork.
 
-`CI gate` expects, on a pull request, `Type check`, `Config template`, `Unit tests`, every planned `Mutation tests` job, and `Mutation score`. On `push`, `schedule`, and `workflow_dispatch`, it also expects the five static checks.
+`CI gate` runs always and expects `success` from each job: on a pull request, `Type check`, `Config template`, `Unit tests`, `Coverage`, `Mutation plan`, every planned `Mutation tests` job, and `Mutation score`. A skipped or missing job fails it; mutation jobs are skipped only when `Mutation plan` found no mutants. On `push`, `schedule`, and `workflow_dispatch`, it also expects the five static checks.
 
 A pull request can edit `ci.yml`, including `CI gate`, and could add a job with a gate's name. `ci.yml` is a restricted path, so a code owner approves every such change. For `prod`, the control is the promotion App's check: it verifies the latest `push` run of `ci.yml` for the exact commit, its workflow file, attempt, and every expected job, and only the App can post it. Approving the `prod` pull request is the only human approval in a release: each host then pulls `prod` and installs it.
 
