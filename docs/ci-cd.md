@@ -62,17 +62,20 @@ The guard is one job at the start of every workflow that has lane jobs. Its name
 
 - **Its code** is one standalone Python script that uses only the standard library, so it needs no `uv sync` and no import path. On a pull request, the guard checks out the default branch into its own directory and runs the script from there with `python3 -I`. It never runs code from the pull request.
 - **Its inputs** are the event context and Actions variables: the repository's visibility and owner type, the event name, the ref and whether it is protected, the labels and runner groups of each pool, the fallback variables, and the mutation settings. Event fields reach the script through `env:`, never through `${{ }}` inside a `run:` step, because a branch name can carry shell commands.
-- **Its outputs** are one `runs-on` value per lane, each a JSON string, and the mutation settings for the chosen runner:
+- **Its outputs** are `runs-on` values, each a JSON string, and the mutation settings:
 
-  | Output | Value |
-  | --- | --- |
-  | `code-runner` | `{"group": "<group>", "labels": "<label>"}` for a self-hosted pool, or `"<label>"` for GitHub-hosted |
-  | `data-runner` | The same form, for the data-only lane |
-  | `shards-per-job` | Mutation shards per job on the chosen code-lane runner |
-  | `pull-request-source` | `same-repository` or `fork` on a pull request event, from the head and base repositories. A missing head repository, as from a deleted fork, counts as a fork |
+  | Output | Value | Present |
+  | --- | --- | --- |
+  | `data-runner` | `{"group": "<group>", "labels": "<label>"}` for a self-hosted pool, or `"<image>"` for GitHub-hosted | Always |
+  | `code-runner` | The same form, for the code lane | Except on `pull_request_target` |
+  | `vm-runner` | The VM pool, or GitHub-hosted during a fallback, for jobs that need root, a container engine, or netlink | Except on `pull_request_target`, and on a reviewed run of a repository that uses no VM pool |
+  | `pull-request-source` | `same-repository` or `fork`, from the head and base repositories. A missing head repository, as from a deleted fork, counts as a fork | On pull request events |
+  | `shards-per-job` | Mutation shards per job on the chosen code-lane runner | Always |
+  | `max-jobs`, `min-mutants-per-shard` | The other mutation settings, validated | Always |
 
+  A job that needs an output its run does not publish fails, so a misrouted job never runs. Windows and macOS jobs name their GitHub-hosted image directly.
 - **Jobs read the answer** with `runs-on: ${{ fromJSON(needs.guard.outputs.code-runner) }}`, or `data-runner` in the data-only lane.
-- **It fails closed.** A missing or invalid label, group, or mutation setting fails the guard, and every job that needs it fails with it. An absent `ENGSYS_FALLBACK` or `ENGSYS_FALLBACK_FORCE` is normal and means no fallback. Any value other than `true` fails.
+- **It fails closed.** It validates every setting on every run, not only those the run uses, so a bad value shows at once. A missing or invalid label, group, or mutation setting fails the guard, and every job that needs it fails with it. The fallback image must be a pinned GitHub-hosted image, never a floating or self-hosted label, and the two pools must not share a label or group. An absent `ENGSYS_FALLBACK` or `ENGSYS_FALLBACK_FORCE` is normal and means no fallback. Any value other than `true` fails.
 
 Runner groups enforce the routing on GitHub's side, apart from the guard:
 
