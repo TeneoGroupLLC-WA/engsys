@@ -69,7 +69,7 @@ def test_pull_request_runs_code_on_the_vm_pool() -> None:
     assert route.route(settings()) == {
         "data-runner": VM,
         "code-runner": VM,
-        "vm-runner": VM,
+        "privileged-runner": VM,
         "pull-request-source": "same-repository",
         "shards-per-job": "4",
         "max-jobs": "3",
@@ -96,24 +96,23 @@ def test_pull_request_target_reads_data_on_the_host_pool() -> None:
 
 
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
-def test_reviewed_default_branch_runs_on_the_host_pool(event: str) -> None:
+def test_public_default_branch_reads_on_the_host_and_executes_on_a_vm(event: str) -> None:
     outputs = route.route(reviewed(GITHUB_EVENT_NAME=event))
     assert outputs["data-runner"] == HOST
-    assert outputs["code-runner"] == HOST
-    assert outputs["vm-runner"] == VM
+    assert outputs["code-runner"] == VM
+    assert outputs["privileged-runner"] == VM
 
 
-def test_reviewed_run_without_a_vm_pool_has_no_vm_runner() -> None:
-    outputs = route.route(reviewed(ENGSYS_VM_LABEL=None, ENGSYS_VM_RUNNER_GROUP=None))
-    assert "vm-runner" not in outputs
-    assert outputs["code-runner"] == HOST
+def test_public_default_branch_needs_the_vm_pool() -> None:
+    values = reviewed(ENGSYS_VM_LABEL=None, ENGSYS_VM_RUNNER_GROUP=None)
+    assert failure(values) == "This run needs ENGSYS_VM_LABEL and ENGSYS_VM_RUNNER_GROUP."
 
 
 @pytest.mark.parametrize(
     ("key", "value"),
     [("ENGSYS_VM_LABEL", None), ("ENGSYS_VM_RUNNER_GROUP", None)],
 )
-def test_reviewed_run_with_half_a_vm_pool_fails(key: str, value: None) -> None:
+def test_half_a_vm_pool_fails(key: str, value: None) -> None:
     assert "ENGSYS_VM" in failure(reviewed(**{key: value}))
 
 
@@ -125,7 +124,9 @@ def test_reviewed_run_with_half_a_vm_pool_fails(key: str, value: None) -> None:
         {"GITHUB_REF": "refs/heads/main/x"},
     ],
 )
-def test_unreviewed_refs_run_on_the_vm_pool(changes: dict[str, str | None]) -> None:
+def test_data_checks_off_the_default_branch_run_on_the_vm_pool(
+    changes: dict[str, str | None],
+) -> None:
     values = reviewed()
     for key, value in changes.items():
         if value is None:
@@ -159,8 +160,9 @@ def test_public_fallback_routes_everything_to_github_hosted(
 ) -> None:
     outputs = route.route({**values, name: "true"})
     assert outputs["data-runner"] == HOSTED
-    assert outputs["code-runner"] == HOSTED
-    assert outputs["vm-runner"] == HOSTED
+    if values["GITHUB_EVENT_NAME"] != "pull_request_target":
+        assert outputs["code-runner"] == HOSTED
+        assert outputs["privileged-runner"] == HOSTED
     assert outputs["shards-per-job"] == "2"
 
 
@@ -240,8 +242,8 @@ def test_default_branch_must_be_valid(branch: str) -> None:
 def test_long_default_branch_names_are_accepted() -> None:
     branch = "b" * 255
     values = reviewed(ENGSYS_DEFAULT_BRANCH=branch, GITHUB_REF=f"refs/heads/{branch}")
-    assert route.route(values)["code-runner"] == HOST
-    assert route.route(reviewed(ENGSYS_DEFAULT_BRANCH="rel/2.0_x-y"))["code-runner"] == VM
+    assert route.route(values)["data-runner"] == HOST
+    assert route.route(reviewed(ENGSYS_DEFAULT_BRANCH="rel/2.0_x-y"))["data-runner"] == VM
 
 
 @pytest.mark.parametrize(
@@ -441,7 +443,7 @@ def test_long_repository_names_are_accepted() -> None:
 @pytest.mark.parametrize(
     ("values", "keys"),
     [
-        (settings(), {"data-runner", "code-runner", "vm-runner", "pull-request-source"}),
+        (settings(), {"data-runner", "code-runner", "privileged-runner", "pull-request-source"}),
         (
             settings(
                 ENGSYS_ALLOWED_EVENTS="pull_request_target",
@@ -449,16 +451,32 @@ def test_long_repository_names_are_accepted() -> None:
             ),
             {"data-runner", "pull-request-source"},
         ),
-        (reviewed(), {"data-runner", "code-runner", "vm-runner"}),
+        (reviewed(), {"data-runner", "code-runner", "privileged-runner"}),
         (
-            reviewed(ENGSYS_VM_LABEL=None, ENGSYS_VM_RUNNER_GROUP=None),
+            reviewed(ENGSYS_REPOSITORY_VISIBILITY="private"),
+            {"data-runner", "code-runner", "privileged-runner"},
+        ),
+        (
+            reviewed(
+                ENGSYS_REPOSITORY_VISIBILITY="private",
+                ENGSYS_VM_LABEL=None,
+                ENGSYS_VM_RUNNER_GROUP=None,
+            ),
             {"data-runner", "code-runner"},
         ),
         (
             settings(ENGSYS_FALLBACK="true"),
-            {"data-runner", "code-runner", "vm-runner", "pull-request-source"},
+            {"data-runner", "code-runner", "privileged-runner", "pull-request-source"},
         ),
-        (reviewed(ENGSYS_FALLBACK="true"), {"data-runner", "code-runner", "vm-runner"}),
+        (
+            settings(
+                ENGSYS_FALLBACK="true",
+                ENGSYS_ALLOWED_EVENTS="pull_request_target",
+                GITHUB_EVENT_NAME="pull_request_target",
+            ),
+            {"data-runner", "pull-request-source"},
+        ),
+        (reviewed(ENGSYS_FALLBACK="true"), {"data-runner", "code-runner", "privileged-runner"}),
     ],
 )
 def test_each_route_publishes_exactly_its_outputs(values: dict[str, str], keys: set[str]) -> None:
@@ -530,7 +548,7 @@ def test_control_characters_in_labels_fail(label: str) -> None:
 )
 def test_valid_branch_names_are_accepted(branch: str) -> None:
     values = reviewed(ENGSYS_DEFAULT_BRANCH=branch, GITHUB_REF=f"refs/heads/{branch}")
-    assert route.route(values)["code-runner"] == HOST
+    assert route.route(values)["data-runner"] == HOST
 
 
 @pytest.mark.parametrize(
@@ -595,13 +613,23 @@ def test_malformed_head_repositories_fail(head: str) -> None:
         reviewed(GITHUB_REF="refs/heads/feature"),
     ],
 )
-def test_private_repositories_use_only_the_host_pool(
+def test_private_repositories_execute_on_the_host_pool(
     visibility: str, values: dict[str, str]
 ) -> None:
     outputs = route.route({**values, "ENGSYS_REPOSITORY_VISIBILITY": visibility})
     assert outputs["data-runner"] == HOST
+    if values["GITHUB_EVENT_NAME"] != "pull_request_target":
+        assert outputs["code-runner"] == HOST
+        assert outputs["privileged-runner"] == VM
+
+
+def test_private_repositories_without_a_vm_pool_have_no_privileged_runner() -> None:
+    values = settings(
+        ENGSYS_REPOSITORY_VISIBILITY="private", ENGSYS_VM_LABEL=None, ENGSYS_VM_RUNNER_GROUP=None
+    )
+    outputs = route.route(values)
     assert outputs["code-runner"] == HOST
-    assert "vm-runner" not in outputs
+    assert "privileged-runner" not in outputs
 
 
 def test_private_repositories_need_the_host_pool() -> None:

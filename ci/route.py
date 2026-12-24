@@ -169,24 +169,26 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
         owner == "User" or (visibility == "public" and (fallback or forced))
     ):
         outputs["data-runner"] = github
-        outputs["code-runner"] = github
-        outputs["vm-runner"] = github
+        if event != "pull_request_target":
+            outputs["code-runner"] = github
+            outputs["privileged-runner"] = github
         shards = hosted_shards
-    elif visibility != "public":
-        # Only trusted writers can open a pull request here, so nothing uses a VM.
-        outputs["data-runner"] = selector(host, HOST)
-        outputs["code-runner"] = outputs["data-runner"]
     elif event == "pull_request_target":
         outputs["data-runner"] = selector(host, HOST)
-    elif is_reviewed:
+    elif visibility != "public":
+        # Only trusted writers can open a pull request here, so code executes on the
+        # host pool. Jobs that need root-like privileges still use a VM.
         outputs["data-runner"] = selector(host, HOST)
         outputs["code-runner"] = outputs["data-runner"]
         if vm is not None:
-            outputs["vm-runner"] = selector(vm, VM)
+            outputs["privileged-runner"] = selector(vm, VM)
     else:
-        outputs["data-runner"] = selector(vm, VM)
-        outputs["code-runner"] = outputs["data-runner"]
-        outputs["vm-runner"] = outputs["data-runner"]
+        # A public repository executes code only on a VM, on every event. Its data
+        # checks read files on the host pool when they run from the default branch.
+        code = selector(vm, VM)
+        outputs["data-runner"] = selector(host, HOST) if is_reviewed else code
+        outputs["code-runner"] = code
+        outputs["privileged-runner"] = code
 
     if event in PULL_REQUEST_EVENTS:
         outputs["pull-request-source"] = pull_request_source(values)
