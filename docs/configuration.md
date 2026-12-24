@@ -77,6 +77,25 @@ Each pool `<POOL>` in `ENGSYS_PRESSURE_POOLS` has its own ladder settings, named
 | `RESUME_HOLD_SEC`, `CLEAR_HOLD_SEC` | `300`, `600` | How long Resume or All clear must last before each step up. |
 | `REPEAT_WINDOW_SEC`, `HOLD_MAX_SEC` | `1800`, `3600` | High within this window after a step up doubles the step-up holds, up to the cap. |
 
+### Fallback monitor
+
+The [fallback monitor](ci-cd.md#the-monitor) runs on the monitoring host. `install/install_monitor.py --env-file <file> --apply` installs it from these settings and `ENGSYS_METRICS_TEXTFILE_DIR`, or the deploy service does from `/etc/engsys/deploy/monitor.env`. The installer copies only `ENGSYS_MONITOR_` keys to the root-only `/etc/engsys/monitor/settings.env`. Write each workflow as `owner/name:file.yml`, comma-separated.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `ENGSYS_MONITOR_APP_ID`, `ENGSYS_MONITOR_APP_KEY_FILE` | none | The monitor App's ID and the path of its private key, under `/etc`, root's, mode `0600`, in folders only root can change. Each pass checks the key and never logs its path. |
+| `ENGSYS_MONITOR_REPOSITORIES` | none | `all` for every public repository the App is installed on, or `owner/name` entries that narrow them. The monitor ignores private repositories. |
+| `ENGSYS_MONITOR_RESTART` | none | The check workflows whose waiting runs the monitor may restart. Never list release, deployment, or promotion workflows. |
+| `ENGSYS_MONITOR_SCHEDULED` | none | Workflows whose last successful `schedule` run must be newer than `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC`. |
+| `ENGSYS_MONITOR_VM_METRICS`, `ENGSYS_MONITOR_HOST_METRICS` | none | Each pool's metrics endpoints, comma-separated `http` or `https` URLs. A pool without endpoints is not monitored. |
+| `ENGSYS_MONITOR_VM_LABEL`, `ENGSYS_MONITOR_HOST_LABEL` | none | Each monitored pool's runner label. |
+| `ENGSYS_MONITOR_VM_CANARY`, `ENGSYS_MONITOR_HOST_CANARY` | none | Each monitored pool's canary workflow. The monitor dispatches it on the repository's default branch with the input `pool` set to `vm` or `host`. |
+| `ENGSYS_MONITOR_ACT` | `false` | `false` only reports: the monitor changes no variable, restarts no run, and starts no canary. Set `true` to act. |
+| `ENGSYS_MONITOR_POLL_SEC` | `60` | Seconds between the end of one pass and the start of the next. |
+| `ENGSYS_MONITOR_FALLBACK_AFTER_SEC`, `ENGSYS_MONITOR_STALE_SEC`, `ENGSYS_MONITOR_QUEUE_SEC`, `ENGSYS_MONITOR_RECOVER_SEC` | `300`, `120`, `600`, `900` | The [down conditions'](ci-cd.md#when-a-pool-is-down) thresholds. |
+| `ENGSYS_MONITOR_CANARY_INTERVAL_SEC` | `900` | How often a down pool's canary runs. A canary that has not finished by the next one counts as failed and is cancelled. |
+| `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC` | `1209600` | Two weeks. |
+
 ### Workflow routing
 
 Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access only on that group and, when VM runners are enabled, on the separate [VM runner group](vm-runners.md#routing-for-a-public-repository). Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies the event is a push or manual dispatch, the branch is protected, and both the original and current actor are approved before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)

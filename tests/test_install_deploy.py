@@ -219,11 +219,36 @@ def components(monkeypatch, tmp_path):
         lambda values, apply, source, restart: calls.append(("vm", source, restart)),
     )
     monkeypatch.setattr(
+        deploy_apply.install_monitor,
+        "install",
+        lambda values, exporter, apply: calls.append(("monitor", values, exporter, apply)),
+    )
+    monkeypatch.setattr(
         deploy_apply.install_deploy,
         "install",
         lambda values, apply, root, start: calls.append(("deploy", values, root, start)),
     )
     return SimpleNamespace(folder=folder, calls=calls)
+
+
+def test_apply_installs_the_monitor_before_the_deploy_service(components, monkeypatch, capsys):
+    (components.folder / "monitor.env").write_text("")
+    monkeypatch.setattr(
+        deploy_apply,
+        "read_env",
+        lambda path: {"FILE": path.name, "ENGSYS_METRICS_TEXTFILE_DIR": "/x/y"},
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert [entry[0] for entry in components.calls] == ["monitor", "deploy"]
+    assert components.calls[0][1:] == (
+        {"FILE": "monitor.env", "ENGSYS_METRICS_TEXTFILE_DIR": "/x/y"},
+        Path("/x/y"),
+        True,
+    )
+    assert "Fallback monitor: apply.\n" in capsys.readouterr().out
+    monkeypatch.setattr(deploy_apply, "read_env", lambda path: {"FILE": path.name})
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert components.calls[2][2] == Path("")
 
 
 def test_apply_installs_only_the_deploy_service_without_components(components):

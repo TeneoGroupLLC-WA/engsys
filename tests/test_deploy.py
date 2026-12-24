@@ -129,15 +129,19 @@ def test_snapshot_copies_and_hashes_every_present_settings_file(tmp_path):
     third = deploy.snapshot(source, target)
     private(source / "pressure.env", "ENGSYS_VM_MAX=3\n")
     fourth = deploy.snapshot(source, target)
+    private(source / "monitor.env", "ENGSYS_MONITOR_ACT=false\n")
+    fifth = deploy.snapshot(source, target)
     private(source / "other.env", "ENGSYS_VM_MAX=3\n")
-    assert len({first, second, third, fourth}) == 4
-    assert deploy.snapshot(source, target) == fourth
+    assert len({first, second, third, fourth, fifth}) == 5
+    assert deploy.snapshot(source, target) == fifth
     assert sorted(path.name for path in target.iterdir()) == [
         "deploy.env",
+        "monitor.env",
         "pressure.env",
         "vm.env",
     ]
     (source / "vm.env").unlink()
+    (source / "monitor.env").unlink()
     deploy.snapshot(source, target)
     assert sorted(path.name for path in target.iterdir()) == ["deploy.env", "pressure.env"]
 
