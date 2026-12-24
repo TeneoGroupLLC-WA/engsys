@@ -680,7 +680,7 @@ def test_start_forgets_the_slot_when_registration_fails(make):
     github.fail = {"register"}
     # Only this organization waits; the pass can still start another's VM.
     assert controller.start(ORG) is True
-    assert controller.skipped == {ORG}
+    assert controller.paused == {ORG: START + 60}
     assert controller.slots == {} and launcher.started == []
     assert vm.load_state(controller.state) == {}
     assert controller.counters.starts == {"register": 1}
@@ -871,6 +871,10 @@ def test_start_keeps_a_pending_slot_when_registration_outcome_is_unknown(make):
     controller.passes = 5
     controller.tick(START + 1)
     assert controller.counters.teardowns == {"unregistered": 1}
+    # The organization waits out its pause before it registers again.
+    assert controller.slots == {} and controller.paused == {ORG: START + 60}
+    controller.paused = {}
+    controller.tick(START + 2)
     assert controller.slots[0].runner == 101
 
 
@@ -1689,7 +1693,7 @@ def test_a_server_error_during_registration_keeps_the_pending_slot(make):
 
     github.register = fail
     assert controller.start(ORG) is True
-    assert controller.slots[0].runner is None and controller.skipped == {ORG}
+    assert controller.slots[0].runner is None and controller.paused == {ORG: START + 60}
     assert logs == [f"Runner registration outcome in {ORG} is unknown: bad gateway"]
 
 
@@ -1902,7 +1906,7 @@ def test_state_from_before_slots_named_an_organization_gets_the_legacy_owner(tmp
     path.write_text(json.dumps({"slots": {"0": record}}))
     assert vm.load_state(path, "example-org") == {0: slot(5)}
     for owner in (None, ""):
-        with pytest.raises(ValueError, match="invalid slot"):
+        with pytest.raises(vm.SettingsError, match="set ENGSYS_VM_ORGANIZATION to the"):
             vm.load_state(path, owner)
     for bad in ("-bad", 7):
         path.write_text(json.dumps({"slots": {"0": slot(5).__dict__ | {"organization": bad}}}))
@@ -1917,6 +1921,19 @@ def test_the_controller_reads_legacy_state_with_the_settings_owner(settings, tmp
         settings, FakeGitHub(), FakeLauncher(tmp_path / "state.json"), state=tmp_path / "state.json"
     )
     assert controller.slots == {0: slot(5)}
+    # The inferred owner is saved, so a later change of the default cannot reassign it.
+    assert vm.load_state(tmp_path / "state.json") == {0: slot(5)}
+    values = {k: v for k, v in MULTI.items() if k != "ENGSYS_VM_ORGANIZATION"}
+    values["ENGSYS_VM_REPOSITORIES"] = "example-org/app,other-org/site"
+    (tmp_path / "state.json").write_text(json.dumps({"slots": {"0": record}}))
+    # Refuse to start rather than discard records of running VMs.
+    with pytest.raises(vm.SettingsError, match="predates several organizations"):
+        vm.Controller(
+            vm.parse(values),
+            FakeGitHub(),
+            FakeLauncher(tmp_path / "s"),
+            state=tmp_path / "state.json",
+        )
 
 
 def test_jobs_start_oldest_first_in_their_own_organization(multi):
@@ -2028,7 +2045,7 @@ def test_reload_refuses_to_drop_an_organization_while_its_vms_run(loop, capsys):
     loop.launcher.running.add(0)
     loop.go(sleep, passes=2)
     assert len(loop.clients) == 1
-    assert "dropping an organization they serve" in capsys.readouterr().err
+    assert "before dropping an organization" in capsys.readouterr().err
 
 
 def test_reload_adds_an_organization_while_vms_run(loop):
@@ -2040,3 +2057,98 @@ def test_reload_adds_an_organization_while_vms_run(loop):
     loop.launcher.running.add(0)
     loop.go(sleep, passes=2)
     assert loop.clients[-1].settings.organizations == ("example-org", "Other-Org")
+
+
+def test_fleet_reports_a_malformed_reply_as_that_organizations_api_error():
+    class Broken(Client):
+        def queued(self):
+            raise KeyError("status")
+
+        def register(self, name):
+            raise TypeError("bad runner")
+
+    fleet = vm.Fleet(
+        vm.parse(MULTI),
+        lambda settings, owner: (Broken if owner == "Other-Org" else Client)(settings, owner),
+    )
+    assert fleet.queued() == (
+        {11: ("example-org", START)},
+        ["Other-Org: GitHub sent an unexpected reply in Other-Org: 'status'"],
+    )
+    with pytest.raises(vm.ApiError, match="unexpected reply in other-org: bad runner") as raised:
+        fleet.register("other-org", "n")
+    assert raised.value.status is None
+
+
+def test_a_failing_organization_waits_so_another_can_start(multi):
+    times = [START]
+    controller, github, launcher, _ = multi(clock=lambda: times[0])
+    publish(controller.limits, 1, START)
+    github.fail = {"register:Other-Org"}
+    github.jobs = {1: ("Other-Org", START), 2: ("example-org", START + 5)}
+    controller.tick(START)
+    assert controller.paused == {"other-org": START + 60}
+    assert [record.organization for record in controller.slots.values()] == ["example-org"]
+    # Within the pause the older job's organization is not retried, even with a free place.
+    controller.slots = {}
+    github.calls = []
+    times[0] = START + 59
+    publish(controller.limits, 1, START + 59)
+    controller.tick(START + 59)
+    assert [c for c in github.calls if c[0] == "register"] == [("register", "example-org")]
+    # After it, the organization is tried again, and a success ends the pause.
+    controller.slots = {}
+    github.calls = []
+    github.fail = set()
+    times[0] = START + 60
+    publish(controller.limits, 1, START + 60)
+    controller.tick(START + 60)
+    assert [c for c in github.calls if c[0] == "register"] == [("register", "Other-Org")]
+    assert controller.paused == {}
+
+
+def test_orphans_are_matched_by_organization_and_runner(multi):
+    controller, github, _, logs = multi()
+    controller.slots = {0: slot(5, organization="Other-Org")}
+    controller.orphans = {5: "example-org", 6: "other-org"}
+    controller.retry_orphans()
+    # Runner 5 is live only in Other-Org, so example-org's orphan 5 is retried.
+    assert github.calls == [("remove", "example-org"), ("remove", "other-org")]
+    controller.slots = {}
+    github.calls = []
+    controller.orphans = {9: "example-org"}
+    github.remotes = {"other-org": {9: "engsys-vm-host-a_3-zz"}}
+    github.fail = {"runners:example-org"}
+    with pytest.raises(vm.ApiError):
+        controller.reconcile()
+    # An orphan of one organization does not hide a stray with the same ID in another.
+    assert ("remove", "Other-Org") in github.calls
+
+
+def test_orphans_of_an_unserved_organization_are_reported_at_start(settings, tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"slots": {}, "orphans": {"7": "gone-org", "8": ORG}}))
+    logs = []
+    vm.Controller(settings, FakeGitHub(), FakeLauncher(state), state=state, log=logs.append)
+    assert logs == [
+        "Runner 7 of gone-org remains registered, and the pool no longer serves gone-org: "
+        "remove it in GitHub."
+    ]
+
+
+def test_reload_refuses_to_drop_an_organization_with_runners_to_remove(loop, capsys, monkeypatch):
+    write_settings(loop.path, MULTI)
+
+    def refuse(self, organization, runner):
+        raise vm.ApiError("busy runner")
+
+    monkeypatch.setattr(FakeGitHub, "remove", refuse)
+
+    def sleep(seconds):
+        write_settings(loop.path, VALUES)
+        loop.handlers[signal.SIGHUP]()
+
+    (loop.tmp / "state.json").write_text(json.dumps({"slots": {}, "orphans": {"7": "Other-Org"}}))
+    loop.go(sleep, passes=2)
+    assert len(loop.clients) == 1
+    assert "wait until its runners are removed" in capsys.readouterr().err
