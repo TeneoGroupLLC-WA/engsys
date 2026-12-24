@@ -40,6 +40,7 @@ def test_units_run_the_installed_deployer_on_a_timer():
         "TimeoutStartSec=infinity",
         "UMask=0077",
         "PrivateTmp=yes",
+        "LimitCORE=0",
         "LogNamespace=engsys-deploy",
         "After=network-online.target",
     ):

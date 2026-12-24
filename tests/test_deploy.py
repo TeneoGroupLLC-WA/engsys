@@ -286,6 +286,22 @@ def test_app_token_asks_only_to_read_the_deployed_repository():
     assert [timeout for _, timeout in requests] == [30, 30]
 
 
+def test_app_token_accepts_dotted_tokens():
+    token = "ghs_12345_" + "a" * 30 + "." + "b-c" * 10
+    opener, _ = github([b'{"id": 7}', json.dumps({"token": token}).encode()])
+    assert deploy.app_token(CONFIG, opener=opener, sign=lambda key, data: b"s") == token
+
+
+def test_the_api_opener_refuses_redirects():
+    handlers = [
+        handler
+        for handler in deploy.open_api.__self__.handlers
+        if isinstance(handler, deploy.urllib.request.HTTPRedirectHandler)
+    ]
+    assert [type(handler) for handler in handlers] == [deploy.NoRedirect]
+    assert handlers[0].redirect_request("request", None, 302, "Found", {}, "http://x/") is None
+
+
 @pytest.mark.parametrize(
     ("answers", "message"),
     [
@@ -299,6 +315,10 @@ def test_app_token_asks_only_to_read_the_deployed_repository():
         ([b'{"id": 7}', b'{"token": 5}'], "no usable installation token"),
         ([b'{"id": 7}', b'{"token": "short"}'], "no usable installation token"),
         ([b'{"id": 7}', b'{"token": "ghs_aaaaaaaaaaaaaaaaaaaa\\nX"}'], "no usable"),
+        ([b"{}"], "no usable installation ID"),
+        ([b'{"id": "7"}'], "no usable installation ID"),
+        ([b'{"id": 0}'], "no usable installation ID"),
+        ([b'{"id": true}'], "no usable installation ID"),
     ],
 )
 def test_app_token_reports_failures(answers, message):

@@ -228,10 +228,20 @@ def sign_rs256(key: Path, data: bytes) -> bytes:
 Opener = Callable[..., object]
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the default handler resends the Authorization header to the target."""
+
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+open_api = urllib.request.build_opener(NoRedirect()).open
+
+
 def app_token(
     config: Config,
     *,
-    opener: Opener = urllib.request.urlopen,
+    opener: Opener = open_api,
     sign: Callable[[Path, bytes], bytes] = sign_rs256,
     clock: Callable[[], float] = time.time,
 ) -> str:
@@ -271,17 +281,20 @@ def app_token(
             raise DeployError(f"GitHub sent an unexpected answer for {method} {path}.")
         return answer
 
-    installation = send("GET", f"/repos/{config.repository}/installation")
+    installation = send("GET", f"/repos/{config.repository}/installation").get("id")
+    if not isinstance(installation, int) or isinstance(installation, bool) or installation < 1:
+        raise DeployError("GitHub sent no usable installation ID.")
     granted = send(
         "POST",
-        f"/app/installations/{int(str(installation.get('id')))}/access_tokens",
+        f"/app/installations/{installation}/access_tokens",
         {
             "repositories": [config.repository.split("/")[1]],
             "permissions": {"contents": "read"},
         },
     )
     token = granted.get("token")
-    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_]{20,255}", token):
+    # Tokens may hold dots and hyphens, as in GitHub's newer format, but never whitespace.
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{20,4096}", token):
         raise DeployError("GitHub sent no usable installation token.")
     return token
 

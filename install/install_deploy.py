@@ -75,6 +75,8 @@ ExecStart=/usr/bin/python3 -I {PROGRAM}
 TimeoutStartSec=infinity
 UMask=0077
 PrivateTmp=yes
+# A crash dump would hold the fetch token from the environment.
+LimitCORE=0
 LogNamespace={NAMESPACE}
 """
 
