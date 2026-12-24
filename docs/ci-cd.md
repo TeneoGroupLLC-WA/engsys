@@ -24,7 +24,7 @@ Human attention is scarce, so these rules spend it only where the risk is high.
 - **Deployment, promotion, and release** always need a person's approval. The deployment branch's rules and the release environment enforce it.
 - **Everything else** may be approved by an automated reviewer. It is trusted to identify risky changes and route them to a person, such as a change that weakens a gate or moves the trust boundary: runner routing, workflow triggers, permissions, secrets, or deployment access. No path rule needs to force those changes to a person.
 
-The VMs make this safe: while a pull request is under review, its code runs only on single-use runners, so a reviewer's mistake cannot reach a persistent runner. Only merged code does. The rules on this page therefore never rely on a person reviewing routine changes. They rely on mechanical controls: a pull request's code never runs on a persistent runner, gates fail when a threshold is lowered, and deployment needs a check that only an App can post.
+The VMs make this safe: while a pull request is under review, its code executes only on single-use runners, so a reviewer's mistake cannot make a persistent runner execute it. A persistent runner may still read and check that code as data, in the [data-only lane](#data-only-lane). Only merged code executes there. The rules on this page therefore never rely on a person reviewing routine changes. They rely on mechanical controls: a pull request's code never runs on a persistent runner, gates fail when a threshold is lowered, and deployment needs a check that only an App can post.
 
 ## Runners
 
