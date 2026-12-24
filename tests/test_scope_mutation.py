@@ -332,6 +332,7 @@ def test_planner_uses_read_only_git_diff_and_widens_for_all_test_inputs(monkeypa
             "--",
             "src/engsys",
             "install",
+            "ci",
         ),
         ("show", f"{base}:src/engsys/changed.py"),
         ("show", f"{head}:src/engsys/changed.py"),

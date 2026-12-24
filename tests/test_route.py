@@ -1,0 +1,354 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from ci import route
+
+SCRIPT = Path(__file__).resolve().parents[1] / "ci" / "route.py"
+HOST = json.dumps({"group": "host-group", "labels": "engsys-host"})
+VM = json.dumps({"group": "vm-group", "labels": "engsys-vm"})
+HOSTED = json.dumps("ubuntu-26.04")
+
+
+def settings(**changes: str | None) -> dict[str, str]:
+    values = {
+        "ENGSYS_ALLOWED_EVENTS": "pull_request, push, schedule, workflow_dispatch",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/7/merge",
+        "GITHUB_REF_PROTECTED": "false",
+        "ENGSYS_DEFAULT_BRANCH": "main",
+        "ENGSYS_REPOSITORY_VISIBILITY": "public",
+        "ENGSYS_OWNER_TYPE": "Organization",
+        "ENGSYS_RUNNER_LABEL": "engsys-host",
+        "ENGSYS_GITHUB_RUNNER_GROUP": "host-group",
+        "ENGSYS_VM_LABEL": "engsys-vm",
+        "ENGSYS_VM_RUNNER_GROUP": "vm-group",
+        "ENGSYS_HOSTED_LABEL": "ubuntu-26.04",
+        "ENGSYS_MUTATION_SHARDS_PER_JOB": "4",
+        "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB": "2",
+        "ENGSYS_MUTATION_MAX_JOBS": "3",
+        "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD": "150",
+    }
+    for key, value in changes.items():
+        if value is None:
+            values.pop(key, None)
+        else:
+            values[key] = value
+    return values
+
+
+def reviewed(**changes: str | None) -> dict[str, str]:
+    base = {
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REF_PROTECTED": "true",
+    }
+    base.update({key: value for key, value in changes.items() if value is not None})
+    result = settings(**base)
+    for key, value in changes.items():
+        if value is None:
+            result.pop(key, None)
+    return result
+
+
+def failure(values: dict[str, str]) -> str:
+    with pytest.raises(route.RouteError) as caught:
+        route.route(values)
+    return str(caught.value)
+
+
+def test_pull_request_runs_code_on_the_vm_pool() -> None:
+    assert route.route(settings()) == {
+        "data-runner": VM,
+        "code-runner": VM,
+        "vm-runner": VM,
+        "shards-per-job": "4",
+        "max-jobs": "3",
+        "min-mutants-per-shard": "150",
+    }
+
+
+def test_pull_request_target_reads_data_on_the_host_pool() -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS="pull_request_target",
+        GITHUB_EVENT_NAME="pull_request_target",
+        GITHUB_REF="refs/heads/main",
+        GITHUB_REF_PROTECTED="true",
+        ENGSYS_VM_LABEL=None,
+        ENGSYS_VM_RUNNER_GROUP=None,
+    )
+    assert route.route(values) == {
+        "data-runner": HOST,
+        "shards-per-job": "4",
+        "max-jobs": "3",
+        "min-mutants-per-shard": "150",
+    }
+
+
+@pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
+def test_reviewed_default_branch_runs_on_the_host_pool(event: str) -> None:
+    outputs = route.route(reviewed(GITHUB_EVENT_NAME=event))
+    assert outputs["data-runner"] == HOST
+    assert outputs["code-runner"] == HOST
+    assert outputs["vm-runner"] == VM
+
+
+def test_reviewed_run_without_a_vm_pool_has_no_vm_runner() -> None:
+    outputs = route.route(reviewed(ENGSYS_VM_LABEL=None, ENGSYS_VM_RUNNER_GROUP=None))
+    assert "vm-runner" not in outputs
+    assert outputs["code-runner"] == HOST
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("ENGSYS_VM_LABEL", None), ("ENGSYS_VM_RUNNER_GROUP", None)],
+)
+def test_reviewed_run_with_half_a_vm_pool_fails(key: str, value: None) -> None:
+    assert "ENGSYS_VM" in failure(reviewed(**{key: value}))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"GITHUB_REF": "refs/heads/feature"},
+        {"GITHUB_REF_PROTECTED": "false"},
+        {"GITHUB_REF_PROTECTED": None},
+        {"GITHUB_REF": "refs/heads/main/x"},
+    ],
+)
+def test_unreviewed_refs_run_on_the_vm_pool(changes: dict[str, str | None]) -> None:
+    values = reviewed()
+    for key, value in changes.items():
+        if value is None:
+            values.pop(key)
+        else:
+            values[key] = value
+    outputs = route.route(values)
+    assert outputs["code-runner"] == VM
+    assert outputs["data-runner"] == VM
+
+
+def test_pull_request_on_the_default_branch_ref_is_not_reviewed() -> None:
+    values = settings(GITHUB_REF="refs/heads/main", GITHUB_REF_PROTECTED="true")
+    assert route.route(values)["code-runner"] == VM
+
+
+@pytest.mark.parametrize("name", ["ENGSYS_FALLBACK", "ENGSYS_FALLBACK_FORCE"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        settings(),
+        reviewed(),
+        settings(
+            ENGSYS_ALLOWED_EVENTS="pull_request_target",
+            GITHUB_EVENT_NAME="pull_request_target",
+        ),
+    ],
+)
+def test_public_fallback_routes_everything_to_github_hosted(
+    name: str, values: dict[str, str]
+) -> None:
+    outputs = route.route({**values, name: "true"})
+    assert outputs["data-runner"] == HOSTED
+    assert outputs["code-runner"] == HOSTED
+    assert outputs["vm-runner"] == HOSTED
+    assert outputs["shards-per-job"] == "2"
+
+
+@pytest.mark.parametrize("visibility", ["private", "internal"])
+def test_private_repositories_have_no_fallback(visibility: str) -> None:
+    values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_FALLBACK="true")
+    outputs = route.route(values)
+    assert outputs["code-runner"] == VM
+    assert outputs["shards-per-job"] == "4"
+    assert route.route(reviewed(ENGSYS_REPOSITORY_VISIBILITY=visibility))["code-runner"] == HOST
+
+
+def test_user_owned_repositories_use_github_hosted() -> None:
+    values = settings(
+        ENGSYS_OWNER_TYPE="User",
+        ENGSYS_REPOSITORY_VISIBILITY="private",
+        ENGSYS_VM_LABEL=None,
+        ENGSYS_RUNNER_LABEL=None,
+    )
+    outputs = route.route(values)
+    assert outputs["code-runner"] == HOSTED
+    assert outputs["shards-per-job"] == "2"
+
+
+@pytest.mark.parametrize("value", ["", None])
+def test_absent_fallback_means_no_fallback(value: str | None) -> None:
+    values = settings(ENGSYS_FALLBACK=value, ENGSYS_FALLBACK_FORCE=value)
+    assert route.route(values)["code-runner"] == VM
+
+
+@pytest.mark.parametrize("name", ["ENGSYS_FALLBACK", "ENGSYS_FALLBACK_FORCE"])
+@pytest.mark.parametrize("value", ["false", "TRUE", "1", " true"])
+def test_other_fallback_values_fail(name: str, value: str) -> None:
+    assert failure(settings(**{name: value})) == f"{name} must be absent or true."
+
+
+def test_fallback_values_are_checked_in_private_repositories() -> None:
+    values = settings(ENGSYS_REPOSITORY_VISIBILITY="private", ENGSYS_FALLBACK="yes")
+    assert "ENGSYS_FALLBACK" in failure(values)
+
+
+@pytest.mark.parametrize("event", ["", "pull_request_target", "issue_comment"])
+def test_events_outside_the_workflow_fail(event: str) -> None:
+    message = failure(settings(GITHUB_EVENT_NAME=event))
+    assert message == f"Event {event or '(none)'} is not allowed for this workflow."
+
+
+@pytest.mark.parametrize("events", ["", " , ", "push,Push", "push;schedule"])
+def test_allowed_events_must_be_listed(events: str) -> None:
+    message = failure(settings(ENGSYS_ALLOWED_EVENTS=events))
+    assert message == "ENGSYS_ALLOWED_EVENTS must list the workflow's events."
+
+
+def test_missing_allowed_events_fail() -> None:
+    assert "ENGSYS_ALLOWED_EVENTS" in failure(settings(ENGSYS_ALLOWED_EVENTS=None))
+
+
+@pytest.mark.parametrize("visibility", ["", "Public", "secret"])
+def test_visibility_must_be_known(visibility: str) -> None:
+    message = failure(settings(ENGSYS_REPOSITORY_VISIBILITY=visibility))
+    assert message == "Missing or invalid ENGSYS_REPOSITORY_VISIBILITY."
+
+
+@pytest.mark.parametrize("owner", ["", "organization", "Bot"])
+def test_owner_type_must_be_known(owner: str) -> None:
+    assert failure(settings(ENGSYS_OWNER_TYPE=owner)) == "Missing or invalid ENGSYS_OWNER_TYPE."
+
+
+@pytest.mark.parametrize("branch", ["", "-main", "main branch", "b" * 256])
+def test_default_branch_must_be_valid(branch: str) -> None:
+    message = failure(settings(ENGSYS_DEFAULT_BRANCH=branch))
+    assert message == "Missing or invalid ENGSYS_DEFAULT_BRANCH."
+
+
+def test_long_default_branch_names_are_accepted() -> None:
+    branch = "b" * 255
+    values = reviewed(ENGSYS_DEFAULT_BRANCH=branch, GITHUB_REF=f"refs/heads/{branch}")
+    assert route.route(values)["code-runner"] == HOST
+    assert route.route(reviewed(ENGSYS_DEFAULT_BRANCH="rel/2.0_x-y"))["code-runner"] == VM
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("ENGSYS_VM_LABEL", ""),
+        ("ENGSYS_VM_LABEL", "-vm"),
+        ("ENGSYS_VM_LABEL", "vm label"),
+        ("ENGSYS_VM_LABEL", "v" * 101),
+        ("ENGSYS_VM_RUNNER_GROUP", ""),
+        ("ENGSYS_VM_RUNNER_GROUP", "group.name"),
+        ("ENGSYS_VM_RUNNER_GROUP", "g" * 64),
+    ],
+)
+def test_vm_settings_are_validated(key: str, value: str) -> None:
+    assert failure(settings(**{key: value})) == f"Missing or invalid {key}."
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("ENGSYS_RUNNER_LABEL", ""),
+        ("ENGSYS_RUNNER_LABEL", "_host"),
+        ("ENGSYS_GITHUB_RUNNER_GROUP", ""),
+        ("ENGSYS_GITHUB_RUNNER_GROUP", "-group"),
+    ],
+)
+def test_host_settings_are_validated(key: str, value: str) -> None:
+    assert failure(reviewed(**{key: value})) == f"Missing or invalid {key}."
+
+
+def test_longest_names_are_accepted() -> None:
+    label = "v" * 100
+    group = "g" * 63
+    outputs = route.route(settings(ENGSYS_VM_LABEL=label, ENGSYS_VM_RUNNER_GROUP=group))
+    assert json.loads(outputs["code-runner"]) == {"group": group, "labels": label}
+    assert route.route(settings(ENGSYS_VM_LABEL="a.b_c-1"))["code-runner"] == json.dumps(
+        {"group": "vm-group", "labels": "a.b_c-1"}
+    )
+
+
+@pytest.mark.parametrize("label", ["", "ubuntu-latest", "ubuntu latest", "x" * 101])
+def test_hosted_label_must_be_exact(label: str) -> None:
+    message = failure(settings(ENGSYS_FALLBACK="true", ENGSYS_HOSTED_LABEL=label))
+    assert message == "ENGSYS_HOSTED_LABEL must name an exact GitHub-hosted image."
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ENGSYS_MUTATION_SHARDS_PER_JOB",
+        "ENGSYS_MUTATION_MAX_JOBS",
+        "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD",
+    ],
+)
+@pytest.mark.parametrize("value", ["", "0", "-1", "01", "1.5", "1234567", None])
+def test_mutation_settings_must_be_positive(name: str, value: str | None) -> None:
+    assert failure(settings(**{name: value})) == f"{name} must be a positive whole number."
+
+
+@pytest.mark.parametrize("value", ["0", ""])
+def test_hosted_shards_are_validated_during_fallback(value: str) -> None:
+    values = settings(ENGSYS_FALLBACK="true", ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB=value)
+    assert "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB" in failure(values)
+
+
+def test_hosted_shards_are_not_needed_without_fallback() -> None:
+    values = settings(ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB=None, ENGSYS_HOSTED_LABEL=None)
+    assert route.route(values)["shards-per-job"] == "4"
+
+
+def test_max_jobs_stays_within_the_matrix_limit() -> None:
+    assert route.route(settings(ENGSYS_MUTATION_MAX_JOBS="256"))["max-jobs"] == "256"
+    message = failure(settings(ENGSYS_MUTATION_MAX_JOBS="257"))
+    assert message == "ENGSYS_MUTATION_MAX_JOBS must be at most 256."
+
+
+def test_large_counts_are_accepted() -> None:
+    outputs = route.route(settings(ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD="999999"))
+    assert outputs["min-mutants-per-shard"] == "999999"
+
+
+def test_main_prints_outputs(capsys: pytest.CaptureFixture[str]) -> None:
+    assert route.main(settings()) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f"data-runner={VM}"
+    assert lines[-1] == "min-mutants-per-shard=150"
+    assert len(lines) == 6
+
+
+def test_main_reports_failure(capsys: pytest.CaptureFixture[str]) -> None:
+    assert route.main(settings(ENGSYS_OWNER_TYPE="")) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Routing failed: Missing or invalid ENGSYS_OWNER_TYPE.\n"
+
+
+def test_main_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        monkeypatch.delenv(key)
+    for key, value in settings().items():
+        monkeypatch.setenv(key, value)
+    assert route.main() == 0
+
+
+def test_script_runs_isolated_without_the_project() -> None:
+    result = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT)],
+        env=settings(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[1] == f"code-runner={VM}"

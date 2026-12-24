@@ -10,7 +10,7 @@ from pathlib import Path
 from .evidence import EvidenceError
 from .workspace import git
 
-SOURCE_DIRS = (Path("src/engsys"), Path("install"))
+SOURCE_DIRS = (Path("src/engsys"), Path("install"), Path("ci"))
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 Symbols = dict[tuple[str, str], str]
 
