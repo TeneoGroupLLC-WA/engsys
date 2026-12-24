@@ -84,7 +84,7 @@ The guard is one job at the start of every workflow that has lane jobs. Its name
 
 Runner groups enforce the routing on GitHub's side, apart from the guard:
 
-- The host pool's group lists each allowed workflow exactly, as `organization/repository/.github/workflows/file.yml@refs/heads/<default branch>`, with no patterns. A `pull_request` workflow runs from a merge ref, so it never matches. A pull request that edits its own `runs-on` cannot get a persistent runner to execute its code.
+- The host pool's group for public repositories lists each allowed workflow exactly, as `organization/repository/.github/workflows/file.yml@refs/heads/<default branch>`, with no patterns. A `pull_request` workflow runs from a merge ref, so it never matches. A pull request that edits its own `runs-on` cannot get a persistent runner to execute its code.
 - Host-pool workflows are never reusable. Each host-pool job also fails at once unless `github.event_name` is one its workflow allows, so a call from another workflow cannot use it.
 - The VM pool's group lists its enrolled repositories and allows all of their workflows, because pull request runs use merge refs that a workflow restriction would not match. Release jobs never use it.
 
