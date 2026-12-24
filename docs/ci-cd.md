@@ -4,15 +4,15 @@ Status: proposed. This page sets the rules every repository that engsys serves f
 
 ## The rule
 
-**Code from a pull request never executes on a persistent runner.**
+**In a public repository, code from a pull request never executes on a persistent runner.**
 
-Anyone can open a pull request, and its code may be malicious. A job executes a pull request's code when it runs the pull request's tests, scripts, or build, installs its project, or runs a tool that loads code its configuration names, such as a type checker's plugins. Installing a package counts too: a package can run code when it is built or installed, and a pull request chooses its own dependencies. Those jobs run on a single-use runner, destroyed after the job.
+Anyone can open a pull request to a public repository, and its code may be malicious. In a private or internal repository only its writers can, and they are trusted, so a private repository uses no VMs: all its jobs run on the host pool. A job executes a pull request's code when it runs the pull request's tests, scripts, or build, installs its project, or runs a tool that loads code its configuration names, such as a type checker's plugins. Installing a package counts too: a package can run code when it is built or installed, and a pull request chooses its own dependencies. Those jobs run on a single-use runner, destroyed after the job.
 
 Prevetted packages are the exception. A persistent runner may install a package only if it is pinned by hash in the default branch's lockfile, which a code owner reviewed. Reading a pull request's lockfile as data, for example to audit its dependencies, installs nothing and is allowed.
 
 Two kinds of job may use the persistent runners, which are faster and cheaper. A repository may choose stricter placement, such as keeping its code jobs on the VM pool on its default branch, and records that in its own document:
 
-- **Jobs that run reviewed code.** Code on the protected default branch, where every merge needs a person's approval. This holds for public repositories too. A repository whose merges an automated reviewer may approve runs its default-branch code on single-use runners, as it would a pull request's.
+- **Jobs that run merged code.** Code on the protected default branch, merged through a pull request, whoever approved the merge. It is no longer a pull request's code.
 - **Jobs that read a pull request's files as data,** in the [data-only lane](#data-only-lane), from a workflow and tools that the pull request cannot change.
 
 A pull request controls its own workflow file. A job in a `pull_request` workflow can therefore run anything, whatever the default branch's version of that job does. That is why the data-only lane uses workflows the pull request cannot edit.
@@ -31,8 +31,8 @@ Routine iterative work may be approved by an automated reviewer that escalates r
 | Runner | Lifetime | Use |
 | --- | --- | --- |
 | GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, and a public repository's jobs during a [fallback](#fallback). |
-| VM pool | One job, then destroyed | Jobs that execute a pull request's code, and jobs that need root, a container engine, or netlink, which the host sandbox blocks. |
-| Host pool | Persistent | The data-only lane, and jobs on the protected default branch. |
+| VM pool | One job, then destroyed | A public repository's jobs that execute a pull request's code, and its jobs that need root, a container engine, or netlink, which the host sandbox blocks. |
+| Host pool | Persistent | The data-only lane, jobs on the protected default branch, and every job of a private repository. A private repository's job that needs root is a recorded exception. |
 
 How many runners or VMs a host offers depends on its hardware and is set in its configuration. This guidance assumes no size, and neither may a repository's workflows. Each job takes one runner, and on the VM pool one VM boot. When jobs outnumber free runners, they queue. Size each host when planning its deployment, from the pipelines it serves and its measured memory use.
 
@@ -59,6 +59,7 @@ A guard job runs first, on a GitHub-hosted runner, and picks the runner for each
 | The job needs Windows or macOS | GitHub-hosted |
 | A public repository while a fallback is active | GitHub-hosted |
 | A repository outside an organization | GitHub-hosted |
+| A private or internal repository | Host pool |
 | A data-only job on a pull request | Host pool |
 | Any other job on a pull request, from the same repository or a fork | VM pool |
 | The job needs root, a container engine, or netlink | VM pool |
@@ -77,7 +78,7 @@ The guard is one job at the start of every workflow that has lane jobs. Its name
   | --- | --- | --- |
   | `data-runner` | `{"group": "<group>", "labels": "<label>"}` for a self-hosted pool, or `"<image>"` for GitHub-hosted | Always |
   | `code-runner` | The same form, for the code lane | Except on `pull_request_target` |
-  | `vm-runner` | The VM pool, or GitHub-hosted during a fallback, for jobs that need root, a container engine, or netlink | Except on `pull_request_target`, and on a reviewed run of a repository that uses no VM pool |
+  | `vm-runner` | The VM pool, or GitHub-hosted during a fallback, for jobs that need root, a container engine, or netlink | Except on `pull_request_target`, on a reviewed run of a repository that uses no VM pool, and in a private repository |
   | `pull-request-source` | `same-repository` or `fork`, from the head and base repositories. A missing head repository, as from a deleted fork, counts as a fork | On pull request events |
   | `shards-per-job` | Mutation shards per job on the chosen code-lane runner | Always |
   | `max-jobs`, `min-mutants-per-shard` | The other mutation settings, validated | Always |
@@ -253,7 +254,7 @@ Each repository sets these up itself, and its CI/CD document records them. Organ
 | --- | --- |
 | Actions variables | `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` for the host pool; `ENGSYS_VM_LABEL` and `ENGSYS_VM_RUNNER_GROUP` for the VM pool; `ENGSYS_HOSTED_LABEL`, an exact GitHub-hosted image; the mutation variables. `ENGSYS_FALLBACK` belongs to the monitor and `ENGSYS_FALLBACK_FORCE` to operators. |
 | Runner groups | The host pool's group: selected repositories, each allowed workflow listed exactly. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
-| VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings. |
+| VM pool enrollment | For a public repository, the host operator adds it, as `organization/name`, to the VM pool's settings. Private repositories are not enrolled. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
 | Rulesets | The default branch requires a pull request, an approval, `Data-only gate`, and the code lane's gate. The approval may come from an automated reviewer for routine work. A person approves the high-risk changes that [Human oversight](#human-oversight) lists: by required code owner review on those paths, or by a rule the repository records, such as a gate that fails on those changes until a maintainer merges them by bypass. A check fails when a pull request lowers a coverage, mutation, or other quality threshold. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists. All block force pushes and deletion. |
 | Code owners | `CODEOWNERS` covers `.github/`, every CI script, the tool and test settings the checks read (such as `pyproject.toml` and `conftest.py`), the code that computes coverage and mutation results, and the promotion and deployment code. |
