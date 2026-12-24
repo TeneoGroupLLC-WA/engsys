@@ -123,10 +123,10 @@ Each mutation job runs its share of the shards in parallel. An always-evaluated 
 
 Public repositories fall back to GitHub-hosted runners when the self-hosted runners are down. Self-hosted runners are faster, and GitHub-hosted runners keep work moving meanwhile. Private repositories have no fallback: their jobs wait.
 
-1. A monitor on a machine independent of the runner host reads the pools' metrics, which the [operations guide](operations.md) defines, and the GitHub API. It decides that a pool is down by the conditions below.
-2. When a pool is down, the monitor sets a fallback variable in each public enrolled repository. The guard routes every new code-lane and data-only run to GitHub-hosted runners. Job and check names stay the same, so required checks need no change.
+1. A monitor runs on the monitoring host, the machine that already scrapes the pools' metrics, which is separate from the runners. If the runners and the monitoring host share hardware, that hardware's failure stops both, so keep them apart. The monitor reads the metrics that the [operations guide](operations.md) defines, and the GitHub API, and decides that a pool is down by the conditions below.
+2. When a pool is down, the monitor sets the Actions variable `ENGSYS_FALLBACK` to `true` in each public enrolled repository. That variable is the only signal. The guard routes every new code-lane and data-only run to GitHub-hosted runners. Job and check names stay the same, so required checks need no change.
 3. At the same moment, the monitor cancels the runs waiting for a self-hosted runner and starts them again.
-4. When the runners have been healthy for a configured time, the monitor clears the variable. Running jobs finish where they are.
+4. When the pools have been healthy for a configured time, the monitor deletes `ENGSYS_FALLBACK`. Without it, the guard routes to the self-hosted runners again. Running jobs finish where they are.
 
 ### When a pool is down
 
@@ -142,7 +142,7 @@ Each threshold is a monitor setting. The defaults are starting points; calibrate
 
 A busy pool is not down. Jobs that queue because every runner is working wait for one; fallback is for failure, not overflow. The pool is healthy again when no condition has held for `RECOVER_SEC` (default 900).
 
-The monitor's App may write Actions variables, cancel and rerun workflows, and read the organization's self-hosted runners, and nothing more. Every job must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
+The monitor's App may write Actions variables, cancel and rerun workflows, and read the organization's self-hosted runners, and nothing more. Its key stays on the monitoring host, readable only by the monitor's account. Every job must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
 
 ## Promotion and deployment
 
@@ -167,7 +167,7 @@ Each repository sets these up itself, and its CI/CD document records them.
 
 | Item | Setting |
 | --- | --- |
-| Actions variables | `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` for the host pool; `ENGSYS_VM_LABEL` and `ENGSYS_VM_RUNNER_GROUP` for the VM pool; `ENGSYS_HOSTED_LABEL`, an exact GitHub-hosted image such as `ubuntu-26.04`; the mutation variables above. `ENGSYS_FALLBACK` is set only by the monitor. |
+| Actions variables | `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` for the host pool; `ENGSYS_VM_LABEL` and `ENGSYS_VM_RUNNER_GROUP` for the VM pool; `ENGSYS_HOSTED_LABEL`, an exact GitHub-hosted image such as `ubuntu-26.04`; the mutation variables above. `ENGSYS_FALLBACK` is set and deleted only by the monitor; no one sets it by hand except to force a fallback. |
 | Runner groups | The VM pool's group: public repositories allowed, selected enrolled repositories, all workflows. The host pool's group: selected repositories, workflows restricted to the default branch's files. |
 | VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
