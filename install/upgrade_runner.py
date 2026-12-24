@@ -37,6 +37,7 @@ from .install_runner import (
     check_root,
     check_storage,
     directory,
+    firewall_table,
     packages,
     plan,
     publish_egress,
@@ -90,7 +91,7 @@ def listener(values: dict[str, str]) -> Listener:
     spec = host_settings(values)
     key = "ENGSYS_RUNNER_DRAIN_SEC"
     drain = int(setting({key: values.get(key, DRAIN_SEC)}, key, r"[1-9][0-9]{0,5}"))
-    exporter = values.get("ENGSYS_METRICS_TEXTFILE_DIR", "")
+    exporter = values.get("ENGSYS_METRICS_TEXTFILE_DIR")
     return Listener(
         spec, CONTROL / spec.registration_key, drain, Path(exporter) if exporter else None
     )
@@ -108,8 +109,9 @@ def release() -> dict[str, str]:
 
 def record(data: Path) -> dict[str, object]:
     """What the last upgrade installed, or nothing for a listener installed before records."""
+    text = installed_text(data / RECORD)
     try:
-        saved = json.loads(installed_text(data / RECORD) or "{}")
+        saved = json.loads(text) if text else {}
     except ValueError:
         return {}
     return saved if isinstance(saved, dict) else {}
@@ -151,8 +153,7 @@ def placed(item: Listener) -> dict[Path, tuple[str, str, str]]:
 def egress(item: Listener) -> str:
     spec = item.spec
     user = account(spec)
-    table = runtime_manifest(spec, user.pw_uid, user.pw_gid).table
-    return firewall.policy(table, user.pw_uid, spec.dns, spec.denied_networks)
+    return firewall.policy(firewall_table(spec), user.pw_uid, spec.dns, spec.denied_networks)
 
 
 def loopback_files(item: Listener) -> dict[Path, str]:
@@ -180,21 +181,25 @@ def changes(item: Listener) -> list[str]:
 def check(item: Listener) -> None:
     """Refuse a listener the deploy service cannot upgrade, before anything changes."""
     spec, data = item.spec, item.data
+    unregistered = InstallError(
+        f"{item.service} is not registered. Prepare and register it by hand: the deploy "
+        "service upgrades registered listeners only."
+    )
     check_storage(spec, data)
-    check_root(data, must_exist=True)
-    check_root(spec.home, must_exist=True)
+    try:
+        check_root(data, must_exist=True)
+        check_root(spec.home, must_exist=True)
+    except FileNotFoundError as error:
+        raise unregistered from error
     if "registered" not in command("ls", "-1A", str(data), sudo=True, capture=True).split():
-        raise InstallError(
-            f"{item.service} is not registered. Prepare and register it by hand: the deploy "
-            "service upgrades registered listeners only."
-        )
+        raise unregistered
     try:
         prepared = json.loads(read_plan(data))
-    except ValueError:
-        prepared = None
+        if not isinstance(prepared, dict):
+            raise ValueError("not an object")
+    except ValueError as error:
+        raise InstallError(f"The prepared settings of {item.service} are unreadable.") from error
     requested = json.loads(plan(spec))
-    if not isinstance(prepared, dict):
-        raise InstallError(f"The prepared settings of {item.service} are unreadable.")
     fixed = [key for key in FIXED if prepared.get(key) != requested.get(key)]
     if fixed:
         raise InstallError(
@@ -217,7 +222,7 @@ def active(service: str) -> bool:
 def busy(service: str) -> bool:
     """Whether the listener runs a job: a job runs under a worker process in its cgroup."""
     group = command("systemctl", "show", "-p", "ControlGroup", "--value", service, capture=True)
-    group = group.strip().lstrip("/")
+    group = group.strip().removeprefix("/")
     if not group:
         return False
     for procs in sorted((CGROUP / group).rglob("cgroup.procs")):
@@ -381,10 +386,11 @@ def apply(
         print(f"Runner listener {item.service}: {', '.join(pending[item.service]) or 'current'}.")
     if install_job_slots.pending():
         print("Host job admission: refresh.")
+        # Admission refuses any listener that is not inactive, a failed one included.
         others = [
             spec.unit
             for spec in install_job_slots.installed_runners().values()
-            if spec.unit not in services and active(spec.unit)
+            if spec.unit not in services and state(spec.unit) != "inactive"
         ]
         if others:
             raise InstallError(
