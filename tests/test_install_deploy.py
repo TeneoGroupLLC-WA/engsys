@@ -11,8 +11,9 @@ from install import deploy, deploy_apply, install_deploy
 
 ROOT = Path(install_deploy.__file__).resolve().parent.parent
 VALUES = {
-    "ENGSYS_DEPLOY_REPOSITORY": "git@github.com:example-org/engsys.git",
-    "ENGSYS_DEPLOY_KEY_FILE": "/etc/engsys/deploy/github-deploy-key",
+    "ENGSYS_DEPLOY_REPOSITORY": "example-org/engsys",
+    "ENGSYS_DEPLOY_APP_ID": "12345",
+    "ENGSYS_DEPLOY_APP_KEY_FILE": "/etc/engsys/deploy/github-app.pem",
     "ENGSYS_DEPLOY_INTERVAL_MIN": "7",
 }
 
@@ -39,6 +40,7 @@ def test_units_run_the_installed_deployer_on_a_timer():
         "TimeoutStartSec=infinity",
         "UMask=0077",
         "PrivateTmp=yes",
+        "LimitCORE=0",
         "LogNamespace=engsys-deploy",
         "After=network-online.target",
     ):
@@ -64,7 +66,7 @@ def test_check_key_uses_the_deploy_run_rule(monkeypatch):
 @pytest.mark.parametrize(
     ("error", "message"),
     [
-        (FileNotFoundError(), "Put the read-only deploy key"),
+        (FileNotFoundError(), "Put the read-only GitHub App"),
         (deploy.DeployError("must be root's"), "must be root's"),
     ],
 )
@@ -122,9 +124,8 @@ def test_install_checks_then_publishes_and_enables_the_timer(host):
     assert ("check_root", deploy.SETTINGS_DIR.parent) in host.calls
     assert ("check_root", deploy.SETTINGS_DIR) in host.calls
     assert ("check_root", Path("/var/lib/node_exporter/textfile")) in host.calls
-    assert ("check_key", Path("/etc/engsys/deploy/github-deploy-key")) in host.calls
+    assert ("check_key", Path("/etc/engsys/deploy/github-app.pem")) in host.calls
     assert host.published[install_deploy.PROGRAM] == install_deploy.zipapp(ROOT)
-    assert host.published[deploy.KNOWN_HOSTS] == (deploy.GITHUB_HOST_KEY + "\n").encode()
     timer = host.published[install_deploy.SYSTEMD / install_deploy.TIMER].decode()
     assert timer == install_deploy.timer_unit(7)
     service = host.published[install_deploy.SYSTEMD / install_deploy.SERVICE].decode()

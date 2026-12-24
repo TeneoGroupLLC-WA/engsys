@@ -1,7 +1,7 @@
 """Deploy the engsys host services from the protected deployment branch.
 
-A root systemd timer runs this file. It fetches the deployment branch with a read-only deploy
-key and checks the new tip:
+A root systemd timer runs this file. It fetches the deployment branch over HTTPS with a
+short-lived token from a read-only GitHub App and checks the new tip:
 
 - it descends from the last deployed commit, so a deploy never rolls back;
 - its tree equals the tree of the source-branch commit it merged.
@@ -14,8 +14,10 @@ settings change. The same commit is applied again when the settings change.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -26,6 +28,8 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -37,14 +41,13 @@ from engsys.evidence import EvidenceError
 
 SETTINGS_DIR = Path("/etc/engsys/deploy")
 SETTINGS = SETTINGS_DIR / "deploy.env"
-KNOWN_HOSTS = SETTINGS_DIR / "known_hosts"
 # Each present file enables one component. The release's apply step reads them.
 COMPONENTS = ("pressure.env", "vm.env")
 STATE_DIR = Path("/var/lib/engsys-deploy")
 REPOSITORY = STATE_DIR / "repository.git"
 RELEASES = STATE_DIR / "releases"
 STATE = STATE_DIR / "state.json"
-# The deploy key lives here, where only root can write and the service can see it.
+# The App's key lives here, where only root can write and the service can see it.
 KEY_ROOT = "/etc"
 # `--retry` leaves this request and starts the service, so the retry runs under systemd.
 RETRY = STATE_DIR / "retry"
@@ -58,11 +61,11 @@ FETCH_TIMEOUT_SEC = 300
 # Archive exactly the committed files: ignore attributes in the tree that would change, drop
 # or convert files after the tree check.
 ATTRIBUTES = "* -export-subst -export-ignore -text -eol -ident -filter -working-tree-encoding\n"
-# GitHub's published SSH host key. https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
-GITHUB_HOST_KEY = (
-    "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
-)
-URL = re.compile(r"git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git")
+API = "https://api.github.com"
+API_TIMEOUT_SEC = 30
+OPENSSL = "/usr/bin/openssl"
+NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+APP_ID = re.compile(r"[1-9][0-9]{0,11}")
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
 PATH = re.compile(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -76,7 +79,8 @@ class DeployError(Exception):
 
 @dataclass(frozen=True)
 class Config:
-    url: str
+    repository: str
+    app_id: str
     key_file: Path
     source: str
     target: str
@@ -85,14 +89,16 @@ class Config:
 
 
 def parse(values: dict[str, str]) -> Config:
-    """Validate the deploy settings. Values reach a shell only through GIT_SSH_COMMAND, so the
-    patterns allow no spaces or shell syntax."""
-    url = values.get("ENGSYS_DEPLOY_REPOSITORY", "")
-    if not URL.fullmatch(url):
-        raise DeployError("Set ENGSYS_DEPLOY_REPOSITORY to git@github.com:OWNER/REPOSITORY.git.")
-    key = values.get("ENGSYS_DEPLOY_KEY_FILE", "")
+    """Validate the deploy settings."""
+    repository = values.get("ENGSYS_DEPLOY_REPOSITORY", "")
+    if not NAME.fullmatch(repository) or ".." in repository.split("/"):
+        raise DeployError("Set ENGSYS_DEPLOY_REPOSITORY to OWNER/REPOSITORY.")
+    app_id = values.get("ENGSYS_DEPLOY_APP_ID", "")
+    if not APP_ID.fullmatch(app_id):
+        raise DeployError("Set ENGSYS_DEPLOY_APP_ID to the read-only GitHub App's ID.")
+    key = values.get("ENGSYS_DEPLOY_APP_KEY_FILE", "")
     if not PATH.fullmatch(key) or ".." in key.split("/") or not key.startswith(f"{KEY_ROOT}/"):
-        raise DeployError("Set ENGSYS_DEPLOY_KEY_FILE to an absolute path under /etc.")
+        raise DeployError("Set ENGSYS_DEPLOY_APP_KEY_FILE to an absolute path under /etc.")
     source = values.get("ENGSYS_DEPLOY_SOURCE_BRANCH", "main")
     target = values.get("ENGSYS_DEPLOY_TARGET_BRANCH", "prod")
     if not BRANCH.fullmatch(source) or not BRANCH.fullmatch(target) or source == target:
@@ -106,7 +112,7 @@ def parse(values: dict[str, str]) -> Config:
     if exporter and not PATH.fullmatch(exporter):
         raise DeployError("Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path.")
     textfile = Path(exporter) if exporter else None
-    return Config(url, Path(key), source, target, int(interval), textfile)
+    return Config(repository, app_id, Path(key), source, target, int(interval), textfile)
 
 
 def check_private(key: Path) -> None:
@@ -127,7 +133,7 @@ def check_private(key: Path) -> None:
         )
     ):
         raise DeployError(
-            f"The deploy key must be root's, mode 0600, under folders only root can change: {key}."
+            f"The App key must be root's, mode 0600, under folders only root can change: {key}."
         )
 
 
@@ -198,17 +204,113 @@ def snapshot(folder: Path, target: Path) -> str:
     return hashlib.sha256(json.dumps(present, sort_keys=True).encode()).hexdigest()
 
 
+def encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def sign_rs256(key: Path, data: bytes) -> bytes:
+    """Sign with the App's RSA key. The standard library has no RSA, so use openssl."""
+    try:
+        result = subprocess.run(  # nosec B603
+            (OPENSSL, "dgst", "-sha256", "-sign", str(key)),
+            input=data,
+            capture_output=True,
+            timeout=API_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise DeployError(f"The App key could not sign a token: {error}") from error
+    if result.returncode or not result.stdout:
+        raise DeployError("The App key could not sign a token.")
+    return result.stdout
+
+
+Opener = Callable[..., object]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the default handler resends the Authorization header to the target."""
+
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+open_api = urllib.request.build_opener(NoRedirect()).open
+
+
+def app_token(
+    config: Config,
+    *,
+    opener: Opener = open_api,
+    sign: Callable[[Path, bytes], bytes] = sign_rs256,
+    clock: Callable[[], float] = time.time,
+) -> str:
+    """Get an installation token that can only read the deployed repository. It expires
+    within an hour and is never written to disk."""
+    now = int(clock())
+    header = encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    claims = {"iat": now - 60, "exp": now + 540, "iss": config.app_id}
+    body = encode(json.dumps(claims, separators=(",", ":")).encode())
+    signed = f"{header}.{body}".encode("ascii")
+    jwt = f"{header}.{body}.{encode(sign(config.key_file, signed))}"
+
+    def send(method: str, path: str, payload: object = None) -> dict[str, object]:
+        data = None if payload is None else json.dumps(payload).encode()
+        request = urllib.request.Request(  # noqa: S310 - fixed HTTPS API origin
+            API + path,
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {jwt}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "engsys-deploy",
+                **({"Content-Type": "application/json"} if data is not None else {}),
+            },
+        )
+        try:
+            with opener(request, timeout=API_TIMEOUT_SEC) as response:  # type: ignore[attr-defined]
+                answer = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            raise DeployError(f"GitHub returned {error.code} for {method} {path}.") from error
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            raise DeployError(
+                f"GitHub could not be reached for {method} {path}: {error}"
+            ) from error
+        if not isinstance(answer, dict):
+            raise DeployError(f"GitHub sent an unexpected answer for {method} {path}.")
+        return answer
+
+    installation = send("GET", f"/repos/{config.repository}/installation").get("id")
+    if not isinstance(installation, int) or isinstance(installation, bool) or installation < 1:
+        raise DeployError("GitHub sent no usable installation ID.")
+    granted = send(
+        "POST",
+        f"/app/installations/{installation}/access_tokens",
+        {
+            "repositories": [config.repository.split("/")[1]],
+            "permissions": {"contents": "read"},
+        },
+    )
+    token = granted.get("token")
+    # Tokens may hold dots and hyphens, as in GitHub's newer format, but never whitespace.
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{20,4096}", token):
+        raise DeployError("GitHub sent no usable installation token.")
+    return token
+
+
 class Git:
-    def __init__(self, config: Config, repository: Path = REPOSITORY) -> None:
+    def __init__(
+        self,
+        config: Config,
+        repository: Path = REPOSITORY,
+        credential: Callable[[], str] | None = None,
+    ) -> None:
         self.config = config
         self.repository = repository
+        self.credential = credential
 
     def environment(self) -> dict[str, str]:
-        ssh = (
-            f"ssh -F /dev/null -i {self.config.key_file} -o IdentitiesOnly=yes "
-            f"-o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes "
-            f"-o UserKnownHostsFile={KNOWN_HOSTS} -o GlobalKnownHostsFile=none"
-        )
         return {
             "PATH": "/usr/bin:/bin",
             "HOME": str(self.repository.parent),
@@ -216,15 +318,14 @@ class Git:
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_SSH_COMMAND": ssh,
         }
 
-    def run(self, *args: str, timeout: float = 60) -> bytes:
+    def run(self, *args: str, timeout: float = 60, extra: dict[str, str] | None = None) -> bytes:
         return subprocess.run(
             ("git", f"--git-dir={self.repository}", *args),
             check=True,
             capture_output=True,
-            env=self.environment(),
+            env=self.environment() | (extra or {}),
             timeout=timeout,
         ).stdout
 
@@ -232,21 +333,35 @@ class Git:
         return self.run(*args).decode().strip()
 
     def fetch(self) -> None:
+        if self.credential is None:
+            raise DeployError("No credential to fetch with.")
         if not self.repository.exists():
             self.run("init", "--quiet", "--bare")
         info = self.repository / "info"
         info.mkdir(parents=True, exist_ok=True)
         write_atomic(info / "attributes", ATTRIBUTES, 0o644)
+        basic = base64.b64encode(f"x-access-token:{self.credential()}".encode()).decode()
+        # The token reaches git through its environment, never its arguments, and only for
+        # GitHub. Git follows no redirect, so the header goes nowhere else.
+        extra = {
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+            "GIT_CONFIG_KEY_1": "http.followRedirects",
+            "GIT_CONFIG_VALUE_1": "false",
+            "GIT_ALLOW_PROTOCOL": "https",
+        }
         self.run(
             "fetch",
             "--quiet",
             "--no-tags",
             "--prune",
             "--",
-            self.config.url,
+            f"https://github.com/{self.config.repository}.git",
             f"+refs/heads/{self.config.target}:refs/deploy/target",
             f"+refs/heads/{self.config.source}:refs/deploy/source",
             timeout=FETCH_TIMEOUT_SEC,
+            extra=extra,
         )
 
     def commit(self, ref: str) -> str:
@@ -417,7 +532,7 @@ def deploy(
     try:
         git.fetch()
         candidate = git.commit("refs/deploy/target")
-    except (subprocess.SubprocessError, OSError) as error:
+    except (subprocess.SubprocessError, OSError, DeployError) as error:
         print(f"Could not fetch {config.target}: {error}", file=sys.stderr)
         return "error"
     if (candidate, digest) == (state.deployed, state.settings):
@@ -474,11 +589,11 @@ def run(*, now: Callable[[], float] = time.time) -> int:
         if RETRY.exists():
             state.held = state.held_settings = None
             RETRY.unlink(missing_ok=True)
-        git = Git(config)
+        git = Git(config, credential=lambda: app_token(config))
         try:
             check_private(config.key_file)
         except (DeployError, OSError) as error:
-            print(f"Cannot use the deploy key: {error}", file=sys.stderr)
+            print(f"Cannot use the App key: {error}", file=sys.stderr)
             outcome = "error"
         else:
             outcome = deploy(
