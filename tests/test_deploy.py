@@ -142,6 +142,40 @@ def test_snapshot_copies_and_hashes_every_present_settings_file(tmp_path):
     assert sorted(path.name for path in target.iterdir()) == ["deploy.env", "pressure.env"]
 
 
+def test_snapshot_includes_each_runner_listener_file(tmp_path):
+    source, target = tmp_path / "settings", tmp_path / "snapshot"
+    source.mkdir()
+    private(source / "deploy.env", "ENGSYS_DEPLOY_INTERVAL_MIN=5\n")
+    first = deploy.snapshot(source, target)
+    for name in ("runner-b.env", "runner-a1.env", "runner-.env", "runner-A.env", "runner-a"):
+        private(source / name, "ENGSYS_RUNNER_NAME=pilot\n")
+    second = deploy.snapshot(source, target)
+    assert second != first
+    assert sorted(path.name for path in target.iterdir()) == [
+        "deploy.env",
+        "runner-a1.env",
+        "runner-b.env",
+    ]
+    private(source / "runner-b.env", "ENGSYS_RUNNER_NAME=other\n")
+    assert deploy.snapshot(source, target) != second
+
+
+def test_components_lists_fixed_files_then_sorted_listeners(tmp_path):
+    assert deploy.components(tmp_path / "missing") == []
+    for name in ("runner-z.env", "vm.env", "runner-a.env", "pressure.env", "notes.env"):
+        (tmp_path / name).write_text("")
+    long = "runner-" + "a" * 63 + ".env"
+    (tmp_path / long).write_text("")
+    (tmp_path / ("runner-" + "a" * 64 + ".env")).write_text("")
+    assert deploy.components(tmp_path) == [
+        "pressure.env",
+        "vm.env",
+        "runner-a.env",
+        long,
+        "runner-z.env",
+    ]
+
+
 def test_snapshot_requires_the_deploy_settings(tmp_path):
     with pytest.raises(deploy.EvidenceError):
         deploy.snapshot(tmp_path, tmp_path / "snapshot")

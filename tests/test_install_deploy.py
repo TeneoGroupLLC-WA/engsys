@@ -106,8 +106,11 @@ def test_install_preview_reports_components_and_changes_nothing(host, capsys):
     assert host.calls == []
     assert "no components yet" in capsys.readouterr().out
     (host.settings / "vm.env").write_text("")
+    (host.settings / "runner-pilot.env").write_text("")
     install_deploy.install(VALUES, apply=False, root=ROOT)
-    assert "every 7 min" in capsys.readouterr().out.replace("\n", " ")
+    shown = capsys.readouterr().out.replace("\n", " ")
+    assert "every 7 min" in shown
+    assert shown.endswith(": vm.env, runner-pilot.env. ")
 
 
 def test_install_rejects_invalid_settings(host):
@@ -301,3 +304,24 @@ def test_release_runs_as_a_module_from_its_folder(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "--settings-dir" in result.stdout
+
+
+def test_apply_upgrades_the_runner_listeners_before_the_deploy_service(components, monkeypatch):
+    for name in ("runner-b.env", "runner-a.env", "runner-.env", "other.env"):
+        (components.folder / name).write_text("")
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner,
+        "apply",
+        lambda settings: components.calls.append(("runners", settings)),
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert [call[0] for call in components.calls] == ["runners", "deploy"]
+    assert components.calls[0][1] == [{"FILE": "runner-a.env"}, {"FILE": "runner-b.env"}]
+
+
+def test_apply_skips_the_runner_step_without_listener_settings(components, monkeypatch, capsys):
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner, "apply", lambda settings: pytest.fail("no listeners")
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert "Runner listeners" not in capsys.readouterr().out

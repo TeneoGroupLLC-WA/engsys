@@ -7,6 +7,9 @@ the deploy settings folder enables one component:
 - `vm.env`: the VM pool. A running pool is reloaded, which keeps its VMs, unless its code,
   units or restart-only settings differ. Then it restarts after its running VM jobs finish.
   The deploy service never turns the pool off.
+- `runner-NAME.env`, one for each registered host runner listener: a listener whose files
+  differ from the release's is upgraded after its running job finishes. Its registration is
+  kept, and the deploy service never prepares or registers a listener.
 
 Last, the release reinstalls the deploy service from its own code.
 """
@@ -22,7 +25,7 @@ from pathlib import Path
 from engsys.config import read_env
 from engsys.evidence import EvidenceError
 
-from . import install_deploy, install_pressure, install_vm, pressure
+from . import deploy, install_deploy, install_pressure, install_vm, pressure, upgrade_runner
 from .install_common import InstallError, require_ubuntu
 
 
@@ -56,6 +59,10 @@ def apply(folder: Path, source: Path) -> None:
             )
         if action != "none":
             install_vm.install(values, apply=True, source=source, restart=action == "restart")
+    runners = [name for name in deploy.components(folder) if deploy.RUNNERS.fullmatch(name)]
+    if runners:
+        print("Runner listeners: check.")
+        upgrade_runner.apply([read_env(folder / name) for name in runners])
     print("Deploy service: apply.")
     install_deploy.install(deploy_values, apply=True, root=source.parent, start=False)
 

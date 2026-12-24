@@ -208,6 +208,24 @@ def conflicts(spec: HostSettings, data: Path) -> tuple[Path, ...]:
     )
 
 
+def runtime_manifest(spec: HostSettings, uid: int, gid: int) -> runtime.Runtime:
+    """What the listener's runtime checks read: its mount, identity, firewall table and limits."""
+    return runtime.Runtime(
+        str(spec.mount),
+        spec.uuid,
+        str(spec.home),
+        "engsys_" + hashlib.sha256(spec.registration_key.encode()).hexdigest()[:24],
+        f"{spec.unit}.service",
+        spec.free_bytes,
+        spec.days,
+        spec.log_bytes * (spec.log_backups + 1),
+        spec.user,
+        spec.group,
+        uid,
+        gid,
+    )
+
+
 def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     existing = conflicts(spec, data)
     if existing:
@@ -229,21 +247,8 @@ def prepare(spec: HostSettings, data: Path, stage: Path) -> None:
     command("chgrp", spec.group, str(data), sudo=True)
     account = pwd.getpwnam(spec.user)
     uid = account.pw_uid
-    table = "engsys_" + hashlib.sha256(spec.registration_key.encode()).hexdigest()[:24]
-    manifest = runtime.Runtime(
-        str(spec.mount),
-        spec.uuid,
-        str(spec.home),
-        table,
-        f"{spec.unit}.service",
-        spec.free_bytes,
-        spec.days,
-        spec.log_bytes * (spec.log_backups + 1),
-        spec.user,
-        spec.group,
-        uid,
-        account.pw_gid,
-    )
+    manifest = runtime_manifest(spec, uid, account.pw_gid)
+    table = manifest.table
     # Keep the whole tree unreachable by the runner UID during privileged writes.
     directory(spec.home, group=spec.group, mode="0700")
     entries = sorted(bundle.iterdir())
@@ -532,6 +537,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="update private loopback on a stopped runner",
     )
+    mode.add_argument(
+        "--upgrade",
+        action="store_true",
+        help="upgrade a registered runner to this release after its running job finishes",
+    )
     args = parser.parse_args(argv)
     try:
         guard_operator()
@@ -565,6 +575,11 @@ def main(argv: list[str] | None = None) -> int:
             command("sudo", "-v")
             check_firewall(installed=True)
             register(spec, data)
+        elif args.upgrade:
+            command("sudo", "-v")
+            from .upgrade_runner import apply as upgrade
+
+            upgrade([values])
         elif args.configure_loopback:
             command("sudo", "-v")
             with TemporaryDirectory(prefix="engsys-loopback-") as folder:

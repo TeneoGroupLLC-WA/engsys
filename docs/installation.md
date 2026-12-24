@@ -126,7 +126,7 @@ Create only the pilot directory initially. The installer stages program files an
 - Verify child process cleanup after a successful job and after cancellation. Drain and restart the listener and confirm a fresh checkout and report on rerun. Exercise queueing while the listener is busy or offline. Rehearse the missing-mount startup failure during planned maintenance or in an equivalent fixture.
 - Exercise reinstallation and diagnostic expiry with symlink fixtures in runner-writable directories. Confirm the registration token is absent from installer and service logs.
 - Verify log limits, Prometheus observations, and CPU, RAM, disk, and swap headroom before adding another registration. Follow the [operations contract](operations.md) for service and diagnostic retention.
-- Verify credential refresh with the pinned runner's filesystem policy. Check runner releases weekly, drain the listener, and install a checksum-verified update within 30 days of a new release or sooner when GitHub requires it. Exercise the upgrade-required failure and verify the service and runner registration after an update. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
+- Verify credential refresh with the pinned runner's filesystem policy. Check runner releases weekly and promote a checksum-pinned update within 30 days of a new release or sooner when GitHub requires it. The deploy service, or `--upgrade`, installs it after the listener's job finishes, as [Upgrade a registered listener](#upgrade-a-registered-listener) describes. Exercise the upgrade-required failure and verify the service and runner registration after an update. [GitHub runner updates](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
 
 ## Enroll another repository under the same personal account
 
@@ -207,6 +207,16 @@ Edit `ENGSYS_RUNNER_SLOTS` and rerun the apply command to tune the limit. It tak
 
 To upgrade installed admission code and units after updating the checkout, drain and stop the listeners, rerun the apply command with `--refresh`, and start the listeners again.
 
+## Upgrade a registered listener
+
+The [deploy service](deployment.md#deploy-the-engsys-host-services) upgrades each registered listener whose settings it holds. Copy the listener's private `.env` to `/etc/engsys/deploy/runner-NAME.env`, owned by root with mode `0600`, with a NAME unique on the host. To upgrade by hand instead, from an updated checkout:
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --upgrade
+```
+
+Either way, the upgrade leaves a listener whose files match the release alone. Otherwise it waits up to `ENGSYS_RUNNER_DRAIN_SEC` for the listener's running job to finish, stops it, installs the new files, repeats the sandbox probe and starts the listener again if it was running. It keeps the GitHub registration and never asks for a token. A change to the repository, runner name, label, runner group, instance, account, group, mount or disk needs a new listener: prepare and register it by hand. When host admission code changes too, every listener on the host drains and upgrades together. For a listener that stopped on an error, inspect its journal and start or stop it before the next upgrade.
+
 ## Install the VM runner pool
 
 Run untrusted jobs in [single-use VMs](vm-runners.md) on a host with `/dev/kvm`. Install `qemu-system-x86`, `qemu-utils`, and `acl`, add the VM include to the host firewall as described in [Prepare the host firewall](#prepare-the-host-firewall), and put the [VM settings](configuration.md#vm-runners-and-pressure) in the host operator's private `.env`. Install the [pressure governor](operations.md) first: the controller starts no VM without its limit. Preview the installer from the engsys checkout.
@@ -242,10 +252,10 @@ Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/
 
 ## Install the deploy service
 
-The [deploy service](deployment.md#deploy-the-engsys-host-services) keeps the pressure governor and the VM pool at the deployment branch's tip. Set it up once, after installing those components by hand.
+The [deploy service](deployment.md#deploy-the-engsys-host-services) keeps the pressure governor, the VM pool and registered host runner listeners at the deployment branch's tip. Set it up once, after installing those components by hand.
 
 1. Create a GitHub App owned by the organization, with webhooks off and one repository permission, **Contents: Read-only**. Install it on the engsys repository only. Generate a private key and put it at `/etc/engsys/deploy/github-app.pem`, owned by root with mode `0600`. Note the App ID. Use a separate App from any other host service, so its key can only read this repository.
-2. Create `/etc/engsys/deploy` with mode `0700`. In it, write `deploy.env` with `ENGSYS_DEPLOY_REPOSITORY`, `ENGSYS_DEPLOY_APP_ID`, `ENGSYS_DEPLOY_APP_KEY_FILE`, and optionally `ENGSYS_DEPLOY_INTERVAL_MIN`, `ENGSYS_METRICS_TEXTFILE_DIR`, and the log settings. Copy the settings each component uses into `pressure.env` and `vm.env`. Each file must be owned by root with mode `0600`. A missing component file leaves that component alone.
+2. Create `/etc/engsys/deploy` with mode `0700`. In it, write `deploy.env` with `ENGSYS_DEPLOY_REPOSITORY`, `ENGSYS_DEPLOY_APP_ID`, `ENGSYS_DEPLOY_APP_KEY_FILE`, and optionally `ENGSYS_DEPLOY_INTERVAL_MIN`, `ENGSYS_METRICS_TEXTFILE_DIR`, and the log settings. Copy the settings each component uses into `pressure.env` and `vm.env`, and each registered listener's settings into its own `runner-NAME.env`. Each file must be owned by root with mode `0600`. A missing component file leaves that component alone.
 3. If you wrote `vm.env`, then from a checkout of the deployment branch's tip, upgrade the VM pool by hand with `--apply --restart --now`, at a quiet time: it ends running VM jobs. This step is required for a pool the deploy service will manage. An older controller cannot drain for the deploy service's restart, and an older installer could leave the controller running code older than its files, which the deploy service cannot detect.
 4. Preview, then install the service from a checkout of the deployment branch. This installer runs as root, because the settings are root-only:
 
