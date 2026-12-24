@@ -8,8 +8,9 @@ repository, restarts the listed check workflows' runs that wait for a self-hoste
 each down pool's canary. It deletes the variable once every pool's canary has passed and no down
 condition has held for the recovery time. With ENGSYS_MONITOR_ACT=false it only reports.
 
-It never sets or deletes ENGSYS_FALLBACK_FORCE. It fails closed: a pass that cannot read GitHub
-changes nothing.
+A pass never sets or deletes ENGSYS_FALLBACK_FORCE. The separate `force` command lets an operator
+set or delete it in every covered repository, for planned maintenance. A pass fails closed:
+when it cannot read GitHub, it changes nothing.
 """
 
 from __future__ import annotations
@@ -46,6 +47,8 @@ MAX_PAGES = 10
 # Restarted runs are remembered, so a rerun that waits again is not cancelled again.
 REMEMBER = 500
 VARIABLE = "ENGSYS_FALLBACK"
+# Only the operator's force command writes this; a monitor pass never does.
+FORCE = "ENGSYS_FALLBACK_FORCE"
 KEY_ROOT = "/etc"
 POOLS = ("vm", "host")
 SELF_HOSTED = frozenset({"self-hosted"})
@@ -420,9 +423,9 @@ class GitHub:
                 break
         return names
 
-    def variable(self, repository: str) -> str | None:
+    def variable(self, repository: str, name: str = VARIABLE) -> str | None:
         try:
-            found = self.call("GET", f"/repos/{repository}/actions/variables/{VARIABLE}")
+            found = self.call("GET", f"/repos/{repository}/actions/variables/{name}")
         except ApiError as error:
             if error.status == 404:
                 return None
@@ -984,17 +987,70 @@ def metrics(report: Report) -> str:
     return "\n".join(lines) + "\n"
 
 
+def force(github: GitHub, settings: Settings, *, on: bool, apply: bool) -> int:
+    """Set or delete ENGSYS_FALLBACK_FORCE in every covered repository. Returns the failures."""
+    failures = 0
+    verb = "set" if on else "delete"
+    for name in covered(github, settings):
+        current = github.variable(name, FORCE)
+        if (current == "true") if on else current is None:
+            print(f"{name}: {FORCE} is already {'true' if on else 'absent'}.")
+            continue
+        if not apply:
+            print(f"{name}: would {verb} {FORCE}.")
+            continue
+        path = f"/repos/{name}/actions/variables"
+        try:
+            if not on:
+                github.call("DELETE", f"{path}/{FORCE}")
+            elif current is None:
+                github.call("POST", path, {"name": FORCE, "value": "true"})
+            else:
+                github.call("PATCH", f"{path}/{FORCE}", {"name": FORCE, "value": "true"})
+        except ApiError as error:
+            warn(f"Could not {verb} {FORCE} in {name}: {error}")
+            failures += 1
+            continue
+        log(f"{verb.capitalize()} {FORCE} in {name}.")
+    return failures
+
+
+def force_main(argv: list[str], *, make: Callable[[Settings], GitHub] = GitHub) -> int:
+    parser = argparse.ArgumentParser(
+        prog="monitor.py force",
+        description="Set or delete ENGSYS_FALLBACK_FORCE in every covered repository. "
+        "Without --apply, only show what would change.",
+    )
+    parser.add_argument("--settings", type=Path, default=SETTINGS)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--on", action="store_true", help="route every run to GitHub-hosted")
+    choice.add_argument("--off", action="store_true", help="end the forced fallback")
+    parser.add_argument("--apply", action="store_true", help="make the changes")
+    args = parser.parse_args(argv)
+    try:
+        settings = parse(read_env(args.settings))
+        check_private(settings.app_key)
+        failures = force(make(settings), settings, on=args.on, apply=args.apply)
+    except (SettingsError, ApiError, OSError, KeyError, TypeError) as error:
+        warn(f"Force stopped: {error}")
+        return 1
+    return 1 if failures else 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
     clock: Callable[[], float] = time.time,
     make: Callable[[Settings], GitHub] = GitHub,
 ) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["force"]:
+        return force_main(arguments[1:], make=make)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--settings", type=Path, default=SETTINGS)
     parser.add_argument("--state", type=Path, default=STATE)
     parser.add_argument("output", type=Path, help="the metrics textfile to write")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     report = Report(now=clock(), act=False)
     try:
         settings = parse(read_env(args.settings))

@@ -1339,7 +1339,7 @@ def world():
 
 
 def run(world, state, chosen=SETTINGS, now=NOW):
-    return monitor.run_pass(
+    report = monitor.run_pass(
         chosen,
         state,
         client(world.api, chosen),
@@ -1347,6 +1347,9 @@ def run(world, state, chosen=SETTINGS, now=NOW):
         save=lambda: world.saves.append(json.dumps(monitor.asdict(state), sort_keys=True)),
         read=world.pages.get,
     )
+    # A monitor pass never reads or writes the operator's force variable.
+    assert not any("FORCE" in json.dumps(call) for call in world.api.calls)
+    return report
 
 
 def writes(api):
@@ -1903,3 +1906,123 @@ def test_main_counts_a_failure_after_a_pass_with_errors(host_files, monkeypatch)
     monkeypatch.setattr(monitor, "save_state", lambda path, state: (_ for _ in ()).throw(OSError()))
     assert monitor.main(argv(host_files), clock=lambda: NOW, make=lambda s: None) == 1
     assert "engsys_monitor_errors 3\n" in host_files.output.read_text()
+
+
+# The operator's force command
+
+FORCE_PATH = "/repos/example-org/{}/actions/variables/ENGSYS_FALLBACK_FORCE"
+
+
+def force_api(alpha=None, beta=None):
+    api = Api()
+    api.add("GET", "/repos/example-org/alpha", {"private": False})
+    api.add("GET", "/repos/example-org/beta", {"private": False})
+    for name, value in (("alpha", alpha), ("beta", beta)):
+        if value is not None:
+            api.add("GET", FORCE_PATH.format(name), {"value": value})
+    return api
+
+
+def test_force_dry_run_lists_the_changes_and_writes_nothing(capsys):
+    api = force_api(alpha="true")
+    assert monitor.force(client(api), SETTINGS, on=True, apply=False) == 0
+    assert writes(api) == []
+    assert capsys.readouterr().out == (
+        "example-org/alpha: ENGSYS_FALLBACK_FORCE is already true.\n"
+        "example-org/beta: would set ENGSYS_FALLBACK_FORCE.\n"
+    )
+    assert monitor.force(client(api), SETTINGS, on=False, apply=False) == 0
+    assert writes(api) == []
+    assert capsys.readouterr().out == (
+        "example-org/alpha: would delete ENGSYS_FALLBACK_FORCE.\n"
+        "example-org/beta: ENGSYS_FALLBACK_FORCE is already absent.\n"
+    )
+
+
+def test_force_on_creates_or_updates_the_variable(capsys):
+    api = force_api(alpha="false")
+    assert monitor.force(client(api), SETTINGS, on=True, apply=True) == 0
+    body = {"name": "ENGSYS_FALLBACK_FORCE", "value": "true"}
+    assert writes(api) == [
+        ("PATCH", FORCE_PATH.format("alpha"), body),
+        ("POST", "/repos/example-org/beta/actions/variables", body),
+    ]
+    assert capsys.readouterr().out == (
+        "engsys monitor: Set ENGSYS_FALLBACK_FORCE in example-org/alpha.\n"
+        "engsys monitor: Set ENGSYS_FALLBACK_FORCE in example-org/beta.\n"
+    )
+
+
+def test_force_off_deletes_and_counts_failures(capsys):
+    api = force_api(alpha="true", beta="true")
+    api.add("DELETE", FORCE_PATH.format("alpha"), 500)
+    assert monitor.force(client(api), SETTINGS, on=False, apply=True) == 1
+    assert writes(api) == [
+        ("DELETE", FORCE_PATH.format("alpha"), None),
+        ("DELETE", FORCE_PATH.format("beta"), None),
+    ]
+    output = capsys.readouterr()
+    assert output.out == "engsys monitor: Delete ENGSYS_FALLBACK_FORCE in example-org/beta.\n"
+    assert output.err == (
+        "engsys monitor: Could not delete ENGSYS_FALLBACK_FORCE in example-org/alpha: "
+        f"GitHub returned 500 for DELETE {FORCE_PATH.format('alpha')}.\n"
+    )
+
+
+def test_force_never_touches_the_monitors_variable():
+    api = force_api()
+    monitor.force(client(api), SETTINGS, on=True, apply=True)
+    assert not any(call[1].endswith("/ENGSYS_FALLBACK") for call in api.calls)
+
+
+def test_main_runs_the_force_command(host_files, monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(
+        monitor,
+        "force",
+        lambda github, settings, *, on, apply: seen.append((github, settings, on, apply)) or 0,
+    )
+    keys = []
+    monkeypatch.setattr(monitor, "check_private", keys.append)
+    settings_args = ["--settings", str(host_files.settings)]
+    assert monitor.main(["force", *settings_args, "--on"], make=lambda s: ("gh", s)) == 0
+    assert monitor.main(["force", *settings_args, "--off", "--apply"], make=lambda s: "gh") == 0
+    assert seen == [(("gh", SETTINGS), SETTINGS, True, False), ("gh", SETTINGS, False, True)]
+    assert keys == [Path(KEY), Path(KEY)]
+    assert not host_files.output.exists()
+    monkeypatch.setattr(monitor, "force", lambda *a, **k: 2)
+    assert monitor.main(["force", *settings_args, "--on"], make=lambda s: None) == 1
+
+
+def test_force_needs_one_direction(capsys):
+    for arguments in (["force"], ["force", "--on", "--off"]):
+        with pytest.raises(SystemExit):
+            monitor.main(arguments)
+    with pytest.raises(SystemExit):
+        monitor.main(["force", "--help"])
+    out = capsys.readouterr().out
+    assert "Set or delete ENGSYS_FALLBACK_FORCE in" in out
+    assert "make the changes" in out
+    assert "monitor.py force" in out
+
+
+def test_force_stops_on_bad_settings_or_github(host_files, monkeypatch, capsys):
+    host_files.settings.write_text("ENGSYS_MONITOR_ACT=maybe\n")
+    assert monitor.force_main(["--settings", str(host_files.settings), "--on"]) == 1
+    assert capsys.readouterr().err.startswith("engsys monitor: Force stopped: Set ENGSYS_MONITOR")
+    host_files.settings.write_text("".join(f"{k}={v}\n" for k, v in BASE.items()))
+    api = Api()
+    api.add("GET", "/repos/example-org/alpha", 503)
+    code = monitor.force_main(
+        ["--settings", str(host_files.settings), "--off"], make=lambda s: client(api)
+    )
+    assert code == 1
+    assert "Force stopped: GitHub returned 503" in capsys.readouterr().err
+
+
+def test_main_reads_the_command_line_by_default(monkeypatch):
+    seen = []
+    monkeypatch.setattr(monitor.sys, "argv", ["monitor.py", "force", "--on"])
+    monkeypatch.setattr(monitor, "force_main", lambda argv, make: seen.append(argv) or 0)
+    assert monitor.main() == 0
+    assert seen == [["--on"]]

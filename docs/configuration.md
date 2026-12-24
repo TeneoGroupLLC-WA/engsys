@@ -96,6 +96,8 @@ The [fallback monitor](ci-cd.md#the-monitor) runs on the monitoring host. `insta
 | `ENGSYS_MONITOR_CANARY_INTERVAL_SEC` | `900` | How often a down pool's canary runs. A canary that has not finished by the next one counts as failed and is cancelled. |
 | `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC` | `1209600` | Two weeks. |
 
+For planned maintenance, an operator forces a fallback in every covered repository with `sudo /usr/bin/python3 -I /etc/engsys/monitor/monitor.py force --on`, and ends it with `--off`. Without `--apply`, the command only lists the repositories it would change. It uses the monitor's App and settings, whatever `ENGSYS_MONITOR_ACT` says, and writes only `ENGSYS_FALLBACK_FORCE`. A monitor pass never writes that variable.
+
 ### Workflow routing
 
 Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access only on that group and, when VM runners are enabled, on the separate [VM runner group](vm-runners.md#routing-for-a-public-repository). Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies the event is a push or manual dispatch, the branch is protected, and both the original and current actor are approved before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
