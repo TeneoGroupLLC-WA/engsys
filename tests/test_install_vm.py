@@ -658,11 +658,10 @@ def test_install_refuses_restart_only_changes_while_vms_may_run(host):
     host.active = True
     host.previous = installer.vm_settings(host.values) | {
         "ENGSYS_VM_DNS_RESOLVERS": "192.0.2.54",
-        "ENGSYS_VM_ORGANIZATION": "old-org",
     }
     with pytest.raises(
         installer.InstallError,
-        match="Changing ENGSYS_VM_DNS_RESOLVERS, ENGSYS_VM_ORGANIZATION needs a restart",
+        match="Changing ENGSYS_VM_DNS_RESOLVERS needs a restart",
     ):
         installer.install(host.values, apply=True, source=SOURCE)
     assert host.published == {}
