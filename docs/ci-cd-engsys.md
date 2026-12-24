@@ -12,17 +12,17 @@ engsys has two workflows that run checks. Each starts with its own guard job.
 | `Lint`, `Format`, `Static analysis`, `Dependency audit`, `Secret scan` | Data-only | `data-checks.yml` | Host pool |
 | `Data-only gate` | Control | `data-checks.yml` | GitHub-hosted |
 | `Route (code)` | Control | `ci.yml`: `pull_request`, `push` to `main`, weekly `schedule`, `workflow_dispatch` on `main` | GitHub-hosted |
-| `Lint`, `Format`, `Static analysis`, `Dependency audit`, `Secret scan` | Reviewed code | `ci.yml`, on `push`, `schedule`, and `workflow_dispatch` only | Host pool |
-| `Type check` | Code | `ci.yml` | VM pool on a pull request; host pool otherwise |
-| `Config template` | Code | `ci.yml` | As `Type check` |
-| `Unit tests` | Code | `ci.yml` | As `Type check` |
-| `Mutation tests` | Code | `ci.yml`, one job per planned group of shards | As `Type check` |
+| `Lint`, `Format`, `Static analysis`, `Dependency audit`, `Secret scan` | Data checks on `main` | `ci.yml`, on `push`, `schedule`, and `workflow_dispatch` only | Host pool |
+| `Type check` | Code | `ci.yml` | VM pool |
+| `Config template` | Code | `ci.yml` | VM pool |
+| `Unit tests` | Code | `ci.yml` | VM pool |
+| `Mutation tests` | Code | `ci.yml`, one job per planned group of shards | VM pool |
 | `Mutation score` | Report reader | `ci.yml` | GitHub-hosted |
 | `CI gate` | Control | `ci.yml` | GitHub-hosted |
 
 During a [fallback](ci-cd.md#fallback), every job that would use the host pool or the VM pool runs on GitHub-hosted runners instead.
 
-On a pull request, the static checks run in `data-checks.yml`, on the host pool, without executing anything from the pull request. On `main`, the code is reviewed, so `ci.yml` runs them as ordinary jobs on the host pool. The check names are the same in both workflows, but only the gates are required.
+On a pull request, the static checks run in `data-checks.yml`, on the host pool, without executing anything from the pull request. On `main`, `ci.yml` runs the same checks as ordinary jobs on the host pool, because they read the files without executing them. Every job that executes engsys's code runs on the VM pool, on every event, `main` included. These `main` jobs install their tools the way the data-only lane does, with `uv sync --locked --only-group checks --no-install-project`, so no build backend or project code runs on the host. The check names are the same in both workflows, but only the gates are required.
 
 `Type check` runs mypy, whose configuration can load plugins that run code, so it is a code-lane job. `Config template` runs engsys's own configuration validator, so it is too.
 
@@ -35,7 +35,7 @@ The weekly `schedule` run rescans dependencies and secrets against the latest ad
 `data-checks.yml` meets the [data-only rules](ci-cd.md#data-only-lane) this way:
 
 1. **Workflow.** It runs only on `pull_request_target`, so GitHub loads it from `main`. Its concurrency group is the pull request's number, and a new push cancels the older run.
-2. **Tools.** Each job checks out `main` into `trusted/` at the workflow's commit, with `persist-credentials: false`, and runs `uv sync --locked --only-group checks` there. That installs only the hash-pinned tools in `main`'s `uv.lock`, which a maintainer reviewed. No job runs `uv`, a script, or an action from the pull request's files.
+2. **Tools.** Each job checks out `main` into `trusted/` at the workflow's commit, with `persist-credentials: false`, and runs `uv sync --locked --only-group checks --no-install-project` there. That installs only the hash-pinned tools in `main`'s `uv.lock`, which a maintainer reviewed. No job runs `uv`, a script, or an action from the pull request's files.
 3. **Settings.**
    - `ruff check` and `ruff format --check` use `--config trusted/pyproject.toml` and `--no-respect-gitignore`, so the pull request's settings and ignore files are not read.
    - `bandit` uses `-c trusted/pyproject.toml`.
@@ -83,7 +83,7 @@ A pull request can edit `ci.yml`, including `CI gate`, and could add a job with 
 
 The [mutation contract](mutation.md) sets the scope of each event and its rules for widening scope, for example when tests, the lockfile, or configuration change. `Mutation plan` runs the planner from `trusted/`, `main`'s code, and divides the mutants into shards and the shards into jobs by the [guidance's arithmetic](ci-cd.md#mutation). `Mutation score` runs its checker from `trusted/` on a GitHub-hosted runner. It verifies that every planned mutant has exactly one result, from this run and attempt, and scores by the contract.
 
-The tests that produce the results run the pull request's code, so the score gates merging only. Promotion relies on the score from the `push` run on `main`, after a maintainer has reviewed the code.
+The tests that produce the results run the pull request's code, so the score gates merging only. Promotion relies on the score from the `push` run on `main`, after review.
 
 ## Fallback
 
@@ -114,7 +114,7 @@ None.
 
 ## Changes from today
 
-Today, pull requests run unit tests, coverage, and mutation on GitHub-hosted runners, and pushes to `main` run every check on the host runners. Every required check stays green through the change, so new checks run beside the old ones before any ruleset changes. In order:
+Today, pull requests run unit tests, coverage, and mutation on GitHub-hosted runners, and pushes to `main` run every check on the host runners, including the ones that execute engsys's code. Those move to the VM pool. Every required check stays green through the change, so new checks run beside the old ones before any ruleset changes. In order:
 
 1. Merge the multi-organization VM pool (#38) and drop the `Promotion source` workflow (#37).
 2. Set up the organization: install the VM registrar App, create the VM pool's runner group, enroll engsys in the VM pool, and set the new Actions variables.
