@@ -15,6 +15,7 @@ import pytest
 from install import vm_controller as vm
 
 DIGEST = "ab" * 32
+ORG = "example-org"
 VALUES = {
     "ENGSYS_VM_ORGANIZATION": "example-org",
     "ENGSYS_VM_REPOSITORIES": "example-org/app, tool,App",
@@ -38,7 +39,7 @@ def settings():
 def test_parse_reads_required_values_and_defaults(settings):
     assert settings == vm.Settings(
         organization="example-org",
-        repositories=("app", "tool"),
+        repositories=(("example-org", "app"), ("example-org", "tool")),
         label="engsys-vm",
         runner_group="engsys vm pool",
         image=Path("/srv/example-ci/vm/base.qcow2"),
@@ -100,10 +101,11 @@ def test_parse_requires_each_value(key):
     [
         ({"ENGSYS_VM_SPEED": "1"}, "Unknown VM setting ENGSYS_VM_SPEED"),
         ({"ENGSYS_VM_ORGANIZATION": "-bad"}, "organization name"),
-        ({"ENGSYS_VM_REPOSITORIES": "other/app"}, "other/app is outside"),
-        ({"ENGSYS_VM_REPOSITORIES": "app,.."}, "repository names"),
-        ({"ENGSYS_VM_REPOSITORIES": "app,"}, "repository names"),
-        ({"ENGSYS_VM_REPOSITORIES": "a b"}, "repository names"),
+        ({"ENGSYS_VM_REPOSITORIES": "-bad/app"}, "-bad/app names an invalid organization"),
+        ({"ENGSYS_VM_REPOSITORIES": "a/b/app"}, "a/b/app names an invalid organization"),
+        ({"ENGSYS_VM_REPOSITORIES": "app,.."}, "repositories, comma-separated"),
+        ({"ENGSYS_VM_REPOSITORIES": "app,"}, "repositories, comma-separated"),
+        ({"ENGSYS_VM_REPOSITORIES": "a b"}, "repositories, comma-separated"),
         ({"ENGSYS_VM_LABEL": "vm"}, "ENGSYS_VM_LABEL has an invalid value"),
         ({"ENGSYS_VM_RUNNER_GROUP": " pool"}, "ENGSYS_VM_RUNNER_GROUP has"),
         ({"ENGSYS_VM_IMAGE_SHA256": "AB" * 32}, "ENGSYS_VM_IMAGE_SHA256 has"),
@@ -243,7 +245,7 @@ def client(settings, replies, now=START):
         return b"sig"
 
     clock = [now]
-    github = vm.GitHub(settings, opener=opener, sign=sign, clock=lambda: clock[0])
+    github = vm.GitHub(settings, ORG, opener=opener, sign=sign, clock=lambda: clock[0])
     return github, opener, signed, clock
 
 
@@ -453,23 +455,32 @@ def test_send_reports_a_broken_http_response(settings):
 
 
 class FakeGitHub:
+    """A Fleet. Jobs map to a queue time in ORG or to (organization, queue time); remote
+    lists ORG's runners and remotes other organizations'."""
+
     def __init__(self, settings=None):
         self.settings = settings
         self.jobs = {}
         self.status = {}
         self.registered = []
         self.removed = []
+        self.calls = []
         self.remote = {}
+        self.remotes = {}
         self.fail = set()
         self.next_id = 100
 
     def queued(self):
         if "queued" in self.fail:
-            raise vm.ApiError("poll failed")
-        return dict(self.jobs)
+            return {}, [f"{ORG}: poll failed"]
+        found = {}
+        for job, value in self.jobs.items():
+            found[job] = value if isinstance(value, tuple) else (ORG, value)
+        return found, []
 
-    def register(self, name):
-        if "register" in self.fail:
+    def register(self, organization, name):
+        self.calls.append(("register", organization))
+        if "register" in self.fail or f"register:{organization}" in self.fail:
             raise vm.ApiError("no", 422)
         if "register-lost" in self.fail:
             raise vm.ApiError("timed out")
@@ -477,17 +488,21 @@ class FakeGitHub:
         self.registered.append(name)
         return self.next_id, f"config-{name}"
 
-    def busy(self, runner):
+    def busy(self, organization, runner):
+        self.calls.append(("busy", organization))
         if "busy" in self.fail:
             raise vm.ApiError("status down")
         return self.status.get(runner, False)
 
-    def runners(self):
-        if "runners" in self.fail:
+    def runners(self, organization):
+        if "runners" in self.fail or f"runners:{organization}" in self.fail:
             raise vm.ApiError("list down")
-        return dict(self.remote)
+        if organization.lower() == ORG:
+            return dict(self.remote)
+        return dict(self.remotes.get(organization.lower(), {}))
 
-    def remove(self, runner):
+    def remove(self, organization, runner):
+        self.calls.append(("remove", organization))
         if "remove" in self.fail:
             raise vm.ApiError("remove down")
         self.removed.append(runner)
@@ -578,6 +593,7 @@ def slot(runner=5, index=0, started=START, **changes):
     values = {
         "runner": runner,
         "name": f"engsys-vm-host-a_{index}-aa",
+        "organization": ORG,
         "started": started,
         "memory_mib": 8192,
         "disk_gib": 40,
@@ -597,13 +613,13 @@ def test_start_records_the_name_registers_and_boots(make, monkeypatch):
     saved = []
     original = github.register
 
-    def register(name):
+    def register(organization, name):
         saved.append(json.loads(controller.state.read_text())["slots"]["0"])
-        return original(name)
+        return original(organization, name)
 
     github.register = register
     monkeypatch.setattr(vm.secrets, "token_hex", lambda size: "a1b2c3d4")
-    assert controller.start() is True
+    assert controller.start(ORG) is True
     name = "engsys-vm-host-a_0-a1b2c3d4"
     assert saved[0]["name"] == name and saved[0]["runner"] is None
     assert github.registered == [name]
@@ -612,9 +628,9 @@ def test_start_records_the_name_registers_and_boots(make, monkeypatch):
     assert vm.load_state(controller.state) == controller.slots
     assert controller.counters.starts == {"started": 1}
     assert logs == [f"Slot 0 started {name}."]
-    assert controller.start() is True
+    assert controller.start(ORG) is True
     assert sorted(controller.slots) == [0, 1]
-    assert controller.start() is False
+    assert controller.start(ORG) is False
     assert controller.counters.deferrals == {"limit": 1}
 
 
@@ -624,7 +640,7 @@ def test_start_pins_the_current_resources_and_deadlines(make, settings):
     controller.settings = replace(
         settings, memory_mib=4096, disk_gib=20, idle_sec=60, lifetime_sec=120
     )
-    controller.start()
+    controller.start(ORG)
     assert controller.launcher.sizes == [(4096, 20)]
     assert controller.launcher.images == [settings.image]
     record = controller.slots[0]
@@ -639,11 +655,11 @@ def test_start_pins_the_current_resources_and_deadlines(make, settings):
 def test_start_rechecks_admission_with_a_fresh_clock(make):
     times = [START + 16]
     controller, github, _, _ = make(clock=lambda: times[0])
-    assert controller.start() is False
+    assert controller.start(ORG) is False
     assert controller.counters.deferrals == {"signal": 1}
     assert github.registered == []
     times[0] = START + 15
-    assert controller.start() is True
+    assert controller.start(ORG) is True
     assert controller.slots[0].started == START + 15
 
 
@@ -652,7 +668,7 @@ def test_start_refuses_an_image_that_does_not_match(make):
     controller, github, launcher, logs = make(
         image_check=lambda path, digest: checked.append((path, digest)) and False
     )
-    assert controller.start() is False
+    assert controller.start(ORG) is False
     assert checked == [(controller.settings.image, DIGEST)]
     assert github.registered == [] and launcher.started == []
     assert controller.counters.starts == {"image": 1}
@@ -662,7 +678,9 @@ def test_start_refuses_an_image_that_does_not_match(make):
 def test_start_forgets_the_slot_when_registration_fails(make):
     controller, github, launcher, logs = make()
     github.fail = {"register"}
-    assert controller.start() is False
+    # Only this organization waits; the pass can still start another's VM.
+    assert controller.start(ORG) is True
+    assert controller.skipped == {ORG}
     assert controller.slots == {} and launcher.started == []
     assert vm.load_state(controller.state) == {}
     assert controller.counters.starts == {"register": 1}
@@ -672,7 +690,7 @@ def test_start_forgets_the_slot_when_registration_fails(make):
 def test_start_tears_down_a_vm_that_fails_to_boot(make):
     controller, github, launcher, logs = make()
     launcher.fail = {"start"}
-    assert controller.start() is False
+    assert controller.start(ORG) is False
     assert controller.slots == {}
     assert github.removed == [101] and launcher.stopped == [0]
     assert controller.counters.starts == {"boot": 1}
@@ -843,11 +861,11 @@ def test_reconcile_tears_down_a_pending_slot_github_never_registered(make):
 def test_start_keeps_a_pending_slot_when_registration_outcome_is_unknown(make):
     controller, github, launcher, logs = make()
     github.fail = {"register-lost"}
-    assert controller.start() is False
+    assert controller.start(ORG) is True
     assert controller.slots[0].runner is None and launcher.started == []
     assert vm.load_state(controller.state)[0].runner is None
     assert controller.counters.starts == {"register": 1}
-    assert logs == ["Runner registration outcome is unknown: timed out"]
+    assert logs == [f"Runner registration outcome in {ORG} is unknown: timed out"]
     github.fail = set()
     github.jobs = {1: START}
     controller.passes = 5
@@ -861,23 +879,23 @@ def test_start_cancels_when_the_limit_expires_or_a_stop_arrives_during_registrat
     controller, github, launcher, logs = make(clock=lambda: times[0])
     original = github.register
 
-    def slow(name):
+    def slow(organization, name):
         times[0] = START + 16
-        return original(name)
+        return original(organization, name)
 
     github.register = slow
-    assert controller.start() is False
+    assert controller.start(ORG) is False
     assert launcher.started == [] and github.removed == [101] and controller.slots == {}
     assert controller.counters.deferrals == {"signal": 1}
     assert controller.counters.teardowns == {"cancelled": 1}
     times[0] = START
 
-    def stopped(name):
+    def stopped(organization, name):
         controller.stopping = True
-        return original(name)
+        return original(organization, name)
 
     github.register = stopped
-    assert controller.start() is False
+    assert controller.start(ORG) is False
     assert launcher.started == [] and controller.slots == {}
     assert controller.counters.deferrals == {"signal": 1, "stopping": 1}
 
@@ -892,7 +910,7 @@ def test_start_counts_lifetime_from_boot(make):
         original(*args)
 
     launcher.start = slow
-    assert controller.start() is True
+    assert controller.start(ORG) is True
     assert controller.slots[0].started == START + 10
     assert vm.load_state(controller.state)[0].started == START + 10
 
@@ -1088,12 +1106,12 @@ def test_a_drain_that_begins_during_registration_cancels_the_boot(make):
     controller, github, launcher, logs = make()
     original = github.register
 
-    def register(name):
+    def register(organization, name):
         controller.drain.touch()
-        return original(name)
+        return original(organization, name)
 
     github.register = register
-    assert controller.start() is False
+    assert controller.start(ORG) is False
     assert controller.counters.deferrals == {"draining": 1}
     assert controller.counters.teardowns == {"cancelled": 1}
 
@@ -1172,10 +1190,10 @@ def test_reconcile_adopts_pending_and_removes_untracked_registrations(make):
     }
     original = github.remove
 
-    def remove(runner):
+    def remove(organization, runner):
         if runner == 10:
             raise vm.ApiError("busy runner")
-        original(runner)
+        original(organization, runner)
 
     github.remove = remove
     controller.reconcile()
@@ -1196,7 +1214,7 @@ def test_tick_sweeps_and_reconciles_periodically_and_survives_failures(make):
     github.fail = {"runners"}
     github.jobs = {1: START}
     controller.tick(START)
-    assert logs[0] == "Reconciliation failed: list down"
+    assert logs[0] == "Reconciliation failed: example-org: list down"
     assert len(launcher.stopped) == 16
     assert list(controller.slots) == [0]
     github.fail = set()
@@ -1220,7 +1238,7 @@ def test_shutdown_stops_every_vm_before_removing_registrations(make):
     running(controller, launcher, 2, 6)
     order = []
     launcher.stop = lambda index: order.append(("stop", index))
-    github.remove = lambda runner: order.append(("remove", runner))
+    github.remove = lambda organization, runner: order.append(("remove", runner))
     controller.shutdown()
     assert order[-4:] == [("stop", 0), ("stop", 2), ("remove", 5), ("remove", 6)]
     assert sorted(i for _, i in order[:-4]) == [i for i in range(16) if i not in (0, 2)]
@@ -1534,7 +1552,7 @@ def test_sigterm_during_a_pass_finishes_it_without_waiting(loop):
 
     sleeps = []
     original = FakeGitHub.busy
-    FakeGitHub.busy = lambda self, runner: busy(runner)
+    FakeGitHub.busy = lambda self, organization, runner: busy(runner)
     try:
         loop.go(sleeps.append)
     finally:
@@ -1666,13 +1684,13 @@ def test_a_failing_status_probe_still_enforces_the_lifetime(make):
 def test_a_server_error_during_registration_keeps_the_pending_slot(make):
     controller, github, _, logs = make()
 
-    def fail(name):
+    def fail(organization, name):
         raise vm.ApiError("bad gateway", 502)
 
     github.register = fail
-    assert controller.start() is False
-    assert controller.slots[0].runner is None
-    assert logs == ["Runner registration outcome is unknown: bad gateway"]
+    assert controller.start(ORG) is True
+    assert controller.slots[0].runner is None and controller.skipped == {ORG}
+    assert logs == [f"Runner registration outcome in {ORG} is unknown: bad gateway"]
 
 
 def test_a_stop_during_admission_checks_cancels_the_boot(make):
@@ -1687,7 +1705,7 @@ def test_a_stop_during_admission_checks_cancels_the_boot(make):
         return original()
 
     controller.memory = memory
-    assert controller.start() is False
+    assert controller.start(ORG) is False
     assert launcher.started == [] and github.removed == [101]
     assert controller.counters.deferrals == {"stopping": 1}
 
@@ -1701,7 +1719,7 @@ def test_shutdown_finds_and_removes_unconfirmed_registrations(make):
     controller.slots[0] = slot(None)
     github.fail = {"runners"}
     controller.shutdown()
-    assert "Reconciliation failed: list down" in logs
+    assert "Reconciliation failed: example-org: list down" in logs
     assert controller.slots == {}
 
 
@@ -1758,7 +1776,7 @@ def test_guard_stops_every_vm_before_any_api_call(make):
         original(index)
 
     launcher.stop = stop
-    github.remove = lambda runner: order.append(("remove", runner))
+    github.remove = lambda organization, runner: order.append(("remove", runner))
     controller.guard()
     assert order == [("stop", 0), ("stop", 1), ("remove", 5)]
     assert "Slot 1 did not stop: stuck" in logs and list(controller.slots) == [1]
@@ -1768,3 +1786,257 @@ def test_parse_refuses_an_image_in_a_home_directory():
     for path in ("/home/ci/base.qcow2", "/root/base.qcow2", "/run/user/1000/base.qcow2"):
         with pytest.raises(vm.SettingsError, match="outside home directories"):
             vm.parse(VALUES | {"ENGSYS_VM_IMAGE": path})
+
+
+# Several organizations.
+
+MULTI = VALUES | {"ENGSYS_VM_REPOSITORIES": "example-org/app, Other-Org/site,other-org/Lib,tool"}
+
+
+def test_parse_reads_repositories_of_several_organizations():
+    settings = vm.parse(MULTI)
+    assert settings.repositories == (
+        ("example-org", "app"),
+        ("Other-Org", "site"),
+        ("Other-Org", "Lib"),
+        ("example-org", "tool"),
+    )
+    assert settings.organizations == ("example-org", "Other-Org")
+    assert settings.repositories_of("other-org") == ["site", "Lib"]
+    assert settings.legacy_owner == "example-org"
+
+
+def test_the_default_organization_is_optional_when_every_repository_names_one():
+    values = {k: v for k, v in MULTI.items() if k != "ENGSYS_VM_ORGANIZATION"}
+    values["ENGSYS_VM_REPOSITORIES"] = "example-org/app,other-org/site"
+    settings = vm.parse(values)
+    assert settings.organization == "" and settings.organizations == ("example-org", "other-org")
+    # Records from before slots named their organization cannot be attributed.
+    assert settings.legacy_owner is None
+    values["ENGSYS_VM_REPOSITORIES"] = "other-org/site,OTHER-ORG/lib"
+    assert vm.parse(values).legacy_owner == "other-org"
+    values["ENGSYS_VM_REPOSITORIES"] = "other-org/site,lib"
+    with pytest.raises(vm.SettingsError, match="as organization/name, or set"):
+        vm.parse(values)
+
+
+def test_each_client_asks_for_its_own_organizations_repositories():
+    settings = vm.parse(MULTI)
+    opener = Opener(
+        {
+            ("GET", "https://api.github.com/orgs/Other-Org/installation"): {"id": 78},
+            ("POST", "https://api.github.com/app/installations/78/access_tokens"): TOKEN,
+            ("GET", "https://api.github.com/orgs/Other-Org/actions/runners/5"): {"busy": False},
+        }
+    )
+    github = vm.GitHub(settings, "Other-Org", opener=opener, sign=lambda key, data: b"s")
+    assert github.busy(5) is False
+    assert json.loads(opener.requests[1].data)["repositories"] == ["site", "Lib"]
+
+
+class Client:
+    def __init__(self, settings, organization):
+        self.organization = organization
+        self.calls = []
+        self.fail = False
+
+    def queued(self):
+        if self.fail:
+            raise vm.ApiError("down")
+        return {len(self.organization): START}
+
+    def register(self, name):
+        self.calls.append(("register", name))
+        return 1, "config"
+
+    def busy(self, runner):
+        self.calls.append(("busy", runner))
+        return True
+
+    def runners(self):
+        return {runner: "name" for runner in (1, 2)}
+
+    def remove(self, runner):
+        self.calls.append(("remove", runner))
+
+
+def test_fleet_routes_each_call_to_the_organizations_client():
+    fleet = vm.Fleet(vm.parse(MULTI), Client)
+    assert list(fleet.clients) == ["example-org", "other-org"]
+    assert fleet.register("OTHER-org", "n") == (1, "config")
+    assert fleet.busy("other-org", 3) is True
+    assert fleet.runners("example-org") == {1: "name", 2: "name"}
+    fleet.remove("Other-Org", 4)
+    assert fleet.clients["other-org"].calls == [("register", "n"), ("busy", 3), ("remove", 4)]
+    assert fleet.clients["example-org"].calls == []
+    with pytest.raises(vm.ApiError, match="does not serve gone-org"):
+        fleet.busy("gone-org", 1)
+
+
+def test_fleet_polls_every_organization_despite_a_failure():
+    fleet = vm.Fleet(vm.parse(MULTI), Client)
+    assert fleet.queued() == ({11: ("example-org", START), 9: ("Other-Org", START)}, [])
+    fleet.clients["example-org"].fail = True
+    assert fleet.queued() == ({9: ("Other-Org", START)}, ["example-org: down"])
+
+
+def test_the_default_client_is_a_fleet_of_github_clients():
+    fleet = vm.Fleet(vm.parse(MULTI))
+    assert [type(c) for c in fleet.clients.values()] == [vm.GitHub, vm.GitHub]
+    assert [c.organization for c in fleet.clients.values()] == ["example-org", "Other-Org"]
+
+
+@pytest.fixture
+def multi(make, tmp_path):
+    def build(**changes):
+        controller, github, launcher, logs = make(**changes)
+        controller.settings = vm.parse(MULTI)
+        return controller, github, launcher, logs
+
+    return build
+
+
+def test_state_from_before_slots_named_an_organization_gets_the_legacy_owner(tmp_path):
+    record = {k: v for k, v in slot(5).__dict__.items() if k != "organization"}
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"slots": {"0": record}}))
+    assert vm.load_state(path, "example-org") == {0: slot(5)}
+    for owner in (None, ""):
+        with pytest.raises(ValueError, match="invalid slot"):
+            vm.load_state(path, owner)
+    for bad in ("-bad", 7):
+        path.write_text(json.dumps({"slots": {"0": slot(5).__dict__ | {"organization": bad}}}))
+        with pytest.raises(ValueError, match="invalid slot"):
+            vm.load_state(path)
+
+
+def test_the_controller_reads_legacy_state_with_the_settings_owner(settings, tmp_path):
+    record = {k: v for k, v in slot(5).__dict__.items() if k != "organization"}
+    (tmp_path / "state.json").write_text(json.dumps({"slots": {"0": record}}))
+    controller = vm.Controller(
+        settings, FakeGitHub(), FakeLauncher(tmp_path / "state.json"), state=tmp_path / "state.json"
+    )
+    assert controller.slots == {0: slot(5)}
+
+
+def test_jobs_start_oldest_first_in_their_own_organization(multi):
+    controller, github, launcher, _ = multi()
+    publish(controller.limits, 2, START)
+    github.jobs = {
+        1: ("Other-Org", START + 5),
+        2: ("example-org", START + 9),
+        3: ("Other-Org", START + 1),
+    }
+    controller.tick(START)
+    assert [record.organization for record in controller.slots.values()] == [
+        "Other-Org",
+        "Other-Org",
+    ]
+    assert [call for call in github.calls if call[0] == "register"] == [
+        ("register", "Other-Org"),
+        ("register", "Other-Org"),
+    ]
+
+
+def test_a_waiting_vm_covers_only_its_own_organizations_jobs(multi):
+    controller, github, _, _ = multi()
+    controller.slots = {0: slot(5, organization="Other-Org")}
+    controller.save()
+    github.jobs = {
+        1: ("Other-Org", START + 1),
+        2: ("example-org", START + 3),
+        3: ("Other-Org", None),
+    }
+    # The waiting VM covers its organization's oldest job. Jobs without a queue time come last.
+    assert controller.unserved(github.queued()[0]) == ["example-org", "Other-Org"]
+    controller.slots[0].assigned = True
+    assert controller.unserved(github.queued()[0]) == ["Other-Org", "example-org", "Other-Org"]
+
+
+def test_a_registration_failure_skips_only_that_organization(multi):
+    controller, github, launcher, logs = multi()
+    publish(controller.limits, 3, START)
+    controller.settings = replace(controller.settings, maximum=3)
+    github.fail = {"register:Other-Org"}
+    github.jobs = {
+        1: ("Other-Org", START),
+        2: ("Other-Org", START + 1),
+        3: ("example-org", START + 2),
+    }
+    controller.tick(START)
+    assert [call for call in github.calls if call[0] == "register"] == [
+        ("register", "Other-Org"),
+        ("register", "example-org"),
+    ]
+    assert [record.organization for record in controller.slots.values()] == ["example-org"]
+    assert controller.counters.starts == {"register": 1, "started": 1}
+
+
+def test_a_polling_failure_is_counted_and_logged(make):
+    controller, github, _, logs = make()
+    github.fail = {"queued"}
+    controller.tick(START)
+    assert controller.counters.poll_errors == 1
+    assert f"Polling failed for {ORG}: poll failed" in logs
+
+
+def test_runner_calls_use_the_slots_organization(multi):
+    controller, github, launcher, _ = multi()
+    controller.slots = {0: slot(5, organization="Other-Org")}
+    launcher.running.add(0)
+    github.fail = {"remove"}
+    controller.observe(START)
+    controller.teardown(0, "test")
+    assert github.calls == [("busy", "Other-Org"), ("remove", "Other-Org")]
+    assert controller.orphans == {5: "Other-Org"}
+    github.fail = set()
+    github.calls = []
+    controller.retry_orphans()
+    assert github.calls == [("remove", "Other-Org")] and controller.orphans == {}
+
+
+def test_reconcile_covers_each_organization_and_reports_the_failed_ones(multi):
+    controller, github, _, logs = multi()
+    controller.slots = {
+        0: slot(None, 0, organization="Other-Org"),
+        1: slot(None, 1),
+        2: slot(None, 2, organization="gone-org"),
+    }
+    github.remotes = {"other-org": {9: "engsys-vm-host-a_0-aa", 8: "engsys-vm-host-a_7-zz"}}
+    github.fail = {"runners:example-org"}
+    with pytest.raises(vm.ApiError, match="example-org: list down"):
+        controller.reconcile()
+    assert controller.slots[0].runner == 9
+    # A listing failure keeps the organization's pending slot; an unserved one is dropped.
+    assert controller.slots[1].runner is None and 2 not in controller.slots
+    assert ("remove", "Other-Org") in github.calls and github.removed == [8]
+    github.fail = set()
+    controller.reconcile()
+    assert 1 not in controller.slots
+    assert controller.counters.teardowns == {"unregistered": 2}
+
+
+def test_reload_refuses_to_drop_an_organization_while_its_vms_run(loop, capsys):
+    write_settings(loop.path, MULTI)
+
+    def sleep(seconds):
+        write_settings(loop.path, VALUES | {"ENGSYS_VM_POLL_SEC": "30"})
+        loop.handlers[signal.SIGHUP]()
+
+    other = slot(5, organization="Other-Org").__dict__
+    (loop.tmp / "state.json").write_text(json.dumps({"slots": {"0": other}}))
+    loop.launcher.running.add(0)
+    loop.go(sleep, passes=2)
+    assert len(loop.clients) == 1
+    assert "dropping an organization they serve" in capsys.readouterr().err
+
+
+def test_reload_adds_an_organization_while_vms_run(loop):
+    def sleep(seconds):
+        write_settings(loop.path, MULTI)
+        loop.handlers[signal.SIGHUP]()
+
+    (loop.tmp / "state.json").write_text(json.dumps({"slots": {"0": slot(5).__dict__}}))
+    loop.launcher.running.add(0)
+    loop.go(sleep, passes=2)
+    assert loop.clients[-1].settings.organizations == ("example-org", "Other-Org")

@@ -4,7 +4,7 @@ Run jobs that fall outside the trusted host boundary in a separate virtual machi
 
 The host must expose hardware virtualization, `/dev/kvm`, to the host operating system. When the host is itself a guest, its hypervisor must allow nested virtualization. Some hypervisors require static memory for that. Size the host's memory for its normal workload plus the configured VM pool.
 
-VM runners register at organization level, because only an organization can have the dedicated runner group that keeps the VM pool apart from the host pool. Every repository in `ENGSYS_VM_REPOSITORIES` belongs to `ENGSYS_VM_ORGANIZATION`. A repository under a personal account cannot use the VM pool.
+VM runners register at organization level, because only an organization can have the dedicated runner group that keeps the VM pool apart from the host pool. One pool serves any number of organizations. List each repository in `ENGSYS_VM_REPOSITORIES` as `organization/name`, or as a bare name in `ENGSYS_VM_ORGANIZATION`. Install the registrar App on every listed organization, and create the runner group `ENGSYS_VM_RUNNER_GROUP` in each. Each organization's runners register in that organization, so a VM serves only jobs of the organization that registered it. All organizations share the pool's slots, memory budget, and pressure limit. When jobs of several organizations wait, VMs start for the oldest jobs first. A failed poll or registration in one organization does not delay the others. A repository under a personal account cannot use the VM pool.
 
 ## Job lifecycle
 
@@ -127,7 +127,7 @@ All limits, thresholds, windows, and hold times come from [deployment configurat
 
 The controller warns, without rejecting the settings, when the VM total plus `ENGSYS_RUNNER_SLOTS` × `ENGSYS_MEMORY_MAX_BYTES` exceeds total memory. The installer refuses to enable VMs when `/dev/kvm` is missing.
 
-A reload with invalid settings keeps the last valid settings and reports the error. A valid reload applies to the next start decision and leaves running VMs alone: each VM keeps the memory, disk, idle time, and lifetime it started with. A reload that changes `ENGSYS_VM_ORGANIZATION` or `ENGSYS_VM_HOST_ID` is refused while the controller has any VM record, including one still being registered or torn down, because the controller could no longer find those registrations. If a reload lowers a pool's maximum below its current limit, the limit drops to the new maximum. Raising the maximum lets the ladder climb with its normal holds.
+A reload with invalid settings keeps the last valid settings and reports the error. A valid reload applies to the next start decision and leaves running VMs alone: each VM keeps the memory, disk, idle time, and lifetime it started with. A reload that changes `ENGSYS_VM_HOST_ID`, or that drops an organization a VM record belongs to, is refused while the controller has any VM record, including one still being registered or torn down, because the controller could no longer find those registrations. Adding an organization takes effect on reload. If a reload lowers a pool's maximum below its current limit, the limit drops to the new maximum. Raising the maximum lets the ladder climb with its normal holds.
 
 ## Routing for a public repository
 
