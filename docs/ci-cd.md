@@ -31,6 +31,8 @@ Human attention is scarce, so people approve only what is high-risk:
 | Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes |
 | Deployment after that merge | Nobody: each host pulls the deployment branch and installs it |
 
+**Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards.
+
 **Restricted paths** are a narrow list that each repository records:
 - its workflows, CI scripts, and routing guard;
 - the lockfile of the trusted tools;
