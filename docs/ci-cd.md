@@ -12,10 +12,19 @@ Prevetted packages are the exception. A persistent runner may install a package 
 
 Two kinds of job may use the persistent runners, which are faster and cheaper. A repository may choose stricter placement, such as keeping its code jobs on the VM pool on its default branch, and records that in its own document:
 
-- **Jobs that run reviewed code.** Code on the protected default branch merged through a reviewed pull request. This holds for public repositories too.
+- **Jobs that run reviewed code.** Code on the protected default branch, where every merge needs a person's approval. This holds for public repositories too. A repository whose merges an automated reviewer may approve runs its default-branch code on single-use runners, as it would a pull request's.
 - **Jobs that read a pull request's files as data,** in the [data-only lane](#data-only-lane), from a workflow and tools that the pull request cannot change.
 
 A pull request controls its own workflow file. A job in a `pull_request` workflow can therefore run anything, whatever the default branch's version of that job does. That is why the data-only lane uses workflows the pull request cannot edit.
+
+## Human oversight
+
+Human attention is scarce, so these rules spend it only where the risk is high. A person approves:
+
+- every deployment, promotion, and release;
+- every change that weakens a gate or moves the trust boundary: runner routing, workflow triggers, permissions, secrets, deployment access, and the workflows and CI scripts that set them.
+
+Routine iterative work may be approved by an automated reviewer that escalates risky changes to a person. That covers ordinary code, tests, and new inline suppressions. The rules on this page therefore never rely on a person reviewing routine changes. They rely on mechanical controls: a pull request's code never runs on a persistent runner, gates fail when a threshold is lowered, and deployment needs a check that only an App can post.
 
 ## Runners
 
@@ -91,7 +100,7 @@ The data-only lane runs short checks of a pull request on the persistent runners
 
 1. **The workflow comes from the default branch.** Use `pull_request_target`, which always loads the workflow file from the base branch, so the pull request cannot change the job list, the steps, or the tools.
 2. **The tools come from the default branch.** Check out the default branch into `trusted/` at the workflow's own commit. Install each tool there from the default branch's hash-pinned lockfile, with no package source the pull request names and without installing any project from the pull request. Never run `uv`, a build backend, a script, or an action from the pull request's files. A dependency audit parses the pull request's lockfile as data, refuses any source other than the registry, and installs nothing from it.
-3. **The settings come from the default branch.** Pass every tool the default branch's settings explicitly, and turn off its discovery of settings and ignore files in the pull request's files. A person reviews every inline suppression a pull request adds, such as `noqa`, `nosec`, or an allow comment, so a pull request cannot silence its own findings unseen. Either a code owner reviews every file, or a check lists the suppressions the pull request adds and fails until a maintainer accepts them. Turning off inline suppressions altogether also meets this rule, where existing code allows it.
+3. **The settings come from the default branch.** Pass every tool the default branch's settings explicitly, and turn off its discovery of settings and ignore files in the pull request's files. A pull request cannot silence its own findings unseen: the reviewer, a person or an automated reviewer, sees every inline suppression it adds, such as `noqa`, `nosec`, or an allow comment. A check lists them for the reviewer, or the tool ignores inline suppressions where existing code allows it.
 4. **The files are inert.** Do not use a checkout action for the pull request's files. Fetch the pull request's commit into a fresh repository with Git's system and global settings disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`). List its tree from Git objects, and refuse the run if the tree holds a symbolic link or a submodule. Write out only regular files, without filters, text conversion, or Git LFS, so no attribute in the pull request can make Git run a command. Check the written files for links again before any tool runs.
 5. **The job has no authority.** Set `permissions: {}` for the workflow, and grant `contents: read` only to a job that needs it. Give the job no secrets and no deployment environment: a `pull_request_target` run's ref is the default branch, so an environment limited to the default branch would admit it.
 6. **The job cannot reach the runner's own state.** Run job processes so that they cannot read the runner's registration or credentials. Give each job a fresh home and temporary directory, no cache, and bounded output. Run every tool that can print what it finds with redaction on.
@@ -120,7 +129,7 @@ GitHub matches a required check by name, so any workflow in the repository can r
 - `Data-only gate` comes from the default branch's workflow.
 - The code lane's gate comes from the `pull_request` workflow, which the pull request can edit.
 
-Against a pull request that edits or imitates a gate, the control is a person's review of every change to workflows, CI scripts, and the settings and code they read, as [Repository setup](#repository-setup) describes. A later release adds a check that only an App can post, after it verifies the run's workflow, revision, attempt, and expected jobs. Promotion already relies on such a check.
+Against a pull request that edits or imitates a gate, the controls are a person's approval of every change to workflows and CI scripts, and a check that fails when a pull request lowers a threshold in the settings the gates read, as [Repository setup](#repository-setup) describes. A later release adds a check that only an App can post, after it verifies the run's workflow, revision, attempt, and expected jobs. Promotion already relies on such a check.
 
 ## Mutation
 
@@ -246,7 +255,7 @@ Each repository sets these up itself, and its CI/CD document records them. Organ
 | Runner groups | The host pool's group: selected repositories, each allowed workflow listed exactly. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
 | VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
-| Rulesets | The default branch requires a pull request, an approval, `Data-only gate`, and the code lane's gate. A person reviews every change to workflows, CI scripts, the settings and code they read, and every new inline suppression: by required code owner review, or by a rule the repository records, such as a gate that fails on those changes until a maintainer merges them by bypass. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists. All block force pushes and deletion. |
+| Rulesets | The default branch requires a pull request, an approval, `Data-only gate`, and the code lane's gate. The approval may come from an automated reviewer for routine work. A person approves the high-risk changes that [Human oversight](#human-oversight) lists: by required code owner review on those paths, or by a rule the repository records, such as a gate that fails on those changes until a maintainer merges them by bypass. A check fails when a pull request lowers a coverage, mutation, or other quality threshold. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists. All block force pushes and deletion. |
 | Code owners | `CODEOWNERS` covers `.github/`, every CI script, the tool and test settings the checks read (such as `pyproject.toml` and `conftest.py`), the code that computes coverage and mutation results, and the promotion and deployment code. |
 | Actions settings | Fork approval set to **Require approval for all external contributors**, the data-only lane's Actions policy, and no secrets or write tokens for workflows from forks. |
 | Secrets | In deployment environments with required reviewers. |
