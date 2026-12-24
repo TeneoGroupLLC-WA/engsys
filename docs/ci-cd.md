@@ -69,7 +69,7 @@ The guard is one job at the start of every workflow that has lane jobs. Its name
   | `code-runner` | `{"group": "<group>", "labels": "<label>"}` for a self-hosted pool, or `"<label>"` for GitHub-hosted |
   | `data-runner` | The same form, for the data-only lane |
   | `shards-per-job` | Mutation shards per job on the chosen code-lane runner |
-  | `pull-request-source` | `same-repository` or `fork` on a pull request event, from the head and base repositories; the guard fails if a pull request event lacks them |
+  | `pull-request-source` | `same-repository` or `fork` on a pull request event, from the head and base repositories. A missing head repository, as from a deleted fork, counts as a fork |
 
 - **Jobs read the answer** with `runs-on: ${{ fromJSON(needs.guard.outputs.code-runner) }}`, or `data-runner` in the data-only lane.
 - **It fails closed.** A missing or invalid label, group, or mutation setting fails the guard, and every job that needs it fails with it. An absent `ENGSYS_FALLBACK` or `ENGSYS_FALLBACK_FORCE` is normal and means no fallback. Any value other than `true` fails.
