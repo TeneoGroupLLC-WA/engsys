@@ -50,6 +50,7 @@ class Api:
     def __init__(self, owners=("example-org",)):
         self.routes = {}
         self.calls = []
+        self.headers = []
         for number, owner in enumerate(owners, 1):
             self.add("GET", f"/orgs/{owner}/installation", {"id": number})
             self.add(
@@ -64,9 +65,12 @@ class Api:
     def __call__(self, request, timeout):
         path = request.full_url.removeprefix(monitor.API)
         body = json.loads(request.data) if request.data else None
-        self.calls.append((request.get_method(), path, body))
-        default = 404 if request.get_method() == "GET" else None
-        answer = self.routes.get((request.get_method(), path), default)
+        assert request.method in ("GET", "POST", "PATCH", "DELETE")
+        assert timeout == 20
+        self.calls.append((request.method, path, body))
+        self.headers.append(request.get_header("Authorization"))
+        default = 404 if request.method == "GET" else None
+        answer = self.routes.get((request.method, path), default)
         if isinstance(answer, int):
             raise urllib.error.HTTPError(request.full_url, answer, "error", {}, None)
         if isinstance(answer, BaseException):
@@ -154,58 +158,121 @@ def test_parse_ignores_other_engsys_settings():
     assert settings(ENGSYS_RUNNER_USER="ci-runner") == SETTINGS
 
 
+REPOSITORY_LIST = "Name each repository in ENGSYS_MONITOR_REPOSITORIES as owner/name."
+KEY_MESSAGE = "Set ENGSYS_MONITOR_APP_KEY_FILE to an absolute path under /etc."
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"ENGSYS_MONITOR_TYPO": "1"}, "Unknown monitor setting ENGSYS_MONITOR_TYPO"),
-        ({"ENGSYS_MONITOR_APP_ID": None}, "ENGSYS_MONITOR_APP_ID"),
-        ({"ENGSYS_MONITOR_APP_ID": "0"}, "ENGSYS_MONITOR_APP_ID"),
-        ({"ENGSYS_MONITOR_APP_KEY_FILE": None}, "APP_KEY_FILE to an absolute path under /etc"),
-        ({"ENGSYS_MONITOR_APP_KEY_FILE": "/srv/app.pem"}, "under /etc"),
-        ({"ENGSYS_MONITOR_APP_KEY_FILE": "/etc/../app.pem"}, "under /etc"),
-        ({"ENGSYS_MONITOR_APP_KEY_FILE": "/etcx/app.pem"}, "under /etc"),
-        ({"ENGSYS_MONITOR_REPOSITORIES": None}, "to all or to owner/name entries"),
-        ({"ENGSYS_MONITOR_REPOSITORIES": " , "}, "to all or to owner/name entries"),
-        ({"ENGSYS_MONITOR_REPOSITORIES": "alpha"}, "in ENGSYS_MONITOR_REPOSITORIES as owner"),
-        ({"ENGSYS_MONITOR_REPOSITORIES": "all,example-org/alpha"}, "as owner/name"),
-        ({"ENGSYS_MONITOR_REPOSITORIES": "example-org/.."}, "as owner/name"),
-        ({"ENGSYS_MONITOR_REPOSITORIES": "example-org/."}, "as owner/name"),
-        ({"ENGSYS_MONITOR_REPOSITORIES": "-bad/alpha"}, "as owner/name"),
-        ({"ENGSYS_MONITOR_RESTART": "example-org/alpha"}, "of ENGSYS_MONITOR_RESTART as"),
-        ({"ENGSYS_MONITOR_RESTART": "example-org/alpha:ci.sh"}, "owner/name:workflow.yml"),
-        ({"ENGSYS_MONITOR_SCHEDULED": "alpha:ci.yml"}, "in ENGSYS_MONITOR_SCHEDULED as"),
-        ({"ENGSYS_MONITOR_VM_METRICS": "ftp://vm.example.org/m"}, "VM_METRICS to http"),
+        ({"ENGSYS_MONITOR_TYPO": "1"}, "Unknown monitor setting ENGSYS_MONITOR_TYPO."),
+        (
+            {"ENGSYS_MONITOR_TYPO": "1", "ENGSYS_MONITOR_A": "1"},
+            "Unknown monitor setting ENGSYS_MONITOR_A.",
+        ),
+        ({"ENGSYS_MONITOR_APP_ID": None}, "Set ENGSYS_MONITOR_APP_ID to the monitor App's ID."),
+        ({"ENGSYS_MONITOR_APP_ID": "0"}, "Set ENGSYS_MONITOR_APP_ID to the monitor App's ID."),
+        ({"ENGSYS_MONITOR_APP_KEY_FILE": None}, KEY_MESSAGE),
+        ({"ENGSYS_MONITOR_APP_KEY_FILE": "/srv/app.pem"}, KEY_MESSAGE),
+        ({"ENGSYS_MONITOR_APP_KEY_FILE": "/etc/../app.pem"}, KEY_MESSAGE),
+        ({"ENGSYS_MONITOR_APP_KEY_FILE": "/etcx/app.pem"}, KEY_MESSAGE),
+        (
+            {"ENGSYS_MONITOR_REPOSITORIES": None},
+            "Set ENGSYS_MONITOR_REPOSITORIES to all or to owner/name entries.",
+        ),
+        (
+            {"ENGSYS_MONITOR_REPOSITORIES": " , "},
+            "Set ENGSYS_MONITOR_REPOSITORIES to all or to owner/name entries.",
+        ),
+        ({"ENGSYS_MONITOR_REPOSITORIES": "alpha"}, REPOSITORY_LIST),
+        ({"ENGSYS_MONITOR_REPOSITORIES": "all,example-org/alpha"}, REPOSITORY_LIST),
+        ({"ENGSYS_MONITOR_REPOSITORIES": "example-org/.."}, REPOSITORY_LIST),
+        ({"ENGSYS_MONITOR_REPOSITORIES": "example-org/."}, REPOSITORY_LIST),
+        ({"ENGSYS_MONITOR_REPOSITORIES": "-bad/alpha"}, REPOSITORY_LIST),
+        (
+            {"ENGSYS_MONITOR_RESTART": "example-org/alpha"},
+            "Write each entry of ENGSYS_MONITOR_RESTART as owner/name:workflow.yml.",
+        ),
+        (
+            {"ENGSYS_MONITOR_RESTART": "example-org/alpha:ci.sh"},
+            "Write each entry of ENGSYS_MONITOR_RESTART as owner/name:workflow.yml.",
+        ),
+        (
+            {"ENGSYS_MONITOR_SCHEDULED": "alpha:ci.yml"},
+            "Name each repository in ENGSYS_MONITOR_SCHEDULED as owner/name.",
+        ),
+        (
+            {"ENGSYS_MONITOR_VM_METRICS": "ftp://vm.example.org/m"},
+            "Set ENGSYS_MONITOR_VM_METRICS to http or https metrics URLs.",
+        ),
         (
             {"ENGSYS_MONITOR_VM_METRICS": "http://vm.example.org/m,ftp://x.example.org"},
-            "VM_METRICS",
+            "Set ENGSYS_MONITOR_VM_METRICS to http or https metrics URLs.",
         ),
-        ({"ENGSYS_MONITOR_VM_LABEL": None}, "Set ENGSYS_MONITOR_VM_LABEL to the pool's"),
-        ({"ENGSYS_MONITOR_HOST_LABEL": "vm"}, "ENGSYS_MONITOR_HOST_LABEL"),
-        ({"ENGSYS_MONITOR_VM_CANARY": None}, "Set ENGSYS_MONITOR_VM_CANARY to one"),
+        (
+            {"ENGSYS_MONITOR_VM_LABEL": None},
+            "Set ENGSYS_MONITOR_VM_LABEL to the pool's runner label.",
+        ),
+        (
+            {"ENGSYS_MONITOR_HOST_LABEL": "vm"},
+            "Set ENGSYS_MONITOR_HOST_LABEL to the pool's runner label.",
+        ),
+        (
+            {"ENGSYS_MONITOR_VM_CANARY": None},
+            "Set ENGSYS_MONITOR_VM_CANARY to one owner/name:workflow.yml.",
+        ),
+        (
+            {"ENGSYS_MONITOR_VM_CANARY": "example-org/a:c.sh"},
+            "Write each entry of ENGSYS_MONITOR_VM_CANARY as owner/name:workflow.yml.",
+        ),
         (
             {"ENGSYS_MONITOR_VM_CANARY": "example-org/a:c.yml,example-org/b:c.yml"},
-            "VM_CANARY to one owner/name:workflow.yml",
+            "Set ENGSYS_MONITOR_VM_CANARY to one owner/name:workflow.yml.",
         ),
         (
             {"ENGSYS_MONITOR_VM_METRICS": None, "ENGSYS_MONITOR_HOST_METRICS": ""},
-            "at least one pool",
+            "Set the metrics endpoints of at least one pool.",
         ),
-        ({"ENGSYS_MONITOR_ACT": "yes"}, "ENGSYS_MONITOR_ACT to true or false"),
-        ({"ENGSYS_MONITOR_POLL_SEC": "9"}, "Set ENGSYS_MONITOR_POLL_SEC from 10 to 3600"),
-        ({"ENGSYS_MONITOR_POLL_SEC": "3601"}, "POLL_SEC from 10 to 3600"),
-        ({"ENGSYS_MONITOR_POLL_SEC": "060"}, "POLL_SEC"),
-        ({"ENGSYS_MONITOR_QUEUE_SEC": "-1"}, "QUEUE_SEC from 60 to 86400"),
-        ({"ENGSYS_MONITOR_STALE_SEC": "9"}, "STALE_SEC from 10"),
-        ({"ENGSYS_MONITOR_FALLBACK_AFTER_SEC": "86401"}, "FALLBACK_AFTER_SEC from 0 to 86400"),
-        ({"ENGSYS_MONITOR_RECOVER_SEC": "86401"}, "RECOVER_SEC"),
-        ({"ENGSYS_MONITOR_CANARY_INTERVAL_SEC": "59"}, "CANARY_INTERVAL_SEC from 60"),
-        ({"ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC": "86399"}, "MAX_AGE_SEC from 86400 to 7776000"),
-        ({"ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC": "7776001"}, "SCHEDULE_MAX_AGE_SEC"),
+        ({"ENGSYS_MONITOR_ACT": "yes"}, "Set ENGSYS_MONITOR_ACT to true or false."),
+        ({"ENGSYS_MONITOR_POLL_SEC": "9"}, "Set ENGSYS_MONITOR_POLL_SEC from 10 to 3600."),
+        ({"ENGSYS_MONITOR_POLL_SEC": "3601"}, "Set ENGSYS_MONITOR_POLL_SEC from 10 to 3600."),
+        ({"ENGSYS_MONITOR_POLL_SEC": "060"}, "Set ENGSYS_MONITOR_POLL_SEC from 10 to 3600."),
+        ({"ENGSYS_MONITOR_POLL_SEC": "1234567890"}, "Set ENGSYS_MONITOR_POLL_SEC from 10 to 3600."),
+        ({"ENGSYS_MONITOR_QUEUE_SEC": "-1"}, "Set ENGSYS_MONITOR_QUEUE_SEC from 60 to 86400."),
+        ({"ENGSYS_MONITOR_STALE_SEC": "9"}, "Set ENGSYS_MONITOR_STALE_SEC from 10 to 86400."),
+        (
+            {"ENGSYS_MONITOR_FALLBACK_AFTER_SEC": "86401"},
+            "Set ENGSYS_MONITOR_FALLBACK_AFTER_SEC from 0 to 86400.",
+        ),
+        (
+            {"ENGSYS_MONITOR_RECOVER_SEC": "86401"},
+            "Set ENGSYS_MONITOR_RECOVER_SEC from 0 to 86400.",
+        ),
+        (
+            {"ENGSYS_MONITOR_CANARY_INTERVAL_SEC": "59"},
+            "Set ENGSYS_MONITOR_CANARY_INTERVAL_SEC from 60 to 86400.",
+        ),
+        (
+            {"ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC": "86399"},
+            "Set ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC from 86400 to 7776000.",
+        ),
+        (
+            {"ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC": "7776001"},
+            "Set ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC from 86400 to 7776000.",
+        ),
     ],
 )
 def test_parse_rejects_invalid_settings(change, message):
-    with pytest.raises(monitor.SettingsError, match=message):
+    with pytest.raises(monitor.SettingsError) as raised:
         settings(**change)
+    assert str(raised.value) == message
+
+
+def test_parse_reads_a_host_pool_after_an_unset_vm_pool():
+    parsed = settings(ENGSYS_MONITOR_VM_METRICS=None)
+    assert [pool.name for pool in parsed.pools] == ["host"]
+    assert parsed.pools[0].endpoints == ("https://host.example.org/metrics",)
+    assert parsed.pools[0].canary == ("example-org/alpha", "canary.yml")
 
 
 def test_restartable_compares_repositories_without_case():
@@ -219,8 +286,9 @@ def test_read_env_reads_assignments_and_rejects_invalid_lines(tmp_path):
     assert monitor.read_env(path) == {"ENGSYS_MONITOR_ACT": "true", "ENGSYS_Y": "a=b"}
     for text in ("OTHER=1\n", "ENGSYS_A\n", "ENGSYS_A=1\nENGSYS_A=2\n", "engsys_a=1\n"):
         path.write_text(text)
-        with pytest.raises(monitor.SettingsError, match="invalid line"):
+        with pytest.raises(monitor.SettingsError) as raised:
             monitor.read_env(path)
+        assert str(raised.value) == "The monitor settings file has an invalid line."
 
 
 def test_read_env_accepts_spaces_around_key_only_when_stripped(tmp_path):
@@ -282,16 +350,18 @@ def test_check_private_accepts_a_root_only_key(stats):
 )
 def test_check_private_refuses_keys_others_can_reach(stats, path, value):
     stats[path] = value
-    with pytest.raises(monitor.SettingsError, match="root's, mode 0600") as raised:
+    with pytest.raises(monitor.SettingsError) as raised:
         monitor.check_private(Path(KEY))
-    assert KEY not in str(raised.value)
+    assert str(raised.value) == (
+        "The monitor App's key must be root's, mode 0600, in folders only root can change."
+    )
 
 
 def test_check_private_hides_the_path_of_a_missing_key(stats):
     del stats[KEY]
-    with pytest.raises(monitor.SettingsError, match="cannot be read") as raised:
+    with pytest.raises(monitor.SettingsError) as raised:
         monitor.check_private(Path(KEY))
-    assert "app.pem" not in str(raised.value)
+    assert str(raised.value) == "The monitor App's key cannot be read."
     stats[KEY] = fake_stat(0o100600)
     del stats["/etc"]
     with pytest.raises(monitor.SettingsError, match="cannot be read"):
@@ -334,9 +404,9 @@ def test_sign_rs256_reports_failures_without_the_key_path(monkeypatch, result):
         return result
 
     monkeypatch.setattr(monitor.subprocess, "run", run)
-    with pytest.raises(monitor.ApiError, match="could not sign") as raised:
+    with pytest.raises(monitor.ApiError) as raised:
         monitor.sign_rs256(Path(KEY), b"data")
-    assert "app.pem" not in str(raised.value)
+    assert str(raised.value) == "The monitor App's key could not sign a token."
 
 
 def test_sign_rs256_signs_with_a_real_key(tmp_path):
@@ -353,8 +423,14 @@ def test_parse_time_reads_github_times():
     assert monitor.parse_time(iso(NOW)) == NOW
     assert monitor.parse_time("2027-01-15T08:00:00+00:00") == 1800000000.0
     for value in (None, 5, "yesterday"):
-        with pytest.raises(monitor.ApiError, match="missing or invalid time"):
+        with pytest.raises(monitor.ApiError) as raised:
             monitor.parse_time(value)
+        assert str(raised.value) == "GitHub sent a missing or invalid time."
+
+
+def test_encode_drops_padding():
+    assert monitor.encode(b"a") == "YQ"
+    assert monitor.encode(b"\xfb\xff") == "-_8"
 
 
 def test_the_opener_refuses_redirects():
@@ -397,6 +473,8 @@ def test_token_asks_only_for_the_monitor_permissions_and_is_cached():
         .replace(" ", "")
         .encode()
     )
+    jwt = f"{data.decode()}.{monitor.encode(b'signature')}"
+    assert api.headers == [f"Bearer {jwt}", f"Bearer {jwt}"]
     assert api.calls == [
         ("GET", "/orgs/Example-Org/installation", None),
         (
@@ -433,7 +511,8 @@ def test_token_is_renewed_five_minutes_before_it_expires():
         ([], None, "no usable installation for example-org"),
         ({"id": "7"}, None, "no usable installation"),
         ({"id": True}, None, "no usable installation"),
-        ({"id": 0}, None, "no usable installation"),
+        ({"id": 0}, {"token": TOKEN, "expires_at": iso(NOW)}, "no usable installation for"),
+        ({"id": -1}, {"token": TOKEN, "expires_at": iso(NOW)}, "no usable installation for"),
         ({"id": 1}, [], "no usable installation token for example-org"),
         ({"id": 1}, {"token": "short", "expires_at": iso(NOW)}, "no usable installation token"),
         ({"id": 1}, {"token": TOKEN + " x", "expires_at": iso(NOW)}, "installation token"),
@@ -451,7 +530,7 @@ def test_token_rejects_unusable_answers(installation, granted, message):
 
 def test_token_accepts_dotted_tokens_and_the_smallest_id():
     api = Api()
-    token = "ghs_1." + "a-b" * 7
+    token = "ghs_1.Z" + "a-b" * 7
     api.add("POST", "/app/installations/1/access_tokens", {"token": token, "expires_at": iso(NOW)})
     assert client(api).token("example-org") == token
 
@@ -553,22 +632,25 @@ def test_owners_and_public_list_the_installed_public_repositories(monkeypatch):
     )
     github = client(api)
     assert github.owners() == ["example-org", "other-org"]
+    jwt = github.jwt()
+    assert api.headers[0] == f"Bearer {jwt}"
     assert github.public("example-org") == ["example-org/alpha"]
     assert api.calls[0][1] == "/app/installations?per_page=100"
+    assert api.calls[-1][1] == "/installation/repositories?per_page=100&page=1"
+    assert api.headers[-1] == f"Bearer {TOKEN}"
 
 
 def test_public_reads_every_page(monkeypatch):
     monkeypatch.setattr(monitor, "PAGE", 1)
     monkeypatch.setattr(monitor, "MAX_PAGES", 3)
     api = Api()
-    for page, name in ((1, "a"), (2, "b")):
+    for page, name in ((1, "a"), (2, "b"), (3, "c"), (4, "d")):
         api.add(
             "GET",
             f"/installation/repositories?per_page=1&page={page}",
             {"repositories": [{"full_name": f"example-org/{name}", "private": False}]},
         )
-    api.add("GET", "/installation/repositories?per_page=1&page=3", {"repositories": []})
-    assert client(api).public("example-org") == ["example-org/a", "example-org/b"]
+    assert client(api).public("example-org") == ["example-org/a", "example-org/b", "example-org/c"]
 
 
 def test_variable_reads_the_fallback_variable_or_none():
@@ -716,13 +798,13 @@ def test_online_looks_for_an_online_runner_with_the_label():
 def test_samples_read_one_metric_with_labels():
     text = (
         "# HELP engsys_vm_busy VMs.\n"
+        "engsys_vm_busy nope\n"
         "engsys_vm_busy 2\n"
+        "engsys_vm_busy\n"
         '  engsys_vm_busy{pool="a",x="q\\"uote"} 1e1 1700000000\n'
         "engsys_vm_busy_total 9\n"
         "engsys_vm_busy NaN\n"
         "engsys_vm_busy +Inf\n"
-        "engsys_vm_busy nope\n"
-        "engsys_vm_busy\n"
         "other 1\n"
     )
     assert monitor.samples(text, "engsys_vm_busy") == [
@@ -1659,3 +1741,165 @@ def test_the_program_runs_isolated():
     )
     assert result.returncode == 0
     assert "ENGSYS_FALLBACK" in result.stdout or "usage" in result.stdout
+
+
+# Further checks of each step's details
+
+
+def test_a_timed_out_canary_fails_even_when_the_next_cannot_start():
+    api = canary_api(r40={"status": "queued"})
+    api.add("POST", "/repos/example-org/alpha/actions/workflows/canary.yml/dispatches", 422)
+    state = monitor.PoolState(down=True, canary_run=40, canary_at=NOW - 900)
+    with pytest.raises(monitor.ApiError):
+        monitor.run_canary(client(api), VM, state, SETTINGS, NOW)
+    assert (state.canary, state.canary_run, state.canary_at) == ("failure", None, NOW - 900)
+
+
+def test_check_schedules_counts_each_error_and_goes_on():
+    chosen = settings(
+        ENGSYS_MONITOR_SCHEDULED="example-org/alpha:a.yml,example-org/alpha:b.yml,"
+        "example-org/alpha:c.yml"
+    )
+    api = Api()
+    api.add(
+        "GET",
+        "/repos/example-org/alpha/actions/workflows/c.yml/runs"
+        "?event=schedule&status=success&per_page=1",
+        {"workflow_runs": []},
+    )
+    report = monitor.Report(now=NOW, act=True)
+    monitor.check_schedules(client(api, chosen), chosen, report)
+    assert report.errors == 2
+    assert report.schedules == {("example-org/alpha", "c.yml"): None}
+
+
+def test_every_failed_step_of_a_pass_is_counted(world, capsys):
+    world.pages[HOST.endpoints[0]] = None
+    for name in ("alpha", "beta"):
+        world.api.add("POST", f"/repos/example-org/{name}/actions/variables", 403)
+    world.api.add("POST", "/repos/example-org/alpha/actions/workflows/canary.yml/dispatches", 422)
+    world.api.add("GET", "/repos/example-org/alpha/actions/runs/9", 500)
+    world.api.add("GET", "/repos/example-org/alpha/actions/runs/8", 500)
+    world.api.add(
+        "GET",
+        "/repos/example-org/beta/actions/runs/7",
+        {"status": "completed", "conclusion": "success", "run_attempt": 2},
+    )
+    state = monitor.State(
+        pools={"host": monitor.PoolState(since=NOW - 300)},
+        restarts={
+            "example-org/alpha#9": item(),
+            "example-org/alpha#8": item(id=8),
+            "example-org/beta#7": item(id=7, repository="example-org/beta"),
+        },
+    )
+    report = run(world, state)
+    assert report.errors == 5
+    assert set(state.restarts) == {"example-org/alpha#9", "example-org/alpha#8"}
+    assert state.restarted == ["example-org/beta#7"]
+    assert "Could not restart run 9 in example-org/alpha" in capsys.readouterr().err
+
+
+def test_each_failed_delete_is_counted(world):
+    for name in ("alpha", "beta"):
+        world.api.add(
+            "GET", f"/repos/example-org/{name}/actions/variables/ENGSYS_FALLBACK", {"value": "true"}
+        )
+        world.api.add("DELETE", f"/repos/example-org/{name}/actions/variables/ENGSYS_FALLBACK", 500)
+    state = monitor.State(fallback=True)
+    report = run(world, state)
+    assert report.errors == 2
+    assert report.fallback == 2
+    assert state.fallback is True
+
+
+def test_a_down_pools_canary_runs_once_per_interval(world):
+    world.pages[VM.endpoints[0]] = None
+    state = monitor.State(pools={"vm": monitor.PoolState(down=True)})
+    run(world, state)
+    assert (state.pools["vm"].canary_run, state.pools["vm"].canary_at) == (41, NOW)
+    world.api.add(
+        "GET",
+        "/repos/example-org/alpha/actions/runs/41",
+        {"status": "completed", "conclusion": "success"},
+    )
+    run(world, state, now=NOW + 899)
+    dispatches = [call for call in writes(world.api) if call[1].endswith("/dispatches")]
+    assert len(dispatches) == 1
+    assert state.pools["vm"].canary == "success"
+
+
+def test_acting_recovery_waits_for_a_passing_canary(world):
+    state = monitor.State(
+        pools={"vm": monitor.PoolState(down=True, clear_since=NOW - 900, taken=NOW)},
+        fallback=True,
+    )
+    report = run(world, state)
+    assert report.down["vm"] is True
+
+
+def test_a_pass_reports_its_settings_and_joined_conditions(world, capsys):
+    world.pages[HOST.endpoints[0]] = host_text(generated=NOW - 500)
+    world.api.add(
+        "GET",
+        "/orgs/example-org/actions/runners?per_page=100&page=1",
+        {"runners": [{"status": "offline", "labels": [{"name": "engsys-host"}]}]},
+    )
+    state = monitor.State()
+    report = run(world, state)
+    assert report.schedule_max_age == 1209600
+    assert report.pools["host"] == ["stale", "offline"]
+    assert capsys.readouterr().out == "engsys monitor: The host pool shows: stale, offline.\n"
+    state.pools["host"].since = NOW - 300
+    run(world, state)
+    assert capsys.readouterr().err == "engsys monitor: The host pool is down: stale, offline.\n"
+
+
+def test_main_shows_help(capsys):
+    with pytest.raises(SystemExit):
+        monitor.main(["--help"])
+    out = capsys.readouterr().out
+    assert "Fall back to GitHub-hosted runners while a self-hosted pool is down." in out
+    assert "the metrics textfile to write" in out
+
+
+def test_main_passes_the_settings_on_and_reads_the_default_state(host_files, monkeypatch):
+    seen = []
+    monkeypatch.setattr(monitor, "check_private", lambda key: seen.append(("key", key)))
+    monkeypatch.setattr(monitor, "load_state", lambda path: seen.append(("state", path)) or None)
+    monkeypatch.setattr(monitor, "save_state", lambda path, state: seen.append(("save", path)))
+    monkeypatch.setattr(
+        monitor, "run_pass", lambda *a, now, save: monitor.Report(now=now, act=True)
+    )
+    made = []
+    arguments = ["--settings", str(host_files.settings), str(host_files.output)]
+    assert monitor.main(arguments, clock=lambda: NOW, make=made.append) == 0
+    assert made == [SETTINGS]
+    assert seen == [
+        ("key", Path(KEY)),
+        ("state", Path("/var/lib/engsys-monitor/state.json")),
+        ("save", Path("/var/lib/engsys-monitor/state.json")),
+    ]
+
+
+def test_main_keeps_what_a_pass_saved_before_it_failed(host_files, monkeypatch):
+    def run_pass(settings, state, github, *, now, save):
+        state.fallback = True
+        save()
+        raise OSError("disk")
+
+    monkeypatch.setattr(monitor, "run_pass", run_pass)
+    assert monitor.main(argv(host_files), clock=lambda: NOW, make=lambda s: None) == 1
+    assert monitor.load_state(host_files.state).fallback is True
+    text = host_files.output.read_text()
+    assert "engsys_monitor_errors 1\n" in text
+    assert "engsys_monitor_act 0\n" in text
+
+
+def test_main_counts_a_failure_after_a_pass_with_errors(host_files, monkeypatch):
+    monkeypatch.setattr(
+        monitor, "run_pass", lambda *a, now, save: monitor.Report(now=now, act=True, errors=2)
+    )
+    monkeypatch.setattr(monitor, "save_state", lambda path, state: (_ for _ in ()).throw(OSError()))
+    assert monitor.main(argv(host_files), clock=lambda: NOW, make=lambda s: None) == 1
+    assert "engsys_monitor_errors 3\n" in host_files.output.read_text()

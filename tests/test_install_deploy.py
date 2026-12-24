@@ -326,3 +326,93 @@ def test_release_runs_as_a_module_from_its_folder(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "--settings-dir" in result.stdout
+
+
+def test_apply_passes_each_component_its_settings(monkeypatch, tmp_path, capsys):
+    folder = tmp_path / "settings"
+    folder.mkdir()
+    for name in ("deploy.env", "pressure.env", "vm.env"):
+        (folder / name).write_text("")
+    calls = []
+    monkeypatch.setattr(
+        deploy_apply,
+        "read_env",
+        lambda path: {"FILE": path.name, "ENGSYS_METRICS_TEXTFILE_DIR": f"/x/{path.stem}"},
+    )
+    monkeypatch.setattr(
+        deploy_apply.pressure, "total_memory_mib", lambda proc: calls.append(proc) or 4096
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_pressure,
+        "install",
+        lambda values, exporter, total, apply: calls.append(
+            ("pressure", values["FILE"], exporter, total, apply)
+        ),
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_vm,
+        "pending",
+        lambda values, source: calls.append(("pending", values["FILE"], source)) or "none",
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_vm,
+        "enabled",
+        lambda values: calls.append(("enabled", values["FILE"])) or True,
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_vm,
+        "install",
+        lambda values, apply, source, restart: calls.append(
+            ("vm", values["FILE"], apply, source, restart)
+        ),
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_deploy,
+        "install",
+        lambda values, apply, root, start: calls.append(
+            ("deploy", values["FILE"], apply, root, start)
+        ),
+    )
+    source = Path("/releases/x/install")
+    deploy_apply.apply(folder, source)
+    assert calls == [
+        deploy_apply.pressure.PROC,
+        ("pressure", "pressure.env", Path("/x/pressure"), 4096, True),
+        ("pending", "vm.env", source),
+        ("enabled", "vm.env"),
+        ("vm", "vm.env", True, source, False),
+        ("deploy", "deploy.env", True, Path("/releases/x"), False),
+    ]
+    assert capsys.readouterr().out == (
+        "Pressure governor: apply.\nVM pool: reload.\nDeploy service: apply.\n"
+    )
+
+
+def test_apply_explains_why_it_will_not_turn_the_pool_off(components, monkeypatch):
+    (components.folder / "vm.env").write_text("")
+    monkeypatch.setattr(deploy_apply.install_vm, "pending", lambda values, source: "disable")
+    with pytest.raises(deploy_apply.InstallError) as raised:
+        deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert str(raised.value) == (
+        "vm.env turns the VM pool off, which ends running VM jobs. Turn it off with "
+        "the VM installer by hand, or remove vm.env to leave the pool alone."
+    )
+
+
+def test_apply_main_checks_the_release_and_needs_its_settings(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(deploy_apply.os, "geteuid", lambda: 1000)
+    assert deploy_apply.main(["--settings-dir", str(tmp_path)]) == 1
+    assert capsys.readouterr().err == (
+        "Release apply stopped: The deploy service applies releases as root.\n"
+    )
+    monkeypatch.setattr(deploy_apply.os, "geteuid", lambda: 0)
+    versions = []
+    monkeypatch.setattr(deploy_apply, "require_ubuntu", lambda *given: versions.append(given))
+    monkeypatch.setattr(deploy_apply, "apply", lambda folder, source: None)
+    assert deploy_apply.main(["--settings-dir", str(tmp_path)]) == 0
+    assert versions == [("24.04", "26.04")]
+    with pytest.raises(SystemExit):
+        deploy_apply.main([])
+    with pytest.raises(SystemExit):
+        deploy_apply.main(["--help"])
+    assert "Apply a staged engsys release to this host." in capsys.readouterr().out

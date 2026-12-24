@@ -31,8 +31,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from pathlib import Path
-from tempfile import NamedTemporaryFile
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 SETTINGS = Path("/etc/engsys/monitor/settings.env")
@@ -49,6 +48,7 @@ REMEMBER = 500
 VARIABLE = "ENGSYS_FALLBACK"
 KEY_ROOT = "/etc"
 POOLS = ("vm", "host")
+SELF_HOSTED = frozenset({"self-hosted"})
 POOL_PARTS = ("METRICS", "LABEL", "CANARY")
 CONDITIONS = ("scrape", "stale", "queue", "offline", "canary")
 TIMESTAMP = {
@@ -64,6 +64,13 @@ APP_ID = re.compile(r"[1-9][0-9]{0,11}")
 PATH = re.compile(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
 SAMPLE = re.compile(r"([A-Za-z_:][A-Za-z0-9_:]*)(?:\{(.*)\})?[ \t]+(\S+)(?:[ \t]+\S+)?")
 PAIR = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
+HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "engsys-monitor",
+}
+JSON = {"Content-Type": "application/json"}
+AGENT = {"User-Agent": "engsys-monitor"}
 # Setting: (default, lowest, highest), in seconds.
 NUMBERS = {
     "ENGSYS_MONITOR_POLL_SEC": (60, 10, 3600),
@@ -284,7 +291,7 @@ def parse_time(value: object) -> float:
     if not isinstance(value, str):
         raise ApiError("GitHub sent a missing or invalid time.")
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(value).timestamp()
     except ValueError as error:
         raise ApiError("GitHub sent a missing or invalid time.") from error
 
@@ -332,11 +339,9 @@ class GitHub:
             data=data,
             method=method,
             headers={
-                "Accept": "application/vnd.github+json",
+                **HEADERS,
                 "Authorization": f"Bearer {bearer}",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "engsys-monitor",
-                **({"Content-Type": "application/json"} if data is not None else {}),
+                **(JSON if data is not None else {}),
             },
         )
         try:
@@ -426,11 +431,11 @@ class GitHub:
 
 
 def log(message: str) -> None:
-    print(f"engsys monitor: {message}", flush=True)
+    print(f"engsys monitor: {message}")
 
 
 def warn(message: str) -> None:
-    print(f"engsys monitor: {message}", file=sys.stderr, flush=True)
+    print(f"engsys monitor: {message}", file=sys.stderr)
 
 
 def covered(github: GitHub, settings: Settings) -> list[str]:
@@ -466,19 +471,19 @@ def scan(github: GitHub, repositories: list[str], labels: set[str]) -> Jobs:
             for run in github.pages(f"{base}?status={status}", "workflow_runs"):
                 runs[int(run["id"])] = run
         for identifier, run in runs.items():
-            waits = False
-            for job in github.pages(f"{base}/{identifier}/jobs?filter=latest", "jobs"):
-                wanted = set(job["labels"])
-                for label in wanted & labels:
+            found = github.pages(f"{base}/{identifier}/jobs?filter=latest", "jobs")
+            for job in found:
+                for label in set(job["labels"]) & labels:
                     if job["status"] == "queued":
                         created = parse_time(job["created_at"])
                         jobs.oldest[label] = min(jobs.oldest.get(label, created), created)
                     elif job["status"] == "in_progress" and job.get("started_at"):
                         began = parse_time(job["started_at"])
                         jobs.started[label] = max(jobs.started.get(label, began), began)
-                if job["status"] == "queued" and wanted & (labels | {"self-hosted"}):
-                    waits = True
-            if waits:
+            if any(
+                job["status"] == "queued" and set(job["labels"]) & (labels | SELF_HOSTED)
+                for job in found
+            ):
                 jobs.waiting.append(record(name, run))
     return jobs
 
@@ -492,7 +497,7 @@ def record(name: str, run: Any) -> dict[str, Any]:
         "attempt": int(run["run_attempt"]),
         "head_sha": str(run["head_sha"]),
         "branch": run.get("head_branch"),
-        "workflow": str(run["path"]).rsplit("/", 1)[-1],
+        "workflow": PurePosixPath(str(run["path"])).name,
         "pull": int(pulls[0]["number"]) if pulls else None,
         "pull_head": str(pulls[0]["head"]["sha"]) if pulls else None,
         "stage": "recorded",
@@ -521,13 +526,13 @@ def samples(text: str, wanted: str) -> list[tuple[dict[str, str], float]]:
         except ValueError:
             continue
         if math.isfinite(value):
-            found.append((dict(PAIR.findall(match.group(2) or "")), value))
+            found.append((dict(PAIR.findall(str(match.group(2)))), value))
     return found
 
 
 def scrape(url: str, opener: Opener = open_url) -> str | None:
     """Read a metrics endpoint, or None when it cannot be read."""
-    request = urllib.request.Request(url, headers={"User-Agent": "engsys-monitor"})  # noqa: S310
+    request = urllib.request.Request(url, headers=AGENT)  # noqa: S310
     try:
         with opener(request, timeout=SCRAPE_TIMEOUT) as response:
             return bytes(response.read(SCRAPE_BYTES)).decode("utf-8")
@@ -576,19 +581,17 @@ def load_state(path: Path) -> State:
 
 
 def write_atomic(path: Path, content: str, mode: int) -> None:
-    with NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}-", delete=False) as out:
-        try:
-            out.write(content)
-            out.flush()
-            os.fchmod(out.fileno(), mode)
-            os.replace(out.name, path)
-        except BaseException:
-            os.unlink(out.name)
-            raise
+    staged = path.with_name(f".{path.name}.new")
+    try:
+        staged.write_text(content, encoding="utf-8")
+        staged.chmod(mode)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def save_state(path: Path, state: State) -> None:
-    write_atomic(path, json.dumps(asdict(state), sort_keys=True) + "\n", 0o600)
+    write_atomic(path, json.dumps(asdict(state)) + "\n", 0o600)
 
 
 def conditions(
@@ -596,7 +599,7 @@ def conditions(
     settings: Settings,
     texts: list[str | None],
     jobs: Jobs,
-    runners_online: bool,
+    runners_online: bool | None,
     state: PoolState,
     now: float,
 ) -> list[str]:
@@ -856,7 +859,7 @@ def act(
                 log(f"Recorded run {run['id']} in {run['repository']} to restart.")
         save()
     else:
-        cleared = True
+        failed = []
         for name in repositories:
             try:
                 clear_fallback(github, name, present[name])
@@ -864,8 +867,8 @@ def act(
             except ApiError as error:
                 warn(f"Could not delete {VARIABLE} in {name}: {error}")
                 report.errors += 1
-                cleared = False
-        state.fallback = not cleared
+                failed.append(name)
+        state.fallback = bool(failed)
     for key, item in list(state.restarts.items()):
         try:
             finished = restart(github, item)
@@ -909,15 +912,13 @@ def run_pass(
     except (ApiError, KeyError, TypeError, ValueError) as error:
         # Fail closed: without GitHub's view, change nothing.
         warn(f"Could not read GitHub; changing nothing: {error}")
-        report.errors += 1
+        report.errors = 1
         return report
     report.repositories = len(repositories)
     for pool in settings.pools:
         pool_state = state.pools.setdefault(pool.name, PoolState())
         texts = [read(url) for url in pool.endpoints]
-        held = conditions(
-            pool, settings, texts, jobs, reachable.get(pool.name, True), pool_state, now
-        )
+        held = conditions(pool, settings, texts, jobs, reachable.get(pool.name), pool_state, now)
         report.pools[pool.name] = held
         change = advance(pool_state, held, settings, now, canary=settings.act)
         if change == "down":
@@ -994,7 +995,7 @@ def main(
     parser.add_argument("--state", type=Path, default=STATE)
     parser.add_argument("output", type=Path, help="the metrics textfile to write")
     args = parser.parse_args(argv)
-    report = Report(now=clock(), act=False, errors=1)
+    report = Report(now=clock(), act=False)
     try:
         settings = parse(read_env(args.settings))
         check_private(settings.app_key)
@@ -1009,7 +1010,7 @@ def main(
         save_state(args.state, state)
     except (SettingsError, OSError, ValueError) as error:
         warn(f"Stopped: {error}")
-        report.errors = max(report.errors, 1)
+        report.errors = report.errors + 1
     try:
         write_atomic(args.output, metrics(report), 0o644)
     except OSError as error:

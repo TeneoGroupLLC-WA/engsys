@@ -26,8 +26,17 @@ def test_monitor_settings_keep_only_monitor_keys_sorted():
 
 
 def test_invalid_monitor_settings_stop_the_installer():
-    with pytest.raises(installer.InstallError, match="ENGSYS_MONITOR_ACT"):
+    with pytest.raises(installer.InstallError) as raised:
         installer.monitor_settings({**VALUES, "ENGSYS_MONITOR_ACT": "1"})
+    assert str(raised.value) == "Set ENGSYS_MONITOR_ACT to true or false."
+
+
+def test_main_shows_help(capsys):
+    with pytest.raises(SystemExit):
+        installer.main(["--help"])
+    assert "Install the fallback monitor on the monitoring host" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        installer.main([])
 
 
 def test_service_runs_the_installed_monitor_with_hardening():
@@ -72,15 +81,19 @@ def test_timer_runs_at_the_poll_interval():
 
 @pytest.mark.parametrize("exporter", [Path("relative/dir"), Path("/"), Path("/a b/c")])
 def test_install_rejects_bad_exporter_paths(exporter):
-    with pytest.raises(installer.InstallError, match="ENGSYS_METRICS_TEXTFILE_DIR"):
+    with pytest.raises(installer.InstallError) as raised:
         installer.install(VALUES, exporter, apply=False)
+    assert str(raised.value) == (
+        "Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path."
+    )
 
 
 def test_install_rejects_non_canonical_exporter(tmp_path):
     (tmp_path / "real").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "real")
-    with pytest.raises(installer.InstallError, match="canonical"):
+    with pytest.raises(installer.InstallError) as raised:
         installer.install(VALUES, (tmp_path / "link").absolute(), apply=False)
+    assert str(raised.value) == "The textfile directory must use its canonical path."
 
 
 @pytest.mark.parametrize(
@@ -113,8 +126,11 @@ def test_check_key_reports_a_bad_key(monkeypatch):
         raise monitor.SettingsError("The monitor App's key cannot be read.")
 
     monkeypatch.setattr(installer.monitor, "check_private", refuse)
-    with pytest.raises(installer.InstallError, match="cannot be read. Put it where"):
+    with pytest.raises(installer.InstallError) as raised:
         installer.check_key(Path("/etc/engsys/monitor/app.pem"))
+    assert str(raised.value) == (
+        "The monitor App's key cannot be read. Put it where ENGSYS_MONITOR_APP_KEY_FILE says."
+    )
     seen = []
     monkeypatch.setattr(installer.monitor, "check_private", seen.append)
     installer.check_key(Path("/etc/x/y"))
