@@ -31,7 +31,7 @@ Human attention is scarce, so people approve only what is high-risk. **The autom
 | Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes |
 | Deployment after that merge | Nobody: each host pulls the deployment branch and installs it |
 
-**Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards.
+**Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards. A repository may name a planned break-glass case that its gates cannot pass by design, such as engsys's toolchain updates. That pull request stays minimal and explains the bypass before it merges.
 
 **Stale approvals.** On the default branch and every deployment branch, a new push dismisses earlier approvals, and the most recent push must be approved. An approval of one head never carries over to another.
 
@@ -181,7 +181,7 @@ These Actions variables set the layout:
 | `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run may start, at most 256, GitHub's matrix limit. |
 | `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard, so a small change does not pay for many shards. |
 
-Each must be a positive whole number, or the guard fails. The test job plans the run in a named step, with planning logic from the default branch, and outputs the job list:
+Each must be a positive whole number, or the guard fails. A planning job on a GitHub-hosted runner, which never runs the code under test, plans the run with the default branch's planner, reading the commit's files as data, and outputs the job list:
 
 - With no mutants in scope, the plan records a verified empty scope, no mutation job starts, and the merge job passes.
 - Otherwise, shards = mutants ÷ `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD`, rounded down, at least one, and at most shards per job × `ENGSYS_MUTATION_MAX_JOBS`. Every mutant goes to exactly one shard.
