@@ -42,7 +42,7 @@ from engsys.evidence import EvidenceError
 SETTINGS_DIR = Path("/etc/engsys/deploy")
 SETTINGS = SETTINGS_DIR / "deploy.env"
 # Each present file enables one component. The release's apply step reads them.
-COMPONENTS = ("pressure.env", "vm.env")
+COMPONENTS = ("pressure.env", "vm.env", "monitor.env")
 STATE_DIR = Path("/var/lib/engsys-deploy")
 REPOSITORY = STATE_DIR / "repository.git"
 RELEASES = STATE_DIR / "releases"

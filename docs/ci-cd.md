@@ -250,6 +250,16 @@ It is installed on the organizations whose repositories fall back, for the selec
 
 An operator can set or clear `ENGSYS_FALLBACK_FORCE` in every covered repository with one monitor command, for planned maintenance.
 
+**How it decides** where the table above leaves a choice:
+
+- A pool whose metrics come from several endpoints counts as stale or unscraped only when no endpoint has a fresh series. Losing one host of several loses capacity; it does not take the pool down.
+- A host pool's series count only when their `pool` label is the pool's label.
+- A job is taken when GitHub reports a job with the pool's label started in a covered repository, or, for the VM pool, when `engsys_vm_busy` rises.
+- A canary that has not finished by the next canary interval counts as failed, and the monitor cancels it.
+- When `ENGSYS_FALLBACK` is set and the monitor has no record of setting it, for example after its state was lost, it treats every pool as down until each pool's canary passes.
+- In alert-only mode it runs no canary, so a pool's alert clears once no down condition has held for `RECOVER_SEC`.
+- It reports through its journal and the `engsys_monitor_` metrics in the node exporter's textfile directory: each pool's state and conditions, the repositories with `ENGSYS_FALLBACK` set, pending restarts, pass errors, and each scheduled workflow's last success.
+
 **Each repository provides:**
 
 1. Public visibility. The monitor ignores private repositories.
