@@ -1,12 +1,12 @@
 # engsys
 
-`engsys` is a Python toolkit and deployment standard for running CI/CD on infrastructure you control. Its first goal is to move the expensive work for trusted private projects to self-hosted GitHub Actions runners while keeping individual results visible in GitHub.
+`engsys` is a Python toolkit and deployment standard for running CI/CD on machines that you control. It moves as many GitHub Actions jobs as it can to your own runners, because they are faster and cost less, and GitHub still shows each result. Your own work and your releases run on your runners. A pull request from a fork always runs on GitHub's runners. The [overview](docs/overview.md) explains what engsys does and why.
 
-Each Ubuntu `systemd` runner executes one job at a time under a dedicated Linux account, workspace, and network policy. Lint, formatting, type checks, security scans, unit tests, coverage, and mutation tests each report separately. Mutation testing can use multiple shards inside one job and can focus on changed functions. Multiple repository registrations under a personal GitHub account can share the host and its job limit.
+engsys has two runner pools. Host runners stay up between jobs, and each runs one job at a time under its own Linux account, workspace, and network policy. VM runners start a fresh virtual machine for each job. A public repository runs its code only on VM runners, because anyone can open a pull request to it. Lint, formatting, type checks, security scans, unit tests, coverage, and mutation tests each report as a separate check. Mutation testing can run several shards inside one job and split the shards across jobs, and it can test only the changed functions. Several repositories registered under a personal GitHub account can share one host and its job limit.
 
 This public repository publishes the tooling and reference design. Use repository-scoped runners for approved private repositories. Public repositories require a dedicated organization runner group restricted to the reviewed workflow on the protected default branch. Keep credentials, host configuration, and enrollment records in your private deployment workspace. [Runner access and deployment configuration](docs/configuration.md)
 
-The deployment design advances a release branch to an already verified commit on the source branch, then has a read-only deploy runner sync and load that exact revision. Standalone model-assisted code review is planned as a separate service.
+A release is a pull request from the source branch into the deployment branch. A release check makes sure that the source branch's CI passed for that exact commit, and a maintainer approves the release. Each host then fetches the deployment branch with a read-only credential and installs it. Standalone model-assisted code review is planned as a separate service.
 
 ## Run the pilot checks locally
 
@@ -46,6 +46,7 @@ Use the [host installation runbook](docs/installation.md) to preview, prepare, a
 - [Workflow contracts and implementation sequence](docs/technical-design.md)
 - [Fast-forward promotion and pull deployment](docs/deployment.md)
 - [Diff-scoped mutation testing](docs/mutation.md)
+- [Overview](docs/overview.md)
 - [CI/CD guidance](docs/ci-cd.md), [how engsys follows it](docs/ci-cd-engsys.md), and [a CI setup guide with starter workflows](docs/ci-setup-guide.md)
 - [Prometheus metrics and log retention](docs/operations.md)
 - [CI tool inventory](docs/tooling.md)
