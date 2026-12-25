@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -19,20 +20,31 @@ from .evidence import (
     coverage_counts,
     coverage_result,
     mutation_result,
+    object_data,
     read_json,
     write_json,
 )
+from .gates import threshold
 from .host_config import host_settings
 from .workspace import checkout_identity, git, snapshot
 
-COVERAGE_MIN = 90
-MUTATION_MIN = 85
 GITLEAKS_VERSION = "8.30.1"
+COVERAGE_SETTINGS = "ci/coverage.toml"
 PYTHON_CHECKS = {
-    "lint": ("ruff", "check", "."),
-    "format": ("ruff", "format", "--check", "."),
-    "type": ("mypy",),
-    "static-analysis": ("bandit", "-r", "src", "install", "ci", "--severity-level", "medium"),
+    "lint": ("ruff", "check", "--config", "ci/ruff.toml", "."),
+    "format": ("ruff", "format", "--check", "--config", "ci/ruff.toml", "."),
+    "type": ("mypy", "--config-file", "ci/mypy.ini"),
+    "static-analysis": (
+        "bandit",
+        "--ini",
+        "ci/bandit.ini",
+        "-r",
+        "src",
+        "install",
+        "ci",
+        "--severity-level",
+        "medium",
+    ),
 }
 
 
@@ -46,11 +58,27 @@ def unit(root: Path, report: Path, identity: Identity) -> int:
     with TemporaryDirectory(prefix="engsys-coverage-") as directory:
         raw = Path(directory) / "coverage.json"
         env = os.environ | {"COVERAGE_FILE": str(Path(directory) / ".coverage")}
-        code = python("coverage", "run", "-m", "pytest", directory=root, env=env)
+        code = python(
+            "coverage",
+            "run",
+            f"--rcfile={COVERAGE_SETTINGS}",
+            "-m",
+            "pytest",
+            directory=root,
+            env=env,
+        )
         if code not in (0, 1):
             return code
         try:
-            if python("coverage", "json", "-o", str(raw), directory=root, env=env):
+            if python(
+                "coverage",
+                "json",
+                f"--rcfile={COVERAGE_SETTINGS}",
+                "-o",
+                str(raw),
+                directory=root,
+                env=env,
+            ):
                 raise EvidenceError("coverage.py did not export a report.")
             counts = coverage_counts(read_json(raw))
             write_json(
@@ -124,6 +152,13 @@ def scan_secrets(root: Path) -> int:
         ).returncode
 
 
+def fragment_list(report: dict[str, object]) -> list[object]:
+    items = report.get("fragments")
+    if not isinstance(items, list):
+        raise EvidenceError("A mutation job report has no fragment list.")
+    return items
+
+
 def report_score(label: str, outcome: tuple[bool, str], minimum: int, stream: TextIO) -> int:
     passed, score = outcome
     print(f"{label}: {score}, required {minimum}% — {'PASS' if passed else 'FAIL'}", file=stream)
@@ -145,6 +180,24 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
         if name == "mutation":
             check.add_argument("--shards", type=int, default=1)
             check.add_argument("--parallel", type=int, default=1)
+    plan = commands.add_parser("mutation-plan")
+    plan.add_argument("--plan", type=Path, required=True)
+    plan.add_argument("--scope", choices=("auto", "full", "files", "functions"), default="auto")
+    plan.add_argument("--base")
+    plan.add_argument("--min-mutants", type=int, required=True)
+    plan.add_argument("--shards-per-job", type=int, required=True)
+    plan.add_argument("--max-jobs", type=int, required=True)
+    job = commands.add_parser("mutation-job")
+    job.add_argument("--plan", type=Path, required=True)
+    job.add_argument("--job", type=int, required=True)
+    job.add_argument("--shards-per-job", type=int, required=True)
+    job.add_argument("--report", type=Path, required=True)
+    merged = commands.add_parser("mutation-merge")
+    merged.add_argument("--plan", type=Path, required=True)
+    merged.add_argument("--fragments", type=Path, required=True)
+    merged.add_argument("--scope", choices=("full", "files", "functions"), default="full")
+    merged.add_argument("--base")
+    merged.add_argument("--report", type=Path, required=True)
     commands.add_parser("runner-target")
     config = commands.add_parser("config")
     config.add_argument("--env-file", type=Path)
@@ -183,9 +236,46 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         if args.check == "unit":
             return unit(root, args.report.resolve(), identity)
         identity = replace(identity, attempt=os.getenv("ENGSYS_COVERAGE_ATTEMPT", identity.attempt))
-        coverage = coverage_result(args.report, identity).evaluate(COVERAGE_MIN)
-        return report_score("Coverage", coverage, COVERAGE_MIN, sys.stdout)
-    if args.check == "mutation":
+        minimum = threshold("coverage")
+        coverage = coverage_result(args.report, identity).evaluate(minimum)
+        return report_score("Coverage", coverage, minimum, sys.stdout)
+    if args.check == "mutation-plan":
+        settings = (args.min_mutants, args.shards_per_job, args.max_jobs)
+        scope, base = args.scope, args.base
+        if scope == "auto":
+            if base is not None:
+                raise EvidenceError("--base is chosen by the event when the scope is auto.")
+            scope, base = mutation.event_scope(root, dict(os.environ))
+        with TemporaryDirectory(prefix="engsys-plan-") as directory:
+            planned, jobs = mutation.plan_layout(root, Path(directory), scope, base, settings)
+        write_json(args.plan, mutation.plan_data(planned))
+        mutants = sum(len(shard) for shard in planned.shards)
+        print(f"scope={scope}")
+        print(f"base={base or ''}")
+        print(f"mutants={mutants}")
+        print(f"jobs={json.dumps(list(range(jobs)))}")
+        return 0
+    if args.check == "mutation-job":
+        args.report.unlink(missing_ok=True)
+        planned = mutation.load_plan(read_json(args.plan))
+        fragments = mutation.run_job(root, planned, args.job, args.shards_per_job, mutmut)
+        write_json(args.report, {"fragments": [mutation.fragment_data(f) for f in fragments]})
+        return 0
+    if args.check == "mutation-merge":
+        args.report.unlink(missing_ok=True)
+        planned = mutation.load_plan(read_json(args.plan))
+        fragments = [
+            mutation.load_fragment(object_data(item))
+            for path in sorted(args.fragments.rglob("*.json"))
+            for item in fragment_list(read_json(path))
+        ]
+        results = mutation.merge_distributed(root, planned, fragments, args.scope, args.base)
+        # merge_distributed checked the run; a rerun of this job scores the planned attempt.
+        current = mutation.check_identity(root, args.scope, args.base)
+        identity = replace(current, attempt=planned.identity.attempt)
+        score = mutation_result(results, identity, args.scope, args.base)
+        write_json(args.report, results)
+    elif args.check == "mutation":
         args.report.unlink(missing_ok=True)
         identity = mutation.check_identity(root, args.scope, args.base)
         results = mutation.run(root, args.scope, args.base, args.shards, args.parallel, mutmut)
@@ -196,7 +286,8 @@ def execute(args: argparse.Namespace, root: Path) -> int:
     if args.scope != "full" and score.total == 0:
         print("Mutation: no eligible mutants in the verified change scope.")
         return 0
-    return report_score("Mutation", score.evaluate(MUTATION_MIN), MUTATION_MIN, sys.stdout)
+    minimum = threshold("mutation")
+    return report_score("Mutation", score.evaluate(minimum), minimum, sys.stdout)
 
 
 def main(argv: list[str] | None = None) -> int:

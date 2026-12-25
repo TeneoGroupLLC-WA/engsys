@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tomllib
 from collections import Counter
@@ -153,10 +154,12 @@ def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards:
                 )
         if qualified:
             catalog[path.as_posix()] = tuple(sorted(qualified.values()))
-    toolchain = (
-        f"python {sys.version_info.major}.{sys.version_info.minor}, mutmut {version('mutmut')}"
-    )
-    return Plan(identity, scope, base, revision, toolchain, catalog, partition(mutants, shards))
+    return Plan(identity, scope, base, revision, toolchain(), catalog, partition(mutants, shards))
+
+
+def toolchain() -> str:
+    """Name the interpreter and engine versions that decide which mutants exist."""
+    return f"python {sys.version_info.major}.{sys.version_info.minor}, mutmut {version('mutmut')}"
 
 
 def read_fragment(workspace: Path, plan: Plan, index: int) -> Fragment:
@@ -277,3 +280,166 @@ def run(
             report = merge(plan, [future.result() for future in futures])
             verify_report(report, plan)
             return report
+
+
+def layout(mutants: int, minimum: int, per_job: int, max_jobs: int) -> tuple[int, int]:
+    """Return (shards, jobs) for a planned population, by the CI/CD guidance's arithmetic."""
+    if min(minimum, per_job, max_jobs) < 1 or mutants < 0:
+        raise EvidenceError("Mutation layout settings must be positive whole numbers.")
+    if mutants == 0:
+        return 0, 0
+    shards = min(max(1, mutants // minimum), per_job * max_jobs)
+    return shards, -(-shards // per_job)
+
+
+def plan_layout(
+    root: Path, workspace: Path, scope: str, base: str | None, settings: tuple[int, int, int]
+) -> tuple[Plan, int]:
+    """Plan the run and partition it for distributed jobs; return the plan and job count."""
+    minimum, per_job, max_jobs = settings
+    plan = make_plan(root, workspace, scope, base, 1)
+    names = [name for shard in plan.shards for name in shard]
+    shards, jobs = layout(len(names), minimum, per_job, max_jobs)
+    return replace(plan, shards=partition(names, shards) if shards else ()), jobs
+
+
+def plan_data(plan: Plan) -> dict[str, object]:
+    return {**asdict(plan), "digest": plan.digest()}
+
+
+def names(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list | tuple) or not all(isinstance(name, str) for name in value):
+        raise EvidenceError("The mutation plan is malformed.")
+    return tuple(value)
+
+
+def text(data: dict[str, object], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str):
+        raise EvidenceError("The mutation plan is malformed.")
+    return value
+
+
+def load_plan(data: dict[str, object]) -> Plan:
+    """Rebuild a plan from its JSON form, failing if it does not match its own digest."""
+    fields = object_data(data.get("identity"))
+    shards = data.get("shards")
+    if not isinstance(shards, list | tuple) or "base" not in data:
+        raise EvidenceError("The mutation plan is malformed.")
+    plan = Plan(
+        identity=Identity(*(text(fields, key) for key in ("run", "attempt", "revision", "matrix"))),
+        scope=text(data, "scope"),
+        base=None if data["base"] is None else text(data, "base"),
+        revision=text(data, "revision"),
+        toolchain=text(data, "toolchain"),
+        catalog={path: names(value) for path, value in object_data(data.get("catalog")).items()},
+        shards=tuple(names(shard) for shard in shards),
+    )
+    if data.get("digest") != plan.digest():
+        raise EvidenceError("The mutation plan does not match its digest.")
+    return plan
+
+
+def job_shards(plan: Plan, job: int, per_job: int) -> range:
+    if per_job < 1 or job < 0 or job * per_job >= len(plan.shards):
+        raise EvidenceError("The mutation job is outside the plan.")
+    return range(job * per_job, min((job + 1) * per_job, len(plan.shards)))
+
+
+def run_job(root: Path, plan: Plan, job: int, per_job: int, invoke: Invoke) -> list[Fragment]:
+    """Run one job's shards of a distributed plan, each in its own workspace."""
+    indices = job_shards(plan, job, per_job)
+    revision = git(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+    if revision != plan.revision:
+        raise EvidenceError("The checked-out revision is not the planned revision.")
+    if toolchain() != plan.toolchain:
+        raise EvidenceError(
+            f"This worker runs {toolchain()}, but the plan was made with {plan.toolchain}."
+        )
+    with TemporaryDirectory(prefix="engsys-mutation-job-") as directory:
+        workspace = Path(directory)
+        snapshot_commit(root, workspace, plan.revision)
+        check_test_sources(workspace)
+        check_engine_settings(workspace)
+        with ThreadPoolExecutor(max_workers=len(indices)) as workers:
+            futures = [
+                workers.submit(run_shard, workspace, plan, index, invoke) for index in indices
+            ]
+            return [future.result() for future in futures]
+
+
+def fragment_data(fragment: Fragment) -> dict[str, object]:
+    return asdict(fragment)
+
+
+def load_fragment(data: dict[str, object]) -> Fragment:
+    outcomes = object_data(data.get("outcomes"))
+    index, digest = data.get("index"), data.get("plan")
+    if not isinstance(index, int) or isinstance(index, bool) or not isinstance(digest, str):
+        raise EvidenceError("A mutation shard report is malformed.")
+    if not all(isinstance(status, str) for status in outcomes.values()):
+        raise EvidenceError("A mutation shard report has an invalid outcome.")
+    return Fragment(digest, index, {name: str(status) for name, status in outcomes.items()})
+
+
+def merge_distributed(
+    root: Path, planned: Plan, reports: list[Fragment], scope: str, base: str | None
+) -> dict[str, object]:
+    """Recompute the plan from the checkout, check it is the planned one, and merge."""
+    if planned.scope != scope or planned.base != base:
+        raise EvidenceError("The mutation plan has a different scope or base.")
+    with TemporaryDirectory(prefix="engsys-merge-mutation-") as directory:
+        names = [name for shard in planned.shards for name in shard]
+        rebuilt = make_plan(root, Path(directory), scope, base, 1)
+        population = [name for shard in rebuilt.shards for name in shard]
+        if sorted(population) != sorted(names):
+            raise EvidenceError("The mutation plan does not match the recomputed population.")
+        if rebuilt.identity.run != planned.identity.run:
+            raise EvidenceError("The mutation plan comes from a different workflow run.")
+        # A rerun of this job keeps the plan made in an earlier attempt of the same run.
+        rebuilt = replace(
+            rebuilt,
+            identity=replace(rebuilt.identity, attempt=planned.identity.attempt),
+            shards=partition(names, len(planned.shards)) if planned.shards else (),
+        )
+    if rebuilt.digest() != planned.digest():
+        raise EvidenceError("The mutation plan does not match the recomputed plan.")
+    report = merge(rebuilt, reports)
+    verify_report(report, rebuilt)
+    return report
+
+
+FULL_SCOPE_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+NO_COMMIT = "0" * 40
+
+
+def event_scope(root: Path, environ: dict[str, str]) -> tuple[str, str | None]:
+    """Return the contract's scope and base for the run's event."""
+    event = environ.get("GITHUB_EVENT_NAME", "")
+    if event in FULL_SCOPE_EVENTS:
+        return "full", None
+    if event == "pull_request":
+        parents = git(root, "rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
+        if len(parents) != 3:
+            raise EvidenceError("A pull request run must check out its two-parent merge commit.")
+        _, first, second = parents
+        head, base = environ.get("ENGSYS_PR_HEAD_SHA", ""), environ.get("ENGSYS_PR_BASE_SHA", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", head) or not re.fullmatch(r"[0-9a-f]{40}", base):
+            raise EvidenceError("A pull request run needs the event's head and base commits.")
+        if second != head:
+            raise EvidenceError("The merge commit's source is not the pull request's head.")
+        # GitHub may build the merge on a newer base tip than the event names.
+        try:
+            git(root, "merge-base", "--is-ancestor", base, first)
+        except subprocess.CalledProcessError as error:
+            message = "The merge commit's base does not contain the event's base."
+            raise EvidenceError(message) from error
+        return "functions", first
+    if event == "push":
+        before = environ.get("ENGSYS_PUSH_BEFORE", "")
+        if before == NO_COMMIT:
+            return "full", None
+        if not re.fullmatch(r"[0-9a-f]{40}", before):
+            raise EvidenceError("A push run needs the event's previous commit.")
+        return "files", before
+    raise EvidenceError(f"No mutation scope is defined for the {event or 'unknown'} event.")
