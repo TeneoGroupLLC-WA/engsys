@@ -12,11 +12,20 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml"]
-GATES = [("ci.yml", "CI gate", {"data", "mutation"}), ("data-checks.yml", "Data-only gate", set())]
+GATES = [
+    ("ci.yml", "Tests and quality gate", {"data", "mutation"}),
+    ("data-checks.yml", "File checks gate", set()),
+]
 
 MATRICES = {
-    ("ci.yml", "data"): ["Lint", "Format", "Static analysis", "Dependency audit", "Secret scan"],
-    ("ci.yml", "code"): ["Type check", "Config template"],
+    ("ci.yml", "data"): [
+        "Lint (Ruff)",
+        "Format (Ruff)",
+        "Security lint (Bandit)",
+        "Dependency vulnerabilities (pip-audit)",
+        "Secret scan (Gitleaks)",
+    ],
+    ("ci.yml", "code"): ["Type check (mypy)", "Example configuration check"],
 }
 
 
@@ -89,6 +98,9 @@ def test_gates_need_every_job_and_use_the_gate_script(name, check, may_skip):
     assert "python3 -I trusted/ci/gate.py" in gate and "expected" not in gate
     assert set(re.findall(r"--may-skip (\w+)", gate)) == may_skip
     assert set(needs) == gate_script().REQUIRED[check]
+    # The key the workflow passes may be an older name, which the default branch knows.
+    key = re.search(r'--name "([^"]+)"', gate).group(1)
+    assert gate_script().REQUIRED[key] == gate_script().REQUIRED[check]
 
 
 @pytest.mark.parametrize(("key", "names"), sorted(MATRICES.items()))

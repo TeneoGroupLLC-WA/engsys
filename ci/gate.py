@@ -14,11 +14,16 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 
+TESTS_AND_QUALITY = frozenset(
+    {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"}
+)
+
 REQUIRED = {
-    "CI gate": frozenset(
-        {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"}
-    ),
-    "Data-only gate": frozenset(
+    "Tests and quality gate": TESTS_AND_QUALITY,
+    # The old name, kept until the cutover: a pull request's ci.yml runs the default
+    # branch's copy of this script, which knows only the names merged before it.
+    "CI gate": TESTS_AND_QUALITY,
+    "File checks gate": frozenset(
         {
             "route",
             "lint",
