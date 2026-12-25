@@ -1095,6 +1095,7 @@ def canary_api(**runs):
         {"default_branch": "main", "private": True, "visibility": "private"},
         {"default_branch": "main", "private": False, "visibility": "internal"},
         {"default_branch": "main"},
+        {"default_branch": "main", "private": None},
     ],
 )
 def test_canary_never_dispatches_outside_a_public_repository(answer):
@@ -1103,6 +1104,25 @@ def test_canary_never_dispatches_outside_a_public_repository(answer):
     with pytest.raises(monitor.ApiError, match="is not public"):
         monitor.run_canary(client(api), VM, monitor.PoolState(), SETTINGS, NOW)
     assert [call for call in api.actions() if call[0] == "POST"] == []
+
+
+def test_canary_accepts_a_public_repository_without_visibility():
+    api = canary_api()
+    api.add("GET", "/repos/example-org/alpha", {"default_branch": "main", "private": False})
+    state = monitor.PoolState(down=True)
+    monitor.run_canary(client(api), VM, state, SETTINGS, NOW)
+    assert state.canary_run == 41
+
+
+def test_a_passing_canary_is_kept_until_recovery_reads_it():
+    """A pass after the pool cleared is not replaced, so the next pass can recover."""
+    api = canary_api()
+    state = monitor.PoolState(
+        down=True, clear_since=NOW - 100, canary="success", canary_at=NOW - 50
+    )
+    monitor.run_canary(client(api), VM, state, SETTINGS, NOW + 10_000)
+    assert api.actions() == []
+    assert monitor.advance(state, [], SETTINGS, NOW + 10_000, canary=True) == "up"
 
 
 def test_canary_starts_a_run_on_the_pool(capsys):

@@ -712,8 +712,17 @@ def run_canary(
             return
     if state.canary_at is not None and now - state.canary_at < settings.canary_interval_sec:
         return
+    if (
+        state.canary == "success"
+        and state.canary_at is not None
+        and state.clear_since is not None
+        and state.canary_at >= state.clear_since
+    ):
+        # This pass already counts for recovery; a new run would hide it.
+        return
     found = github.call("GET", f"/repos/{name}")
-    if found.get("private") is not False or found.get("visibility") != "public":
+    # GitHub marks private and internal repositories private; visibility is optional.
+    if found.get("private") is not False or found.get("visibility", "public") != "public":
         # The monitor's scope is public repositories only.
         raise ApiError(f"The {pool.name} pool's canary repository {name} is not public.")
     branch = found["default_branch"]
