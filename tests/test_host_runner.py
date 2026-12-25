@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 
 from engsys.host_config import host_settings
-from install import install_metrics, runtime, units
+from install import install_metrics, runtime, units, upgrade_runner
 from install import install_runner as runner
 from install.install_common import InstallError
 
@@ -1084,7 +1084,13 @@ def test_registration_validates_previous_state_before_asking_for_the_token(
 
 @pytest.mark.parametrize(
     ("args", "tty", "expected"),
-    [([], True, 0), (["--apply"], True, 0), (["--register"], True, 0), (["--register"], False, 1)],
+    [
+        ([], True, 0),
+        (["--apply"], True, 0),
+        (["--register"], True, 0),
+        (["--register"], False, 1),
+        (["--upgrade"], True, 0),
+    ],
 )
 @pytest.mark.parametrize(
     ("instance", "key"), [("", "example-org"), ("second", "example-org--second-runner")]
@@ -1115,6 +1121,7 @@ def test_cli_preview_apply_and_registration_are_distinct(
     monkeypatch.setattr(runner, "prepare", lambda *args: calls.append(("prepare", *args)))
     monkeypatch.setattr(runner, "verify_sandbox", lambda *args: calls.append(("probe", *args)))
     monkeypatch.setattr(runner, "register", lambda *args: calls.append(("register", *args)))
+    monkeypatch.setattr(upgrade_runner, "apply", lambda *args: calls.append(("upgrade", *args)))
     monkeypatch.setattr(runner, "check_firewall", lambda **kw: calls.append(("firewall", kw)))
     monkeypatch.setattr(runner, "command", lambda *args: calls.append(args))
     monkeypatch.setattr(runner.sys, "stdin", SimpleNamespace(isatty=lambda: tty))
@@ -1138,6 +1145,8 @@ def test_cli_preview_apply_and_registration_are_distinct(
             ("firewall", {"installed": True}),
             ("register", spec, data),
         ]
+    elif args == ["--upgrade"]:
+        assert calls[3:] == [("sudo", "-v"), ("upgrade", [values])]
     else:
         assert len(calls) == 3
 

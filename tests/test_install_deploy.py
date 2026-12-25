@@ -106,8 +106,11 @@ def test_install_preview_reports_components_and_changes_nothing(host, capsys):
     assert host.calls == []
     assert "no components yet" in capsys.readouterr().out
     (host.settings / "vm.env").write_text("")
+    (host.settings / "runner-pilot.env").write_text("")
     install_deploy.install(VALUES, apply=False, root=ROOT)
-    assert "every 7 min" in capsys.readouterr().out.replace("\n", " ")
+    shown = capsys.readouterr().out.replace("\n", " ")
+    assert "every 7 min" in shown
+    assert shown.endswith(": vm.env, runner-pilot.env. ")
 
 
 def test_install_rejects_invalid_settings(host):
@@ -210,13 +213,21 @@ def components(monkeypatch, tmp_path):
     monkeypatch.setattr(
         deploy_apply.install_pressure,
         "install",
-        lambda values, exporter, total, apply: calls.append(("pressure", values, apply)),
+        lambda values, exporter, total, apply: calls.append(
+            ("pressure", values, apply) if (exporter, total) == (Path("."), 4096) else ()
+        ),
     )
-    monkeypatch.setattr(deploy_apply.pressure, "total_memory_mib", lambda proc: 4096)
+    monkeypatch.setattr(
+        deploy_apply.pressure,
+        "total_memory_mib",
+        lambda proc: 4096 if proc == deploy_apply.pressure.PROC else 0,
+    )
     monkeypatch.setattr(
         deploy_apply.install_vm,
         "install",
-        lambda values, apply, source, restart: calls.append(("vm", source, restart)),
+        lambda values, apply, source, restart: calls.append(
+            ("vm", source, restart) if (values, apply) == ({"FILE": "vm.env"}, True) else ()
+        ),
     )
     monkeypatch.setattr(
         deploy_apply.install_monitor,
@@ -226,7 +237,9 @@ def components(monkeypatch, tmp_path):
     monkeypatch.setattr(
         deploy_apply.install_deploy,
         "install",
-        lambda values, apply, root, start: calls.append(("deploy", values, root, start)),
+        lambda values, apply, root, start: calls.append(
+            ("deploy", values, root, start) if apply is True else ()
+        ),
     )
     return SimpleNamespace(folder=folder, calls=calls)
 
@@ -276,7 +289,9 @@ def test_apply_runs_each_component_then_the_deploy_service(
         ("deploy", {"FILE": "deploy.env"}, Path("/releases/x"), False),
     ]
     shown = "reload" if action == "none" else action
-    assert f"VM pool: {shown}." in capsys.readouterr().out
+    assert capsys.readouterr().out == (
+        f"Pressure governor: apply.\nVM pool: {shown}.\nDeploy service: apply.\n"
+    )
 
 
 def test_apply_leaves_a_switched_off_stopped_pool_alone(components, monkeypatch):
@@ -326,6 +341,30 @@ def test_release_runs_as_a_module_from_its_folder(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "--settings-dir" in result.stdout
+
+
+def test_apply_upgrades_the_runner_listeners_before_the_deploy_service(
+    components, monkeypatch, capsys
+):
+    for name in ("runner-b.env", "runner-a.env", "runner-.env", "other.env"):
+        (components.folder / name).write_text("")
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner,
+        "apply",
+        lambda settings: components.calls.append(("runners", settings)),
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert capsys.readouterr().out == "Runner listeners: check.\nDeploy service: apply.\n"
+    assert [call[0] for call in components.calls] == ["runners", "deploy"]
+    assert components.calls[0][1] == [{"FILE": "runner-a.env"}, {"FILE": "runner-b.env"}]
+
+
+def test_apply_skips_the_runner_step_without_listener_settings(components, monkeypatch, capsys):
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner, "apply", lambda settings: pytest.fail("no listeners")
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert "Runner listeners" not in capsys.readouterr().out
 
 
 def test_apply_passes_each_component_its_settings(monkeypatch, tmp_path, capsys):
@@ -416,3 +455,18 @@ def test_apply_main_checks_the_release_and_needs_its_settings(monkeypatch, capsy
     with pytest.raises(SystemExit):
         deploy_apply.main(["--help"])
     assert "Apply a staged engsys release to this host." in capsys.readouterr().out
+
+
+def test_apply_installs_the_monitor_then_upgrades_listeners(components, monkeypatch, capsys):
+    for name in ("monitor.env", "runner-a.env"):
+        (components.folder / name).write_text("")
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner,
+        "apply",
+        lambda settings: components.calls.append(("runners", settings)),
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert [call[0] for call in components.calls] == ["monitor", "runners", "deploy"]
+    assert capsys.readouterr().out == (
+        "Fallback monitor: apply.\nRunner listeners: check.\nDeploy service: apply.\n"
+    )

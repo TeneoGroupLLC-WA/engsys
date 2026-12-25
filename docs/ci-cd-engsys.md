@@ -134,9 +134,7 @@ engsys promotes `main` to `prod` and deploys by pull, as the [deployment contrac
 
 ## Exceptions
 
-| Exception | Reason | Replacement control |
-| --- | --- | --- |
-| Host runner listeners are updated by hand, not by pull deployment | The [deployment contract](deployment.md) does not yet deploy them | Step 12 of the changes below adds them to pull deployment |
+None. Every host component, the host runner listeners included, is deployed by pull.
 
 ## Changes from today
 
@@ -160,5 +158,5 @@ Today, pull requests run unit tests, coverage, and mutation on GitHub-hosted run
    Until then, engsys has no automated reviewer. The maintainer review practice in the [repository guidance](../AGENTS.md), with an independent model as the reviewer, informs a person's decision, but it is ad hoc: it posts no check, does not run on every pull request, and leaves no fixed record. The person's approval is the control, so every pull request waits for a person, who approves only after that review.
 10. Narrow `CODEOWNERS` to the restricted paths. Switch the rulesets: on `main`, require `reviewer approved` from the reviewer's App, code owner review, and the new gates, and restrict review dismissal; on `prod`, add the maintainers as required reviewers for every file and require approval of the most recent push. Test a promotion that touches no restricted path and confirm that it waits for a maintainer. Only then remove the `*` entry.
 11. In one pull request, remove `pr-quality.yml` and `pilot-ci.yml` and add `ci.yml`'s `push`, `schedule`, and `workflow_dispatch` triggers. In the same change window, update the `prod` ruleset's required checks, since `Mutation tests` becomes one check per job, and deploy step 8's verifier. Promote nothing between the merge and the verifier switch. Then restrict the host pool's runner group to the three workflows.
-12. Deploy the host runner listeners by pull, like the other components.
+12. *Done:* deploy the host runner listeners by pull, like the other components. Each host's operator copies each registered listener's settings into the deploy settings folder, as the [deployment contract](deployment.md#deploy-the-engsys-host-services) describes.
 13. Add the monitor on the monitoring host.
