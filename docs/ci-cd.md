@@ -31,7 +31,7 @@ Human attention is scarce, so people approve only what is high-risk. **The autom
 | Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes |
 | Deployment after that merge | Nobody: each host pulls the deployment branch and installs it |
 
-**Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards.
+**Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards. A repository may name a planned break-glass case that its gates cannot pass by design, such as engsys's toolchain updates. That pull request stays minimal and explains the bypass before it merges.
 
 **Stale approvals.** On the default branch and every deployment branch, a new push dismisses earlier approvals, and the most recent push must be approved. An approval of one head never carries over to another.
 

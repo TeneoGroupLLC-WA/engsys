@@ -21,8 +21,9 @@ CHECKS = ("lint", "format", "static-analysis", "dependency-audit", "secret-scan"
 SOURCES = ("src", "install", "ci")
 GITLEAKS_VERSION = "8.30.1"
 GITLEAKS_POLICY = "[extend]\nuseDefault = true\n"
-# Location and finding only: Bandit's default report prints the source line.
-BANDIT_TEMPLATE = "{relpath}:{line}: {test_id} [{severity}] {msg}"
+# Location and test only: Bandit's default report prints the source line, and some of its
+# messages quote a literal from it, such as a suspected password.
+BANDIT_TEMPLATE = "{relpath}:{line}: {test_id} [{severity}]"
 RANGE = re.compile(r"[0-9a-f]{40}\.\.[0-9a-f]{40}", re.ASCII)
 Run = Callable[[Sequence[str], Path], int]
 

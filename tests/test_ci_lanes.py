@@ -704,7 +704,7 @@ def test_lane_commands_use_trusted_tools_and_settings(lane):
     # The report names the location and finding, never the source line.
     assert bandit[bandit.index("--format") + 1] == "custom"
     template = bandit[bandit.index("--msg-template") + 1]
-    assert template == "{relpath}:{line}: {test_id} [{severity}] {msg}"
+    assert template == "{relpath}:{line}: {test_id} [{severity}]"
     audit = data_lane.command("dependency-audit", trusted, tools, subject)
     assert audit[:3] == (sys.executable, "-I", str(trusted / "ci" / "lock_audit.py"))
     assert audit[-4:] == (
