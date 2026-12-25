@@ -57,7 +57,6 @@ An App's check is not a workflow job. A program that holds the App's private key
 | Check | App | What it means |
 | --- | --- | --- |
 | `example / main CI verified` | The release App | The commit to release is `main`'s tip, and `main`'s full CI run for that commit passed. |
-| `example / automated review` | The review App | An automated reviewer approved the pull request's current commit. Planned: it is not in the starters. |
 
 ## Runners
 
@@ -166,6 +165,6 @@ Give an administrator a bypass on each ruleset for emergencies. Do not give a by
 6. Push a new commit to `main` while the release pull request is open. Make sure that the pull request cannot merge until the check passes for the new commit. The release check runs when the pull request changes, not when CI finishes, so if it ran before `main`'s CI finished, rerun the release check after CI passes.
 7. Run `Runner pool test` for each pool from the Actions tab.
 
-## The automated review check
+## Add a layer on top
 
-An automated reviewer can post a third required check on `main`, such as `example / automated review`, as its own App. It reviews a pull request only after every other check passes, and it posts the check on the pull request's current commit. So a new push needs a new review. The `main` ruleset then requires this check, from the review App only. engsys plans this check, and the starters do not include it.
+This pipeline does not need any other tool, but a tool can add a layer on top of it. For example, an automated reviewer can post a third required check on `main`, such as `example / automated review`, as its own App. It reviews a pull request only after every other check passes, and it posts the check on the pull request's current commit, so a new push needs a new review. The `main` ruleset then requires this check, from the review App only. engsys does not include such a tool, and its setup is outside this guide.

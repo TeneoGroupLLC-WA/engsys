@@ -27,7 +27,7 @@ An outsider's pull request, from a fork, always runs on GitHub's runners. Anyone
 1. You open a pull request into `main`.
 2. Two workflows check it. One reads the pull request's files with the default branch's tools and never runs them. GitHub runs the default branch's copy of that workflow, so a pull request cannot change these checks. The other runs the pull request's code: the type check, the unit tests, and the mutation tests. Then it measures coverage and the mutation score against the thresholds.
 3. Each workflow ends with a gate, and `main` requires both gates. A gate passes only if every job that it covers ran and passed. A skipped job counts as a failure, because GitHub counts a skipped job as a passed required check.
-4. The automated reviewer approves the pull request, and a person approves too if it changes a restricted path, such as a workflow. Until the automated reviewer is ready, a maintainer approves. The pull request merges.
+4. A reviewer approves the pull request, and a code owner approves too if it changes a restricted path, such as a workflow. The pull request merges.
 5. The push to `main` runs the full set of checks again, on the merged commit.
 6. A release is a pull request from `main` into `prod`. It runs no tests. A release check makes sure that `main`'s full run for that exact commit passed, and posts a check as its own App. A maintainer approves the release. This is the only human approval in a release.
 7. Each host fetches `prod` with a read-only credential and installs it. No CI runner holds a deployment credential.
@@ -37,16 +37,19 @@ An outsider's pull request, from a fork, always runs on GitHub's runners. Anyone
 - The checks that a pull request cannot change come from `main`. A pull request can edit its own copy of a workflow, so the checks that matter most read their tools, configuration, thresholds, and list of required jobs from `main`.
 - Code from a pull request never runs where a token or a key is. Jobs that hold a token, and jobs that read test reports, run on GitHub's runners, apart from the pull request's code.
 - An App's check cannot be faked. GitHub records which App posted each check, and a ruleset can require a check from one App only. Only the program that holds the App's private key can post it.
-- People approve only what is high-risk: restricted paths, escalations, and releases. Automated checks and the automated reviewer handle everything else.
+- People approve only what is high-risk: restricted paths, escalations, and releases. Automated checks handle everything else.
 - An administrator can always bypass a ruleset in an emergency. No App or bot has a bypass.
 
 ## What keeps it running
 
 A monitor, on a machine apart from the runners, reads the pools' metrics and the GitHub API. If a pool is down, it sets a variable in each public repository, and new runs go to GitHub's runners. This is the fallback. The job names stay the same, so the required checks do not change. When the pool works again, the monitor runs a trivial job on it, the runner pool test, and then ends the fallback. A private repository has no fallback: its jobs wait for the pool.
 
+## Layers on top
+
+engsys is the core pipeline: the runners, the checks, the gates, the release check, and the deployment. Other tools can add a layer on top of it, and engsys does not include them. For example, an automated reviewer can post its own required check, as its own App, after every other check passes. The gates already make sure that every check ran and passed, so a layer adds only its own judgment and does not repeat the checks. A layer depends on the pipeline, and the pipeline does not depend on any layer.
+
 ## What is planned
 
-- An automated reviewer, the overseer, will post its own required check on each pull request, after every other check passes.
 - Host runners will become single-use, so a job on the host pool cannot read the runner's credentials ([#115](https://github.com/TeneoGroupLLC-WA/engsys/issues/115)). Outsiders' pull requests will still use GitHub's runners.
 
 ## Where to read more
