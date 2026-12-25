@@ -1,0 +1,176 @@
+"""Check the workflows engsys's lanes add: pinned actions, no default permissions, no
+expressions inside scripts, gates that need every job, and no duplicate check names."""
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+WORKFLOW_NAMES = ["ci.yml", "canary.yml"]
+GATES = [("ci.yml", "CI gate", {"data", "mutation"})]
+
+MATRICES = {
+    ("ci.yml", "data"): ["Lint", "Format", "Static analysis", "Dependency audit", "Secret scan"],
+    ("ci.yml", "code"): ["Type check", "Config template"],
+}
+
+
+def gate_script():
+    spec = importlib.util.spec_from_file_location("gate", ROOT / "ci" / "gate.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def job_text(name: str, job: str) -> str:
+    text = "\n" + (WORKFLOWS / name).read_text().split("\njobs:\n", 1)[1]
+    return re.split(r"\n  (?=\w+:\n)", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+
+
+USES = re.compile(r"uses:\s*([^\s#]+)")
+PINNED = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}")
+BLOCK_RUN = re.compile(r"^(\s*)(?:- )?run: [|>]-?\s*$")
+
+
+def workflow_lines(name: str) -> list[str]:
+    return (WORKFLOWS / name).read_text().splitlines()
+
+
+@pytest.mark.parametrize("name", WORKFLOW_NAMES)
+def test_workflows_pin_actions_and_drop_default_permissions(name):
+    lines = workflow_lines(name)
+    for line in lines:
+        for action in USES.findall(line):
+            assert PINNED.fullmatch(action), action
+    assert "permissions: {}" in lines
+
+
+@pytest.mark.parametrize("name", WORKFLOW_NAMES)
+def test_workflows_never_expand_expressions_inside_scripts(name):
+    indent = None
+    for line in workflow_lines(name):
+        if indent is not None:
+            if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                indent = None
+            else:
+                assert "${{" not in line, line
+                continue
+        block = BLOCK_RUN.match(line)
+        if block:
+            indent = len(block.group(1))
+        elif line.strip().startswith(("run:", "- run:")):
+            assert "${{" not in line, line
+
+
+def jobs_and_needs(name: str, gate: str) -> tuple[list[str], list[str]]:
+    text = (WORKFLOWS / name).read_text()
+    jobs = re.findall(r"^  (\w+):\n", text.split("\njobs:\n", 1)[1], re.MULTILINE)
+    needs = re.search(rf"  {gate}:\n(?:.*\n)*?    needs: \[(.*)\]", text)
+    assert needs is not None
+    return jobs, needs.group(1).split(", ")
+
+
+@pytest.mark.parametrize(
+    ("name", "check", "may_skip"),
+    GATES,
+)
+def test_gates_need_every_job_and_use_the_gate_script(name, check, may_skip):
+    jobs, needs = jobs_and_needs(name, "gate")
+    assert sorted(needs) == sorted(job for job in jobs if job != "gate")
+    text = (WORKFLOWS / name).read_text()
+    gate = text.split("\n  gate:\n", 1)[1]
+    assert f"name: {check}" in gate and "if: ${{ always() }}" in gate
+    assert "python3 -I trusted/ci/gate.py" in gate and "expected" not in gate
+    assert set(re.findall(r"--may-skip (\w+)", gate)) == may_skip
+    assert set(needs) == gate_script().REQUIRED[check]
+
+
+@pytest.mark.parametrize(("key", "names"), sorted(MATRICES.items()))
+def test_check_matrices_keep_every_mandatory_check(key, names):
+    name, job = key
+    assert re.findall(r"- \{ name: ([^,]+), check:", job_text(name, job)) == names
+
+
+def test_ci_keeps_rerun_evidence_and_fails_pipelines():
+    text = (WORKFLOWS / "ci.yml").read_text()
+    assert "defaults:\n  run:\n    shell: bash\n" in text
+    assert text.count("overwrite: true") == 2
+    planned = "${{ needs.plan.outputs.attempt }}"
+    assert f"name: mutation-job-{planned}-${{{{ matrix.job }}}}" in text
+    assert text.count(f"name: mutation-plan-{planned}") == 2
+    assert f"pattern: mutation-job-{planned}-*" in text
+    assert "github.event.pull_request.base.sha" in job_text("ci.yml", "route")
+    data = job_text("ci.yml", "data")
+    assert "github.event_name != 'pull_request'" in data
+    assert "format('refs/heads/{0}', github.event.repository.default_branch)" in data
+
+
+MAIN_EVENTS = ("push:", "schedule:", "workflow_dispatch:")
+
+
+def test_no_two_workflows_on_main_share_a_job_name():
+    """Rulesets require checks by name, so one commit must not carry two with the same name."""
+    seen: dict[str, str] = {}
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        text = path.read_text()
+        # The triggers run to the next top-level key, whatever blank lines they hold.
+        triggers = re.split(r"\n(?=[^\s#])", text.split("\non:\n", 1)[1], maxsplit=1)[0]
+        if not any(event in triggers for event in MAIN_EVENTS) or path.name == "canary.yml":
+            continue
+        body = text.split("\njobs:\n", 1)[1]
+        names = re.findall(r"^    name: (.+)$", body, re.MULTILINE)
+        names += re.findall(r"- \{ name: ([^,]+),", body)
+        for job in names:
+            if "${{" in job:
+                continue
+            assert job not in seen, f"{job} in {seen.get(job)} and {path.name}"
+            seen[job] = path.name
+
+
+def test_duplicate_guard_reads_triggers_past_blank_lines(tmp_path, monkeypatch):
+    for name in ("pilot-ci.yml", "ci.yml"):
+        events = "  pull_request:\n\n  push:\n    branches: [main]\n"
+        jobs = "  unit:\n    name: Unit tests\n"
+        (tmp_path / name).write_text(f"name: x\non:\n{events}\njobs:\n{jobs}")
+    monkeypatch.setattr(sys.modules[__name__], "WORKFLOWS", tmp_path)
+    with pytest.raises(AssertionError, match="Unit tests"):
+        test_no_two_workflows_on_main_share_a_job_name()
+
+
+def test_coverage_reports_even_when_a_unit_test_fails():
+    unit, coverage = job_text("ci.yml", "unit"), job_text("ci.yml", "coverage")
+    assert "if: ${{ !cancelled() }}" in unit.split("id: upload", 1)[1].split("with:", 1)[0]
+    assert "if: ${{ !cancelled() && needs.route.result == 'success' }}" in coverage
+    # Never skipped for a missing report: it fails instead.
+    assert "coverage-id != ''" not in coverage
+    assert "if: ${{ needs.unit.outputs.coverage-id == '' }}" in coverage
+    assert 'raise SystemExit("Unit tests produced no coverage report.")' in coverage
+
+
+def test_pr_coverage_reports_even_when_a_unit_test_fails():
+    unit, coverage = job_text("pr-quality.yml", "unit"), job_text("pr-quality.yml", "coverage")
+    upload = unit.split("id: coverage-upload", 1)[1].split("with:", 1)[0]
+    assert "if: ${{ !cancelled() }}" in upload
+    assert "if: ${{ !cancelled() }}" in coverage.split("steps:", 1)[0]
+
+
+def test_ci_runs_only_on_pull_requests_until_the_cutover():
+    text = (WORKFLOWS / "ci.yml").read_text()
+    triggers = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    assert re.findall(r"^  (\w+):", triggers, re.MULTILINE) == ["pull_request"]
+
+
+def test_hosted_jobs_use_the_pinned_default_branch_commit():
+    text = (WORKFLOWS / "ci.yml").read_text()
+    assert "|| github.event.repository.default_branch }}" in job_text("ci.yml", "route")
+    # The gate falls back to the default branch only when Route failed, which fails it.
+    assert text.count("|| github.event.repository.default_branch }}") == 2
+    assert "ref: ${{ needs.route.outputs.trusted-sha }}" in text
+    for job in ("coverage", "plan", "score"):
+        body = text.split(f"\n  {job}:\n", 1)[1].split("\n\n  ", 1)[0]
+        assert re.search(r"needs: (\[route\b|route$)", body, re.MULTILINE), job

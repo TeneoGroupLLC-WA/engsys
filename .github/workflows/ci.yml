@@ -1,0 +1,391 @@
+# The code lane, and the default branch's data checks. Every job that executes engsys's
+# code runs on the VM pool, on every event. The default branch's data checks read files
+# on the host pool with the trusted tools. Report readers and planners run on GitHub-hosted
+# runners with one pinned commit of the default branch. See docs/ci-cd.md and
+# docs/ci-cd-engsys.md.
+#
+# Until pilot-ci.yml is removed, this workflow runs on pull requests only, so no commit on
+# main carries two checks with the same name. The cutover adds push, schedule and
+# workflow_dispatch.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_NO_CACHE: "1"
+
+jobs:
+  route:
+    name: Route (code)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      data-runner: ${{ steps.route.outputs.data-runner }}
+      code-runner: ${{ steps.route.outputs.code-runner }}
+      shards-per-job: ${{ steps.route.outputs.shards-per-job }}
+      max-jobs: ${{ steps.route.outputs.max-jobs }}
+      min-mutants-per-shard: ${{ steps.route.outputs.min-mutants-per-shard }}
+      trusted-sha: ${{ steps.pin.outputs.trusted-sha }}
+    steps:
+      # A pull request's base commit, or a default-branch event's own commit, is fixed for
+      # the run, so a full rerun pins the same trusted commit. Only an event on another
+      # branch falls back to the default branch's current tip.
+      - name: Check out the default branch into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: >-
+            ${{ github.event.pull_request.base.sha
+            || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+            && github.sha)
+            || github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+      # Every later job uses this one commit of the default branch, so a run plans and
+      # scores with the same code and settings even if the branch moves.
+      - name: Pin the default branch's commit
+        id: pin
+        run: echo "trusted-sha=$(git -C trusted rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Route
+        id: route
+        env:
+          ENGSYS_ALLOWED_EVENTS: pull_request,push,schedule,workflow_dispatch
+          ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          ENGSYS_OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          ENGSYS_RUNNER_LABEL: ${{ vars.ENGSYS_RUNNER_LABEL }}
+          ENGSYS_GITHUB_RUNNER_GROUP: ${{ vars.ENGSYS_GITHUB_RUNNER_GROUP }}
+          ENGSYS_VM_LABEL: ${{ vars.ENGSYS_VM_LABEL }}
+          ENGSYS_VM_RUNNER_GROUP: ${{ vars.ENGSYS_VM_RUNNER_GROUP }}
+          ENGSYS_HOSTED_LABEL: ${{ vars.ENGSYS_HOSTED_LABEL }}
+          ENGSYS_FALLBACK: ${{ vars.ENGSYS_FALLBACK }}
+          ENGSYS_FALLBACK_FORCE: ${{ vars.ENGSYS_FALLBACK_FORCE }}
+          ENGSYS_MUTATION_SHARDS_PER_JOB: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_JOB }}
+          ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB: ${{ vars.ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB }}
+          ENGSYS_MUTATION_MAX_JOBS: ${{ vars.ENGSYS_MUTATION_MAX_JOBS }}
+          ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD: ${{ vars.ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD }}
+        run: python3 -I trusted/ci/route.py >> "$GITHUB_OUTPUT"
+
+  # The default branch's data checks: the same tools and settings as the data-only lane,
+  # reading the pushed commit's files. They never run on a pull request.
+  data:
+    name: ${{ matrix.name }}
+    needs: route
+    if: >-
+      ${{ github.event_name != 'pull_request'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Lint, check: lint }
+          - { name: Format, check: format }
+          - { name: Static analysis, check: static-analysis }
+          - { name: Dependency audit, check: dependency-audit }
+          - { name: Secret scan, check: secret-scan }
+    steps:
+      - &job-home
+        name: Create a fresh home and temporary directory
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+          import tempfile
+
+          root = os.environ["RUNNER_TEMP"]
+          home = tempfile.mkdtemp(prefix="engsys-home-", dir=root)
+          temp = tempfile.mkdtemp(prefix="engsys-tmp-", dir=root)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"HOME={home}", file=env)
+              print(f"TMPDIR={temp}", file=env)
+          PYTHON
+      - name: Check out the pushed commit into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+          fetch-depth: ${{ matrix.check == 'secret-scan' && '0' || '1' }}
+      - &setup-uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - name: Install the trusted tools from ci/checks/uv.lock
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/engsys-checks
+          UV_PYTHON_DOWNLOADS: never
+        run: uv sync --locked --project trusted/ci/checks
+      - name: Provide the pinned Gitleaks
+        if: ${{ matrix.check == 'secret-scan' }}
+        run: python3 -I trusted/ci/install_gitleaks.py --bin "$RUNNER_TEMP/engsys-checks/bin"
+      - name: Write the commit's files as data
+        env:
+          HEAD: ${{ github.sha }}
+        run: >-
+          python3 -I trusted/ci/fetch_subject.py --local --git-dir trusted/.git
+          --head "$HEAD" --destination "$RUNNER_TEMP/subject"
+      - name: ${{ matrix.name }}
+        env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          set -- --trusted trusted --tools "$RUNNER_TEMP/engsys-checks/bin" --subject "$RUNNER_TEMP/subject"
+          if [ "$CHECK" = secret-scan ]; then
+            set -- "$@" --git-dir trusted/.git --range=--all
+          fi
+          python3 -I trusted/ci/data_lane.py "$CHECK" "$@"
+
+  code:
+    name: ${{ matrix.name }}
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.code-runner) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Type check, check: type }
+          - { name: Config template, check: config --example }
+    steps:
+      - *job-home
+      - &subject
+        name: Check out the commit under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - *setup-uv
+      - &dependencies
+        run: uv sync --locked --dev
+      # CHECK is a command and its arguments, such as "config --example", so it splits.
+      - env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          # shellcheck disable=SC2086
+          uv run --locked engsys $CHECK
+
+  unit:
+    name: Unit tests
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.code-runner) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      coverage-id: ${{ steps.upload.outputs.artifact-id }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - *job-home
+      - *subject
+      - *setup-uv
+      - *dependencies
+      # The threshold is checked only by the Coverage job. The evidence is uploaded even
+      # when a test fails, and Coverage then still runs, so a shortfall is reported too.
+      - name: Tests under coverage
+        run: uv run --locked engsys unit --report "$RUNNER_TEMP/engsys-coverage.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/engsys-coverage.json
+          if-no-files-found: error
+          retention-days: 7
+
+  coverage:
+    name: Coverage
+    needs: [route, unit]
+    # Runs whatever Unit tests concluded, so a coverage shortfall shows beside failing tests.
+    # Without a report it fails, never skips: GitHub counts a skipped required check as passed.
+    if: ${{ !cancelled() && needs.route.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Require the report from Unit tests
+        if: ${{ needs.unit.outputs.coverage-id == '' }}
+        run: python3 -c 'raise SystemExit("Unit tests produced no coverage report.")'
+      - &subject-dir
+        name: Check out the commit under test into subject/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: subject
+          persist-credentials: false
+          fetch-depth: 0
+      - &trusted
+        name: Check out the pinned default branch commit into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.trusted-sha }}
+          path: trusted
+          persist-credentials: false
+      - *setup-uv
+      - &trusted-engsys
+        name: Install engsys from the default branch
+        run: uv sync --locked --dev --project trusted
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.unit.outputs.coverage-id }}
+          path: ${{ runner.temp }}/evidence
+      - working-directory: subject
+        env:
+          ENGSYS_COVERAGE_ATTEMPT: ${{ needs.unit.outputs.attempt }}
+        run: uv run --locked --project ../trusted engsys coverage --report "$RUNNER_TEMP/evidence/engsys-coverage.json"
+
+  plan:
+    name: Mutation plan
+    needs: route
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+      base: ${{ steps.plan.outputs.base }}
+      mutants: ${{ steps.plan.outputs.mutants }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      # A rerun of later jobs keeps this attempt's plan and names its artifacts by it.
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - *subject-dir
+      - *trusted
+      - *setup-uv
+      - *trusted-engsys
+      - name: Plan with the default branch's planner, reading the commit as data
+        id: plan
+        working-directory: subject
+        env:
+          ENGSYS_PUSH_BEFORE: ${{ github.event.before }}
+          ENGSYS_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ENGSYS_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MIN_MUTANTS: ${{ needs.route.outputs.min-mutants-per-shard }}
+          PER_JOB: ${{ needs.route.outputs.shards-per-job }}
+          MAX_JOBS: ${{ needs.route.outputs.max-jobs }}
+        run: >-
+          uv run --locked --project ../trusted engsys mutation-plan --plan "$RUNNER_TEMP/plan.json"
+          --min-mutants "$MIN_MUTANTS" --shards-per-job "$PER_JOB" --max-jobs "$MAX_JOBS"
+          >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  mutation:
+    name: Mutation tests (${{ matrix.job }})
+    needs: [route, plan]
+    if: ${{ needs.plan.outputs.jobs != '[]' }}
+    runs-on: ${{ fromJSON(needs.route.outputs.code-runner) }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    steps:
+      - *job-home
+      - *subject
+      - *setup-uv
+      - *dependencies
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutation-plan-${{ needs.plan.outputs.attempt }}
+          path: ${{ runner.temp }}/plan
+      - env:
+          JOB: ${{ matrix.job }}
+          PER_JOB: ${{ needs.route.outputs.shards-per-job }}
+        run: >-
+          uv run --locked engsys mutation-job --plan "$RUNNER_TEMP/plan/plan.json"
+          --job "$JOB" --shards-per-job "$PER_JOB" --report "$RUNNER_TEMP/job.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-job-${{ needs.plan.outputs.attempt }}-${{ matrix.job }}
+          path: ${{ runner.temp }}/job.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  score:
+    name: Mutation score
+    needs: [route, plan, mutation]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - *subject-dir
+      - *trusted
+      - *setup-uv
+      - *trusted-engsys
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutation-plan-${{ needs.plan.outputs.attempt }}
+          path: ${{ runner.temp }}/plan
+      - if: ${{ needs.plan.outputs.jobs != '[]' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-job-${{ needs.plan.outputs.attempt }}-*
+          path: ${{ runner.temp }}/fragments
+      - working-directory: subject
+        env:
+          SCOPE: ${{ needs.plan.outputs.scope }}
+          BASE: ${{ needs.plan.outputs.base }}
+        run: |
+          set -- --plan "$RUNNER_TEMP/plan/plan.json" --fragments "$RUNNER_TEMP/fragments" --scope "$SCOPE" --report "$RUNNER_TEMP/mutation.json"
+          if [ -n "$BASE" ]; then set -- "$@" --base "$BASE"; fi
+          mkdir -p "$RUNNER_TEMP/fragments"
+          uv run --locked --project ../trusted engsys mutation-merge "$@"
+
+  gate:
+    name: CI gate
+    needs: [route, data, code, unit, coverage, plan, mutation, score]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the gate script into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.trusted-sha || github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: ci/gate.py
+          sparse-checkout-cone-mode: false
+      # Every needed job must succeed. Data checks are skipped on pull requests, and
+      # mutation jobs only when the verified plan has none.
+      - env:
+          ENGSYS_NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          JOBS: ${{ needs.plan.outputs.jobs }}
+        run: |
+          set -- --name "CI gate"
+          if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi
+          if [ "$JOBS" = "[]" ]; then set -- "$@" --may-skip mutation; fi
+          python3 -I trusted/ci/gate.py "$@"

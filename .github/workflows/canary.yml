@@ -1,0 +1,64 @@
+# The fallback canary. The monitor dispatches it on the default branch to test one pool
+# before it ends a fallback. It ignores the fallback variables, so it always targets the
+# self-hosted pool it names, and it checks out nothing. See docs/ci-cd.md (The monitor).
+name: Canary
+
+on:
+  workflow_dispatch:
+    inputs:
+      pool:
+        description: The pool to test
+        required: true
+        type: choice
+        options: [host, vm]
+
+permissions: {}
+
+concurrency:
+  group: canary-${{ inputs.pool }}
+  cancel-in-progress: false
+
+jobs:
+  route:
+    name: Route (canary)
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      runner: ${{ inputs.pool == 'host' && steps.route.outputs.data-runner || steps.route.outputs.code-runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+      - name: Route, ignoring any fallback
+        id: route
+        env:
+          ENGSYS_ALLOWED_EVENTS: workflow_dispatch
+          ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          ENGSYS_OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_RUNNER_LABEL: ${{ vars.ENGSYS_RUNNER_LABEL }}
+          ENGSYS_GITHUB_RUNNER_GROUP: ${{ vars.ENGSYS_GITHUB_RUNNER_GROUP }}
+          ENGSYS_VM_LABEL: ${{ vars.ENGSYS_VM_LABEL }}
+          ENGSYS_VM_RUNNER_GROUP: ${{ vars.ENGSYS_VM_RUNNER_GROUP }}
+          ENGSYS_HOSTED_LABEL: ${{ vars.ENGSYS_HOSTED_LABEL }}
+          ENGSYS_FALLBACK: ""
+          ENGSYS_FALLBACK_FORCE: ""
+          ENGSYS_MUTATION_SHARDS_PER_JOB: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_JOB }}
+          ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB: ${{ vars.ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB }}
+          ENGSYS_MUTATION_MAX_JOBS: ${{ vars.ENGSYS_MUTATION_MAX_JOBS }}
+          ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD: ${{ vars.ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD }}
+        run: python3 -I trusted/ci/route.py >> "$GITHUB_OUTPUT"
+
+  canary:
+    name: Canary (${{ inputs.pool }})
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - run: echo "The canary ran on this pool."

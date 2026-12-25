@@ -38,6 +38,7 @@ jobs:
       - run: uv run --locked engsys unit --report "$RUNNER_TEMP/engsys-coverage.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: coverage-upload
+        if: ${{ !cancelled() }}
         with:
           name: pr-coverage-${{ github.run_attempt }}
           path: ${{ runner.temp }}/engsys-coverage.json
@@ -47,6 +48,8 @@ jobs:
   coverage:
     name: PR coverage
     needs: unit
+    # Runs whatever the unit tests concluded, and fails without their report.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

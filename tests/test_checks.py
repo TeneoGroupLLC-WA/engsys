@@ -12,7 +12,7 @@ import pytest
 from test_config import VALID
 from test_scope_mutation import commit, initialize_mutation_checkout
 
-from engsys import cli, mutation
+from engsys import cli, evidence, mutation
 from engsys.evidence import MUTATION_STATES, EvidenceError, read_json, write_json
 from engsys.workspace import checkout_identity, git, snapshot
 
@@ -146,7 +146,13 @@ def test_unit_status_is_independent_from_coverage(
         assert args[:4] == ("coverage", "json", "--rcfile=ci/coverage.toml", "-o")
         assert pytest_code in (0, 1)
         if not export_code:
-            write_json(Path(args[4]), {"totals": {"covered_lines": 8, "num_statements": 10}})
+            write_json(
+                Path(args[4]),
+                {
+                    "totals": {"covered_lines": 8, "num_statements": 10},
+                    "files": {"src/a.py": {"summary": {"missing_lines": 2}}},
+                },
+            )
         return export_code
 
     monkeypatch.setattr(cli, "python", python)
@@ -158,12 +164,45 @@ def test_unit_status_is_independent_from_coverage(
             "identity": asdict(checkout_identity(Path.cwd().resolve())),
             "covered": 8,
             "total": 10,
+            "uncovered": {"src/a.py": 2},
         }
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
         assert cli.main(["coverage", "--report", str(path)]) == 1
         assert capsys.readouterr().out == "Coverage: 80.00% (8/10), required 90% — FAIL\n"
+        summary = tmp_path / "summary.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        assert cli.main(["coverage", "--report", str(path)]) == 1
+        assert summary.read_text(encoding="utf-8") == (
+            "## Coverage\n\n80.00% (8/10), required 90%: FAIL\n\n"
+            "| Uncovered lines | File |\n| ---: | --- |\n| 2 | `src/a.py` |\n"
+        )
     else:
         assert cli.main(["coverage", "--report", str(path)]) == 2
         assert "Could not read JSON evidence" in capsys.readouterr().err
+
+
+def test_coverage_summary_lists_the_worst_files_safely(tmp_path):
+    summary = tmp_path / "summary.md"
+    uncovered = {f"f{n}.py": n for n in range(12)} | {"a|`b`.py": 11}
+    cli.write_coverage_summary(summary, (True, "95.00% (95/100)"), 90, uncovered)
+    lines = summary.read_text(encoding="utf-8").splitlines()
+    assert lines[2] == "95.00% (95/100), required 90%: PASS"
+    rows = lines[6:]
+    # The ten files with the most uncovered lines, most first, ties by name; none with zero.
+    assert rows[:2] == ["| 11 | `ab.py` |", "| 11 | `f11.py` |"]
+    assert len(rows) == cli.SUMMARY_FILES and rows[-1] == "| 3 | `f3.py` |"
+    cli.write_coverage_summary(summary, (True, "100.00% (1/1)"), 90, {"x.py": 0})
+    assert summary.read_text(encoding="utf-8").endswith("required 90%: PASS\n")
+
+
+def test_coverage_files_reads_old_or_damaged_evidence_as_none(tmp_path):
+    path = tmp_path / "e.json"
+    write_json(path, {"uncovered": {"a.py": 3}})
+    assert evidence.coverage_files(path) == {"a.py": 3}
+    for value in ({}, {"uncovered": [1]}, {"uncovered": {"a.py": -1}}):
+        write_json(path, value)
+        assert evidence.coverage_files(path) == {}
+    assert evidence.uncovered_lines({"files": {"a.py": {"summary": {}}}}) == {}
 
 
 def test_secret_scan_only_receives_snapshot_and_redaction(tmp_path, monkeypatch):
