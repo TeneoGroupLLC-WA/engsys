@@ -319,6 +319,24 @@ def test_check_names_every_fixed_setting(checks):
 
 @pytest.mark.parametrize(
     ("value", "expected"),
+    [("running", False), ("", False), ("frozen", True), ("freezing", True), ("thawing", True)],
+)
+def test_paused_reads_the_freezer_state(monkeypatch, value, expected):
+    seen = []
+    monkeypatch.setattr(
+        upgrade, "command", lambda *args, **kwargs: seen.append((args, kwargs)) or f"{value}\n"
+    )
+    assert upgrade.paused("engsys-x.service") is expected
+    assert seen == [
+        (
+            ("systemctl", "show", "-p", "FreezerState", "--value", "engsys-x.service"),
+            {"capture": True},
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
     [("active", True), ("activating", True), ("reloading", True), ("inactive", False)],
 )
 def test_active_reads_the_unit_state(monkeypatch, value, expected):
@@ -677,6 +695,10 @@ def flow(monkeypatch):
     states = {}
     monkeypatch.setattr(upgrade, "check", lambda listener: log.append(("check", listener.service)))
     monkeypatch.setattr(upgrade, "state", lambda service: states.get(service, "active"))
+    paused = set()
+    monkeypatch.setattr(upgrade, "paused", lambda service: service in paused)
+    monkeypatch.setattr(upgrade.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(upgrade, "installed_text", lambda path: "")
     earlier = {}
     monkeypatch.setattr(upgrade, "unfinished", lambda listener: earlier.get(listener.service))
     monkeypatch.setattr(
@@ -721,7 +743,7 @@ def flow(monkeypatch):
 
     monkeypatch.setattr(upgrade.install_job_slots, "refresh_admission", refresh)
     monkeypatch.setattr(upgrade.install_job_slots, "installed_runners", lambda: {"x": "y"})
-    return SimpleNamespace(log=log, states=states, earlier=earlier)
+    return SimpleNamespace(log=log, states=states, earlier=earlier, paused=paused)
 
 
 def finished(*listeners, admission=False):
@@ -738,7 +760,7 @@ def CLOCK():
 
 
 def test_upgrade_drains_publishes_checks_and_starts_a_running_listener(flow):
-    listener = item({"ENGSYS_METRICS_TEXTFILE_DIR": "/var/m"})
+    listener = item({"ENGSYS_METRICS_TEXTFILE_DIR": "/var/m", **STATUS})
     service = listener.service
     upgrade.upgrade([listener], admission=False, sleep=SLEEP, clock=CLOCK)
     unit = listener.spec.unit
@@ -762,9 +784,9 @@ def test_upgrade_finishes_an_interrupted_one_and_starts_what_ran(flow, saved):
     flow.earlier[listener.service] = saved
     upgrade.upgrade([listener], admission=False, sleep=SLEEP, clock=CLOCK)
     service = listener.service
+    # The record is kept as it is, never rewritten.
     assert flow.log == [
         ("check", service),
-        ("mark", "example-org", "upgrade.json", {"running": True}),
         ("publish", service, True),
         ("verify", listener.spec.unit, "example-org"),
         ("systemctl", "start", service),
@@ -774,7 +796,7 @@ def test_upgrade_finishes_an_interrupted_one_and_starts_what_ran(flow, saved):
 
 
 def test_upgrade_keeps_the_record_when_a_check_fails(flow, monkeypatch):
-    listener = item()
+    listener = item(STATUS)
 
     def verify(spec, data):
         raise InstallError("sandbox")
@@ -814,17 +836,57 @@ def test_upgrade_refuses_a_listener_that_stopped_on_an_error(flow, value):
     assert flow.log == [("check", listener.service)]
 
 
+def test_upgrade_thaws_a_listener_an_interrupted_upgrade_left_paused(flow):
+    listener = item(STATUS)
+    flow.paused.add(listener.service)
+    upgrade.upgrade([listener], admission=False, sleep=SLEEP, clock=CLOCK)
+    assert flow.log[:2] == [("check", listener.service), ("systemctl", "thaw", listener.service)]
+
+
+@pytest.mark.parametrize("root", [True, False])
+def test_upgrade_refuses_before_recording_anything(flow, monkeypatch, root):
+    """A running listener that cannot be drained is refused before any record is written."""
+    listener = item() if root else item(STATUS)
+    monkeypatch.setattr(upgrade.os, "geteuid", lambda: 0 if root else 1000)
+    with pytest.raises(InstallError, match="STATUS_APP_ID" if root else "deploy service"):
+        upgrade.upgrade([listener], admission=True, sleep=SLEEP, clock=CLOCK)
+    assert flow.log == [("check", listener.service)]
+
+
+def test_upgrade_keeps_an_existing_admission_record(flow, monkeypatch):
+    listener = item()
+    flow.states[listener.service] = "inactive"
+    monkeypatch.setattr(upgrade, "installed_text", lambda path: '{"started": true}\n')
+    upgrade.upgrade([listener], admission=True)
+    assert not any(entry[:2] == ("mark", "runners") for entry in flow.log)
+
+
+def test_a_failed_drain_leaves_an_already_stopped_listener_stopped(flow, monkeypatch):
+    first, other = item(STATUS), second()
+    flow.states[first.service] = "inactive"
+    flow.earlier[first.service] = {"running": True}
+
+    def drain(listener, sleep, clock):
+        raise InstallError("still runs a job")
+
+    monkeypatch.setattr(upgrade, "drain", drain)
+    with pytest.raises(InstallError, match="still runs a job"):
+        upgrade.upgrade([first, other], admission=False, sleep=SLEEP, clock=CLOCK)
+    assert not any(entry[:2] == ("systemctl", "start") for entry in flow.log)
+
+
 def second():
     return item(
         {
             "ENGSYS_GITHUB_REPOSITORY": "Example-Org/second",
             "ENGSYS_RUNNER_INSTANCE": "second",
+            **STATUS,
         }
     )
 
 
 def test_upgrade_restarts_the_drained_listeners_when_a_drain_fails(flow, monkeypatch):
-    first, other = item(), second()
+    first, other = item(STATUS), second()
 
     def drain(listener, sleep, clock):
         if listener is other:
@@ -839,7 +901,7 @@ def test_upgrade_restarts_the_drained_listeners_when_a_drain_fails(flow, monkeyp
 
 
 def test_upgrade_reports_the_drain_failure_even_if_a_restart_fails(flow, monkeypatch):
-    first, other = item(), second()
+    first, other = item(STATUS), second()
 
     def drain(listener, sleep, clock):
         if listener is other:

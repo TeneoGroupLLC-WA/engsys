@@ -286,6 +286,12 @@ def busy(service: str) -> bool:
     return False
 
 
+def paused(service: str) -> bool:
+    """Whether systemd holds the listener frozen, or is freezing it."""
+    value = command("systemctl", "show", "-p", "FreezerState", "--value", service, capture=True)
+    return value.strip() not in ("", "running")
+
+
 def github_busy(item: Listener) -> bool:
     if item.status is None:
         raise InstallError(item.status_error)
@@ -405,6 +411,9 @@ def upgrade(
     were running. A failed drain starts the listeners it stopped again, unchanged."""
     for item in group:
         check(item)
+        # An upgrade interrupted during its quiet period leaves the listener paused.
+        if paused(item.service):
+            command("systemctl", "thaw", item.service, sudo=True)
     states = {item.service: state(item.service) for item in group}
     halted = [service for service, value in states.items() if value not in (*ACTIVE, "inactive")]
     if halted:
@@ -422,18 +431,32 @@ def upgrade(
         )
 
     running = [item for item in group if was_running(item)]
+    # Refuse before recording anything when a running listener cannot be drained.
+    for item in running:
+        if states[item.service] in ACTIVE:
+            if os.geteuid() != 0:
+                raise InstallError(
+                    f"{item.service} is running. Upgrade it through the deploy service, which "
+                    "asks GitHub whether it has a job, or stop it by hand first."
+                )
+            if item.status is None:
+                raise InstallError(item.status_error)
     with TemporaryDirectory(prefix="engsys-runner-upgrade-") as folder:
         stage = Path(folder)
+        # An existing record is kept as it is: rewriting it would briefly remove it.
         for item in group:
-            mark(item.data / UNFINISHED, {"running": item in running}, stage)
-        if admission:
+            if earlier[item.service] is None:
+                mark(item.data / UNFINISHED, {"running": item in running}, stage)
+        if admission and not installed_text(ADMISSION_UNFINISHED):
             mark(ADMISSION_UNFINISHED, {"started": True}, stage)
         stopped: list[Listener] = []
         try:
             for item in running:
                 if states[item.service] in ACTIVE:
                     drain(item, sleep, clock)
-                stopped.append(item)
+                    # Only a listener this attempt stopped is started again on a failure:
+                    # one that was already stopped may still need its files repaired.
+                    stopped.append(item)
         except BaseException:
             for item in stopped:
                 with suppress(subprocess.CalledProcessError):
