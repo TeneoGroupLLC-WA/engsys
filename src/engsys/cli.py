@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import asdict, replace
@@ -163,16 +164,19 @@ def fragment_list(report: dict[str, object]) -> list[object]:
 
 
 SUMMARY_FILES = 10
-# Characters that would format inline Markdown or end a table cell.
-MARKDOWN = frozenset("\\`*_[]<>!~&|")
 
 
 def literal(name: str) -> str:
-    """A file name from the checked commit as plain table text. Line breaks, other control
-    characters and non-ASCII characters become escapes, and Markdown's marks are escaped, so a
-    name can neither leave its cell nor format, and two names never look alike."""
-    text = name.encode("unicode_escape").decode("ascii")
-    return "".join(f"\\{char}" if char in MARKDOWN else char for char in text)
+    """A file name from the checked commit as inert table text.
+
+    Line breaks, other control characters and non-ASCII characters become escapes, so the name
+    stays in its cell and two names never look alike. A code span shows the rest as typed: no
+    links, emoji or formatting, and runs of spaces are kept. Its fence is longer than any run of
+    backticks in the name, and a pipe is escaped, because a table cell ends at a bare pipe.
+    """
+    text = name.encode("unicode_escape").decode("ascii").replace("|", "\\|")
+    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
+    return f"{fence} {text} {fence}"
 
 
 def write_coverage_summary(

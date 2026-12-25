@@ -167,7 +167,15 @@ def test_coverage_reports_even_when_a_unit_test_fails():
 def test_pr_coverage_reports_even_when_a_unit_test_fails():
     found = jobs("pr-quality.yml")
     assert step(found["unit"], "coverage-upload")["if"] == "${{ !cancelled() }}"
-    assert found["coverage"]["if"] == "${{ !cancelled() }}"
+    coverage = found["coverage"]
+    assert coverage["if"] == "${{ !cancelled() }}"
+    # Never skipped for a missing report: it fails instead.
+    first = coverage["steps"][0]
+    assert first["if"] == (
+        "${{ needs.unit.outputs.coverage-id == '' || needs.unit.outputs.coverage-attempt == '' }}"
+    )
+    assert "raise SystemExit(" in first["run"]
+    assert all("coverage-id != ''" not in str(item.get("if", "")) for item in coverage["steps"])
 
 
 def test_ci_runs_only_on_pull_requests_until_the_cutover():
