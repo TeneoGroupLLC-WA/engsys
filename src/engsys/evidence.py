@@ -94,21 +94,29 @@ def uncovered_lines(report: dict[str, object]) -> dict[str, int]:
         return {}
 
 
-def coverage_files(path: Path) -> dict[str, int]:
-    """The per-file uncovered counts in coverage evidence, or none if it has none."""
-    value = read_json(path).get("uncovered", {})
-    try:
-        found = object_data(value)
-        return {name: count(found, name) for name in found}
-    except EvidenceError:
-        return {}
+def coverage_evidence(path: Path, identity: Identity) -> tuple[Score, dict[str, int]]:
+    """Read coverage evidence once: its score, and each file's uncovered count for the job
+    summary.
 
-
-def coverage_result(path: Path, identity: Identity) -> Score:
+    The counts are optional. Evidence without them, or whose counts do not add up to its
+    totals, still scores, and gives none, so the summary never contradicts the score.
+    """
     report = read_json(path)
     if report.get("schema") != "engsys-coverage/1" or report.get("identity") != asdict(identity):
         raise EvidenceError("Coverage evidence belongs to a different check run or revision.")
-    return Score(count(report, "covered"), count(report, "total"))
+    score = Score(count(report, "covered"), count(report, "total"))
+    try:
+        found = object_data(report.get("uncovered", {}))
+        files = {name: count(found, name) for name in found}
+    except EvidenceError:
+        files = {}
+    if sum(files.values()) != score.total - score.matched:
+        files = {}
+    return score, files
+
+
+def coverage_result(path: Path, identity: Identity) -> Score:
+    return coverage_evidence(path, identity)[0]
 
 
 MUTATION_STATES = ("killed", "survived", "no_tests", "timeout", "suspicious", "segfault")

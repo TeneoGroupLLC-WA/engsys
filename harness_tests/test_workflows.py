@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -142,21 +143,31 @@ def test_duplicate_guard_reads_triggers_past_blank_lines(tmp_path, monkeypatch):
         test_no_two_workflows_on_main_share_a_job_name()
 
 
+def jobs(name: str) -> dict:
+    """A workflow's jobs as parsed YAML, so comments never satisfy a test."""
+    return yaml.safe_load((WORKFLOWS / name).read_text())["jobs"]
+
+
+def step(job: dict, step_id: str) -> dict:
+    return next(item for item in job["steps"] if item.get("id") == step_id)
+
+
 def test_coverage_reports_even_when_a_unit_test_fails():
-    unit, coverage = job_text("ci.yml", "unit"), job_text("ci.yml", "coverage")
-    assert "if: ${{ !cancelled() }}" in unit.split("id: upload", 1)[1].split("with:", 1)[0]
-    assert "if: ${{ !cancelled() && needs.route.result == 'success' }}" in coverage
+    found = jobs("ci.yml")
+    unit, coverage = found["unit"], found["coverage"]
+    assert step(unit, "upload")["if"] == "${{ !cancelled() }}"
+    assert coverage["if"] == "${{ !cancelled() && needs.route.result == 'success' }}"
     # Never skipped for a missing report: it fails instead.
-    assert "coverage-id != ''" not in coverage
-    assert "if: ${{ needs.unit.outputs.coverage-id == '' }}" in coverage
-    assert 'raise SystemExit("Unit tests produced no coverage report.")' in coverage
+    first = coverage["steps"][0]
+    assert first["if"] == "${{ needs.unit.outputs.coverage-id == '' }}"
+    assert 'raise SystemExit("Unit tests produced no coverage report.")' in first["run"]
+    assert all("coverage-id != ''" not in str(item.get("if", "")) for item in coverage["steps"])
 
 
 def test_pr_coverage_reports_even_when_a_unit_test_fails():
-    unit, coverage = job_text("pr-quality.yml", "unit"), job_text("pr-quality.yml", "coverage")
-    upload = unit.split("id: coverage-upload", 1)[1].split("with:", 1)[0]
-    assert "if: ${{ !cancelled() }}" in upload
-    assert "if: ${{ !cancelled() }}" in coverage.split("steps:", 1)[0]
+    found = jobs("pr-quality.yml")
+    assert step(found["unit"], "coverage-upload")["if"] == "${{ !cancelled() }}"
+    assert found["coverage"]["if"] == "${{ !cancelled() }}"
 
 
 def test_ci_runs_only_on_pull_requests_until_the_cutover():
