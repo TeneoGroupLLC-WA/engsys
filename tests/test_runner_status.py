@@ -28,6 +28,8 @@ class Response(io.BytesIO):
 def api(answers):
     """A fake GitHub API: each request takes the next answer, or raises it."""
     seen = []
+    # A copy, so a test that runs twice in one process has its answers again.
+    answers = list(answers)
 
     def opener(request, timeout):
         assert timeout == runner_status.API_TIMEOUT_SEC
