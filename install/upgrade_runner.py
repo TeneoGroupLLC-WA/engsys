@@ -2,15 +2,16 @@
 
 The deploy service runs this for each listener settings file. A listener whose installed files
 already match this release and its settings is left alone. Otherwise the upgrade waits until
-the listener runs no job, stops it, replaces its files, checks its sandbox again, and starts it
-if it was running. The GitHub registration is kept: the upgrade never reads, copies or
-replaces the registration files, and never registers a runner. Preparing and registering a
-listener stay with the operator.
+GitHub and the host show no job for the listener, stops it, replaces its files, checks its
+sandbox again, and starts it if it was running. The GitHub registration is kept: the upgrade
+never reads, copies or replaces the registration files, and never registers a runner.
+Preparing and registering a listener stay with the operator.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import pwd
 import re
 import subprocess
@@ -23,7 +24,7 @@ from tempfile import TemporaryDirectory
 
 from engsys.host_config import HostSettings, host_settings
 
-from . import firewall, install_job_slots, install_metrics, loopback, runtime, units
+from . import firewall, install_job_slots, install_metrics, loopback, runner_status, runtime, units
 from .install_common import InstallError, command, setting
 from .install_runner import (
     CONTROL,
@@ -53,7 +54,16 @@ CGROUP = Path("/sys/fs/cgroup")
 PROC = Path("/proc")
 WORKER = "Runner.Worker"
 RECORD = "release.json"
+# Written before an upgrade stops anything and removed once every listener is checked and
+# started, so a retry after a failure finishes the upgrade and starts what was running.
+UNFINISHED = "upgrade.json"
+# The same for a host admission refresh. GitHub logins hold no dot, so no listener's control
+# folder can have this name.
+ADMISSION_UNFINISHED = CONTROL / "admission-upgrade.json"
 DRAIN_POLL_SEC = 15
+# How long a paused listener waits before the last checks. It is longer than GitHub's job
+# poll, so a job that GitHub was handing over when the pause began shows as busy.
+QUIET_SEC = "90"
 # How long an upgrade waits for a listener's running job by default.
 DRAIN_SEC = "3600"
 # Settings a GitHub registration or the prepared storage depends on. Changing one needs a new
@@ -81,6 +91,9 @@ class Listener:
     data: Path
     drain_sec: int
     exporter: Path | None
+    quiet_sec: int = int(QUIET_SEC)
+    status: runner_status.StatusApp | None = None
+    status_error: str = ""
 
     @property
     def service(self) -> str:
@@ -92,8 +105,22 @@ def listener(values: dict[str, str]) -> Listener:
     key = "ENGSYS_RUNNER_DRAIN_SEC"
     drain = int(setting({key: values.get(key, DRAIN_SEC)}, key, r"[1-9][0-9]{0,5}"))
     exporter = values.get("ENGSYS_METRICS_TEXTFILE_DIR")
+    key = "ENGSYS_RUNNER_QUIET_SEC"
+    quiet = int(setting({key: values.get(key, QUIET_SEC)}, key, r"(?:[6-9][0-9]|[1-9][0-9]{2,3})"))
+    # The status App is needed only to stop a running listener, so a missing one is an error
+    # only then.
+    try:
+        status, error = runner_status.status_app(values), ""
+    except InstallError as problem:
+        status, error = None, str(problem)
     return Listener(
-        spec, CONTROL / spec.registration_key, drain, Path(exporter) if exporter else None
+        spec,
+        CONTROL / spec.registration_key,
+        drain,
+        Path(exporter) if exporter else None,
+        quiet,
+        status,
+        error,
     )
 
 
@@ -117,6 +144,25 @@ def record(data: Path) -> dict[str, object]:
     except ValueError:
         return {}
     return saved if isinstance(saved, dict) else {}
+
+
+def unfinished(item: Listener) -> dict[str, object] | None:
+    """The record of this listener's interrupted upgrade, if one was interrupted."""
+    text = installed_text(item.data / UNFINISHED)
+    if not text:
+        return None
+    try:
+        saved = json.loads(text)
+    except ValueError:
+        saved = None
+    # A damaged record still marks the upgrade unfinished, and assumes the listener ran.
+    return saved if isinstance(saved, dict) else {"running": True}
+
+
+def mark(path: Path, value: dict[str, object], stage: Path) -> None:
+    source = stage / path.name
+    source.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
+    put(source, path, "0600")
 
 
 def account(spec: HostSettings) -> pwd.struct_passwd:
@@ -170,6 +216,8 @@ def loopback_files(item: Listener) -> dict[Path, str]:
 def changes(item: Listener) -> list[str]:
     """What differs between the installed listener and this release: none means current."""
     found = []
+    if unfinished(item) is not None:
+        found.append("an unfinished upgrade")
     saved = record(item.data)
     if {key: value for key, value in saved.items() if key != "entries"} != release():
         found.append("the runner release")
@@ -238,33 +286,53 @@ def busy(service: str) -> bool:
     return False
 
 
+def github_busy(item: Listener) -> bool:
+    if item.status is None:
+        raise InstallError(item.status_error)
+    return runner_status.busy(item.status, item.spec)
+
+
 def drain(
     item: Listener,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    remote: Callable[[Listener], bool] = github_busy,
 ) -> None:
-    """Stop the listener once it runs no job, waiting up to its drain limit.
+    """Stop the listener once it has no job, waiting up to its drain limit.
 
-    The listener is frozen for the last check, so it cannot start a job between the check and
-    the stop. A job assigned at that instant, before its worker starts, can still be cancelled.
+    The listener is paused (frozen) before the last checks, so it cannot take a job, and it
+    stays paused for longer than GitHub's job poll. It is stopped only if then neither the
+    host nor GitHub shows a job. It is killed while still paused, because a plain stop first
+    resumes it, and a job GitHub hands over in that moment would be cancelled. A job that
+    GitHub had not yet handed over waits in its queue until the listener is back.
     """
+    if os.geteuid() != 0:
+        raise InstallError(
+            f"{item.service} is running. Upgrade it through the deploy service, which asks "
+            "GitHub whether it has a job, or stop it by hand first."
+        )
     deadline = clock() + item.drain_sec
     while True:
-        if not busy(item.service):
+        # A listener that systemd is starting or reloading cannot be paused yet.
+        if state(item.service) == "active" and not busy(item.service):
             command("systemctl", "freeze", item.service, sudo=True)
-            stopped = False
+            killed = False
             try:
-                if not busy(item.service):
-                    command("systemctl", "stop", item.service, sudo=True)
-                    stopped = True
+                sleep(item.quiet_sec)
+                if not busy(item.service) and not remote(item):
+                    command("systemctl", "kill", "--signal=SIGKILL", item.service, sudo=True)
+                    killed = True
             finally:
-                if not stopped:
+                if not killed:
                     command("systemctl", "thaw", item.service, sudo=True)
-            if stopped:
+            if killed:
+                # The kill counts as a failure, so stop also cancels the automatic restart.
+                command("systemctl", "stop", item.service, sudo=True)
+                command("systemctl", "reset-failed", item.service, sudo=True)
                 return
-        if clock() >= deadline:
+        if clock() + DRAIN_POLL_SEC > deadline:
             raise InstallError(
-                f"{item.service} still runs a job after {item.drain_sec} s. It keeps running "
+                f"{item.service} still has a job after {item.drain_sec} s. It keeps running "
                 "and nothing changed. Raise ENGSYS_RUNNER_DRAIN_SEC or retry later."
             )
         print(f"Draining: waiting for {item.service} to finish its job.", flush=True)
@@ -344,19 +412,33 @@ def upgrade(
             f"{', '.join(halted)} stopped on an error. Inspect its journal and start or stop it "
             "by hand before the next deploy."
         )
-    running = [item for item in group if states[item.service] in ACTIVE]
-    stopped: list[Listener] = []
-    try:
-        for item in running:
-            drain(item, sleep, clock)
-            stopped.append(item)
-    except BaseException:
-        for item in stopped:
-            with suppress(subprocess.CalledProcessError):
-                command("systemctl", "start", item.service, sudo=True)
-        raise
+    # A listener an interrupted upgrade stopped counts as running, so it starts again.
+    earlier = {item.service: unfinished(item) for item in group}
+
+    def was_running(item: Listener) -> bool:
+        saved = earlier[item.service]
+        return states[item.service] in ACTIVE or (
+            saved is not None and saved.get("running") is not False
+        )
+
+    running = [item for item in group if was_running(item)]
     with TemporaryDirectory(prefix="engsys-runner-upgrade-") as folder:
         stage = Path(folder)
+        for item in group:
+            mark(item.data / UNFINISHED, {"running": item in running}, stage)
+        if admission:
+            mark(ADMISSION_UNFINISHED, {"started": True}, stage)
+        stopped: list[Listener] = []
+        try:
+            for item in running:
+                if states[item.service] in ACTIVE:
+                    drain(item, sleep, clock)
+                stopped.append(item)
+        except BaseException:
+            for item in stopped:
+                with suppress(subprocess.CalledProcessError):
+                    command("systemctl", "start", item.service, sudo=True)
+            raise
         for item in group:
             publish_files(item, stage)
         if admission:
@@ -368,6 +450,15 @@ def upgrade(
     for item in running:
         command("systemctl", "start", item.service, sudo=True)
         command("systemctl", "is-active", item.service, sudo=True)
+    # Only now is the upgrade finished: the next deploy finds these listeners current.
+    command(
+        "rm",
+        "-f",
+        "--",
+        *(str(item.data / UNFINISHED) for item in group),
+        *((str(ADMISSION_UNFINISHED),) if admission else ()),
+        sudo=True,
+    )
 
 
 def apply(
@@ -386,7 +477,7 @@ def apply(
     pending = {item.service: changes(item) for item in listeners}
     for item in listeners:
         print(f"Runner listener {item.service}: {', '.join(pending[item.service]) or 'current'}.")
-    if install_job_slots.pending():
+    if install_job_slots.pending() or installed_text(ADMISSION_UNFINISHED):
         print("Host job admission: refresh.")
         # Admission refuses any listener that is not inactive, a failed one included.
         others = [

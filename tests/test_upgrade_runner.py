@@ -34,6 +34,12 @@ def account(monkeypatch):
     )
 
 
+STATUS = {
+    "ENGSYS_RUNNER_STATUS_APP_ID": "12345",
+    "ENGSYS_RUNNER_STATUS_APP_KEY_FILE": "/etc/x/key.pem",
+}
+
+
 def item(values=None, **changes):
     found = upgrade.listener(VALUES | (values or {}))
     return replace(found, **changes) if changes else found
@@ -156,6 +162,37 @@ def test_changes_names_each_differing_file(installed):
     installed.texts[data / "egress.nft"] = "old"
     installed.texts[data / "release.json"] = json.dumps({"runner": "0.1", "entries": []})
     assert upgrade.changes(installed.listener) == ["the runner release", "runtime.py", "egress.nft"]
+
+
+def test_changes_finds_an_unfinished_upgrade(installed):
+    installed.texts[installed.listener.data / "upgrade.json"] = '{"running": false}'
+    assert upgrade.changes(installed.listener) == ["an unfinished upgrade"]
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("", None),
+        ('{"running": false}', {"running": False}),
+        ("not json", {"running": True}),
+        ("[1]", {"running": True}),
+    ],
+)
+def test_unfinished_reads_the_record_and_assumes_the_worst(monkeypatch, text, found):
+    listener = item()
+    paths = []
+    monkeypatch.setattr(upgrade, "installed_text", lambda path: paths.append(path) or text)
+    assert upgrade.unfinished(listener) == found
+    assert paths == [listener.data / "upgrade.json"]
+
+
+def test_mark_writes_a_root_only_record(monkeypatch, tmp_path):
+    puts = []
+    monkeypatch.setattr(upgrade, "put", lambda *args: puts.append(args))
+    target = Path("/etc/engsys/runners/example-org/upgrade.json")
+    upgrade.mark(target, {"running": True}, tmp_path)
+    assert puts == [(tmp_path / "upgrade.json", target, "0600")]
+    assert (tmp_path / "upgrade.json").read_text() == '{"running": true}\n'
 
 
 def test_changes_installs_an_enabled_loopback(installed):
@@ -368,64 +405,137 @@ class Clock:
         return self.now
 
     def sleep(self, seconds):
-        assert seconds == upgrade.DRAIN_POLL_SEC
+        assert seconds in (upgrade.DRAIN_POLL_SEC, int(upgrade.QUIET_SEC))
         self.now += seconds
 
 
-def test_drain_stops_an_idle_listener_while_frozen(monkeypatch, systemctl):
+SERVICE = "engsys-example-org.service"
+
+
+@pytest.fixture
+def root(monkeypatch):
+    monkeypatch.setattr(upgrade.os, "geteuid", lambda: 0)
+    states = ["active"]
+    monkeypatch.setattr(upgrade, "state", lambda service: idle(service, states[0]))
+    return states
+
+
+def actions(calls):
+    return [args[1] for args, kwargs in calls if kwargs == {"sudo": True}]
+
+
+def test_drain_kills_an_idle_listener_while_paused(monkeypatch, systemctl, root):
     monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, False))
+    asked = []
     clock = Clock()
-    upgrade.drain(item(), clock.sleep, clock)
-    service = "engsys-example-org.service"
+    upgrade.drain(item(), clock.sleep, clock, lambda found: asked.append(found.service) or False)
     assert systemctl == [
-        (("systemctl", "freeze", service), {"sudo": True}),
-        (("systemctl", "stop", service), {"sudo": True}),
+        (("systemctl", "freeze", SERVICE), {"sudo": True}),
+        (("systemctl", "kill", "--signal=SIGKILL", SERVICE), {"sudo": True}),
+        (("systemctl", "stop", SERVICE), {"sudo": True}),
+        (("systemctl", "reset-failed", SERVICE), {"sudo": True}),
     ]
-    assert clock.now == 100.0
+    assert asked == [SERVICE]
+    assert clock.now == 100.0 + int(upgrade.QUIET_SEC)
 
 
-def test_drain_waits_for_the_job_and_thaws_after_a_late_start(monkeypatch, systemctl, capsys):
-    answers = iter([True, False, True, False, False])
-    monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, next(answers)))
+def test_drain_waits_while_github_or_the_host_shows_a_job(monkeypatch, systemctl, root, capsys):
+    local = iter([True, False, True, False, False, False, False])
+    remote = iter([True, False])
+    monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, next(local)))
     clock = Clock()
-    upgrade.drain(item(), clock.sleep, clock)
-    service = "engsys-example-org.service"
-    assert systemctl == [
-        (("systemctl", action, service), {"sudo": True})
-        for action in ("freeze", "thaw", "freeze", "stop")
-    ]
-    assert clock.now == 100.0 + 2 * upgrade.DRAIN_POLL_SEC
-    assert capsys.readouterr().out == 2 * f"Draining: waiting for {service} to finish its job.\n"
+    upgrade.drain(item(), clock.sleep, clock, lambda found: next(remote))
+    assert actions(systemctl) == [
+        "freeze", "thaw", "freeze", "thaw", "freeze", "kill", "stop", "reset-failed",
+    ]  # fmt: skip
+    quiet, poll = int(upgrade.QUIET_SEC), upgrade.DRAIN_POLL_SEC
+    assert clock.now == 100.0 + 3 * quiet + 3 * poll
+    assert capsys.readouterr().out == 3 * f"Draining: waiting for {SERVICE} to finish its job.\n"
 
 
-def test_drain_gives_up_at_the_limit_and_leaves_the_listener_running(monkeypatch, systemctl):
+def test_drain_waits_for_systemd_to_finish_starting(monkeypatch, systemctl, root):
+    monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, False))
+    states = iter(["activating", "reloading", "active"])
+    monkeypatch.setattr(upgrade, "state", lambda service: next(states))
+    clock = Clock()
+    upgrade.drain(item(), clock.sleep, clock, lambda found: False)
+    assert actions(systemctl) == ["freeze", "kill", "stop", "reset-failed"]
+    assert clock.now == 100.0 + 2 * upgrade.DRAIN_POLL_SEC + int(upgrade.QUIET_SEC)
+
+
+def test_drain_gives_up_before_its_limit_and_leaves_the_listener_running(
+    monkeypatch, systemctl, root
+):
     monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, True))
     clock = Clock()
     with pytest.raises(InstallError) as error:
-        upgrade.drain(item(drain_sec=30), clock.sleep, clock)
+        upgrade.drain(item(drain_sec=40), clock.sleep, clock, lambda found: False)
     assert str(error.value) == (
-        "engsys-example-org.service still runs a job after 30 s. It keeps running and nothing "
+        f"{SERVICE} still has a job after 40 s. It keeps running and nothing "
         "changed. Raise ENGSYS_RUNNER_DRAIN_SEC or retry later."
     )
     assert systemctl == []
+    # It never waits past the limit, so a job that ends later cannot lead to a late stop.
     assert clock.now == 100.0 + 2 * upgrade.DRAIN_POLL_SEC
 
 
-def test_drain_thaws_when_the_stop_fails(monkeypatch):
+@pytest.mark.parametrize("failing", ["kill", "github"])
+def test_drain_resumes_the_listener_when_a_last_step_fails(monkeypatch, root, failing):
     monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, False))
     calls = []
 
     def command(*args, **kwargs):
         calls.append(args[1])
-        if args[1] == "stop":
+        if args[1] == failing:
             raise subprocess.CalledProcessError(1, "systemctl")
         return ""
 
+    def remote(found):
+        if failing == "github":
+            raise InstallError("GitHub could not be reached.")
+        return False
+
     monkeypatch.setattr(upgrade, "command", command)
     clock = Clock()
-    with pytest.raises(subprocess.CalledProcessError):
-        upgrade.drain(item(), clock.sleep, clock)
-    assert calls == ["freeze", "stop", "thaw"]
+    with pytest.raises((subprocess.CalledProcessError, InstallError)):
+        upgrade.drain(item(), clock.sleep, clock, remote)
+    assert calls == (["freeze", "kill", "thaw"] if failing == "kill" else ["freeze", "thaw"])
+
+
+def test_drain_needs_the_deploy_service(monkeypatch, systemctl):
+    monkeypatch.setattr(upgrade.os, "geteuid", lambda: 1000)
+    with pytest.raises(InstallError, match="through the deploy service"):
+        upgrade.drain(item(), Clock().sleep, Clock(), lambda found: False)
+    assert systemctl == []
+
+
+def test_github_busy_needs_the_status_app(monkeypatch):
+    plain = item()
+    assert plain.status is None and "ENGSYS_RUNNER_STATUS_APP_ID" in plain.status_error
+    with pytest.raises(InstallError, match="ENGSYS_RUNNER_STATUS_APP_ID"):
+        upgrade.github_busy(plain)
+    configured = item(STATUS)
+    assert configured.status == upgrade.runner_status.StatusApp("12345", Path("/etc/x/key.pem"))
+    assert configured.status_error == ""
+    seen = []
+    monkeypatch.setattr(
+        upgrade.runner_status, "busy", lambda app, spec: seen.append((app, spec)) or True
+    )
+    assert upgrade.github_busy(configured) is True
+    assert seen == [(configured.status, configured.spec)]
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [("60", True), ("9999", True), ("59", False), ("10000", False), ("x", False)],
+)
+def test_listener_reads_its_quiet_period(value, valid):
+    if valid:
+        assert item({"ENGSYS_RUNNER_QUIET_SEC": value}).quiet_sec == int(value)
+    else:
+        with pytest.raises(InstallError, match="ENGSYS_RUNNER_QUIET_SEC"):
+            item({"ENGSYS_RUNNER_QUIET_SEC": value})
+    assert item().quiet_sec == 90
 
 
 def test_replace_bundle_swaps_program_entries_only(tmp_path, systemctl):
@@ -567,6 +677,13 @@ def flow(monkeypatch):
     states = {}
     monkeypatch.setattr(upgrade, "check", lambda listener: log.append(("check", listener.service)))
     monkeypatch.setattr(upgrade, "state", lambda service: states.get(service, "active"))
+    earlier = {}
+    monkeypatch.setattr(upgrade, "unfinished", lambda listener: earlier.get(listener.service))
+    monkeypatch.setattr(
+        upgrade,
+        "mark",
+        lambda path, value, stage: log.append(("mark", path.parent.name, path.name, value)),
+    )
 
     def drain(listener, sleep, clock):
         assert (sleep, clock) == (SLEEP, CLOCK)
@@ -604,7 +721,12 @@ def flow(monkeypatch):
 
     monkeypatch.setattr(upgrade.install_job_slots, "refresh_admission", refresh)
     monkeypatch.setattr(upgrade.install_job_slots, "installed_runners", lambda: {"x": "y"})
-    return SimpleNamespace(log=log, states=states)
+    return SimpleNamespace(log=log, states=states, earlier=earlier)
+
+
+def finished(*listeners, admission=False):
+    paths = [str(listener.data / upgrade.UNFINISHED) for listener in listeners]
+    return ("rm", "-f", "--", *paths, *((str(upgrade.ADMISSION_UNFINISHED),) if admission else ()))
 
 
 def SLEEP(seconds):
@@ -622,13 +744,46 @@ def test_upgrade_drains_publishes_checks_and_starts_a_running_listener(flow):
     unit = listener.spec.unit
     assert flow.log == [
         ("check", service),
+        ("mark", "example-org", "upgrade.json", {"running": True}),
         ("drain", service),
         ("publish", service, True),
         ("verify", unit, "example-org"),
         ("metrics", unit, Path("/var/m"), True),
         ("systemctl", "start", service),
         ("systemctl", "is-active", service),
+        finished(listener),
     ]
+
+
+@pytest.mark.parametrize("saved", [{"running": True}, {"other": 1}])
+def test_upgrade_finishes_an_interrupted_one_and_starts_what_ran(flow, saved):
+    listener = item()
+    flow.states[listener.service] = "inactive"
+    flow.earlier[listener.service] = saved
+    upgrade.upgrade([listener], admission=False, sleep=SLEEP, clock=CLOCK)
+    service = listener.service
+    assert flow.log == [
+        ("check", service),
+        ("mark", "example-org", "upgrade.json", {"running": True}),
+        ("publish", service, True),
+        ("verify", listener.spec.unit, "example-org"),
+        ("systemctl", "start", service),
+        ("systemctl", "is-active", service),
+        finished(listener),
+    ]
+
+
+def test_upgrade_keeps_the_record_when_a_check_fails(flow, monkeypatch):
+    listener = item()
+
+    def verify(spec, data):
+        raise InstallError("sandbox")
+
+    monkeypatch.setattr(upgrade, "verify_sandbox", verify)
+    with pytest.raises(InstallError, match="sandbox"):
+        upgrade.upgrade([listener], admission=True, sleep=SLEEP, clock=CLOCK)
+    assert ("mark", "runners", "admission-upgrade.json", {"started": True}) in flow.log
+    assert not any(entry[0] == "rm" for entry in flow.log)
 
 
 def test_upgrade_leaves_a_stopped_listener_stopped(flow):
@@ -637,9 +792,12 @@ def test_upgrade_leaves_a_stopped_listener_stopped(flow):
     upgrade.upgrade([listener], admission=True)
     assert flow.log == [
         ("check", listener.service),
+        ("mark", "example-org", "upgrade.json", {"running": False}),
+        ("mark", "runners", "admission-upgrade.json", {"started": True}),
         ("publish", listener.service, True),
         ("admission", {"x": "y"}),
         ("verify", listener.spec.unit, "example-org"),
+        finished(listener, admission=True),
     ]
 
 
@@ -702,6 +860,8 @@ def applying(monkeypatch):
     pending = {}
     monkeypatch.setattr(upgrade, "changes", lambda listener: pending.get(listener.service, []))
     monkeypatch.setattr(upgrade.install_job_slots, "pending", lambda: False)
+    texts = {}
+    monkeypatch.setattr(upgrade, "installed_text", lambda path: texts.get(path, ""))
     monkeypatch.setattr(
         upgrade,
         "upgrade",
@@ -709,7 +869,7 @@ def applying(monkeypatch):
             ([listener.service for listener in group], admission, sleep, clock)
         ),
     )
-    return SimpleNamespace(log=log, pending=pending)
+    return SimpleNamespace(log=log, pending=pending, texts=texts)
 
 
 def second_values():
@@ -733,6 +893,14 @@ def test_apply_upgrades_each_changed_listener_alone(applying, capsys):
         "Runner listener engsys-example-org--second-runner.service: runtime.py, plan.json.\n"
         in capsys.readouterr().out
     )
+
+
+def test_apply_finishes_an_interrupted_admission_refresh(applying, monkeypatch, capsys):
+    applying.texts[upgrade.ADMISSION_UNFINISHED] = '{"started": true}\n'
+    monkeypatch.setattr(upgrade.install_job_slots, "installed_runners", lambda: {})
+    upgrade.apply([VALUES], sleep=SLEEP, clock=CLOCK)
+    assert applying.log == [(["engsys-example-org.service"], True, SLEEP, CLOCK)]
+    assert "Host job admission: refresh.\n" in capsys.readouterr().out
 
 
 def test_apply_refuses_two_files_for_one_listener(applying):
