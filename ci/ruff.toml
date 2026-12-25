@@ -1,0 +1,5 @@
+# Lint and format settings for engsys. The data-only lane reads the default branch's copy.
+line-length = 100
+
+[lint]
+select = ["E", "F", "I", "UP", "B"]

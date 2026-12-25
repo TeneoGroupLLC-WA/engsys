@@ -83,6 +83,26 @@ Register a private pilot directly to an approved repository, or use a dedicated 
 
 Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, dedicated label, and shard limits before routing any work. Set the mutation values as Actions variables for the pilot workflow. Every runner handles one job at a time, and concurrent jobs on different runners each get their own shard allocation. `Config template` separately checks the example. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 
+### CI lane settings
+
+The lanes in [How engsys follows the CI/CD guidance](ci-cd-engsys.md) read these repository Actions variables. Their values are deployment settings: they belong in the repository's variables and the private deployment inventory, not in examples.
+
+| Variable | Purpose |
+| --- | --- |
+| `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | The VM pool's label and runner group. They must differ from the host pool's. |
+| `ENGSYS_HOSTED_LABEL` | The exact GitHub-hosted image for fallback and report jobs, the same release as the VM image. |
+| `ENGSYS_FALLBACK`, `ENGSYS_FALLBACK_FORCE` | Absent, empty, or `true`. The monitor sets and deletes the first; an operator sets the second to force a fallback. |
+| `ENGSYS_MUTATION_SHARDS_PER_JOB`, `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` | Shards one mutation job runs at once on a self-hosted runner, and on a GitHub-hosted runner. Positive whole numbers. |
+| `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run starts. A positive whole number, at most 256. |
+| `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard of their own. A positive whole number. |
+| `ENGSYS_THRESHOLD_APPROVERS` | Comma-separated maintainer logins whose approval of a pull request's head clears a lowered threshold. |
+
+The route guard fails a run if any of these is missing or invalid, so set them before enabling `ci.yml`. Size the shard and job values from measured runner capacity; nothing in the code assumes a pool size.
+
+The gate and tool settings are files in the repository, not variables: `ci/gates.toml` holds the coverage and mutation thresholds as whole percentages, and `ci/ruff.toml`, `ci/bandit.ini`, `ci/mypy.ini`, and `ci/coverage.toml` configure the checks. `ci/checks/uv.lock` pins the data-only tools. All of them are restricted paths. engsys reads `ci/gates.toml` from the checkout its own code comes from, so it runs from an editable install of a checkout, never from a built wheel.
+
+The pilot's mutation variables below stay in use by `pilot-ci.yml` until the cutover removes it.
+
 ### Override mutation shard defaults
 
 For the pilot workflow, set these under the repository's Actions variables. For local configuration validation, put the same keys and values in the private `.env` file. The workflow defaults to one requested worker and a ceiling of eight. The total defaults to the requested worker count.

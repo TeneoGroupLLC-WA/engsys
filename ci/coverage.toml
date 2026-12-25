@@ -1,0 +1,3 @@
+# Coverage settings for engsys, read with --rcfile ci/coverage.toml from the checkout root.
+[tool.coverage.run]
+source = ["engsys", "install", "ci"]

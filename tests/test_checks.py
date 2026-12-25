@@ -141,12 +141,12 @@ def test_unit_status_is_independent_from_coverage(
         assert directory == Path.cwd().resolve()
         assert Path(env["COVERAGE_FILE"]).name == ".coverage"
         assert not path.exists()
-        if args == ("coverage", "run", "-m", "pytest"):
+        if args == ("coverage", "run", "--rcfile=ci/coverage.toml", "-m", "pytest"):
             return pytest_code
-        assert args[:3] == ("coverage", "json", "-o")
+        assert args[:4] == ("coverage", "json", "--rcfile=ci/coverage.toml", "-o")
         assert pytest_code in (0, 1)
         if not export_code:
-            write_json(Path(args[3]), {"totals": {"covered_lines": 8, "num_statements": 10}})
+            write_json(Path(args[4]), {"totals": {"covered_lines": 8, "num_statements": 10}})
         return export_code
 
     monkeypatch.setattr(cli, "python", python)
