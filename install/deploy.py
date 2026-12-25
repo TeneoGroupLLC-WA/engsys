@@ -42,7 +42,7 @@ from engsys.evidence import EvidenceError
 SETTINGS_DIR = Path("/etc/engsys/deploy")
 SETTINGS = SETTINGS_DIR / "deploy.env"
 # Each present file enables one component. The release's apply step reads them.
-COMPONENTS = ("pressure.env", "vm.env")
+COMPONENTS = ("pressure.env", "vm.env", "monitor.env")
 # One file for each host runner listener the deploy service upgrades.
 RUNNERS = re.compile(r"runner-[a-z0-9][a-z0-9-]{0,62}\.env")
 STATE_DIR = Path("/var/lib/engsys-deploy")

@@ -7,6 +7,7 @@ the deploy settings folder enables one component:
 - `vm.env`: the VM pool. A running pool is reloaded, which keeps its VMs, unless its code,
   units or restart-only settings differ. Then it restarts after its running VM jobs finish.
   The deploy service never turns the pool off.
+- `monitor.env`: the fallback monitor, on the monitoring host. Its next pass runs the new code.
 - `runner-NAME.env`, one for each registered host runner listener: a listener whose files
   differ from the release's is upgraded after its running job finishes. Its registration is
   kept, and the deploy service never prepares or registers a listener.
@@ -25,7 +26,15 @@ from pathlib import Path
 from engsys.config import read_env
 from engsys.evidence import EvidenceError
 
-from . import deploy, install_deploy, install_pressure, install_vm, pressure, upgrade_runner
+from . import (
+    deploy,
+    install_deploy,
+    install_monitor,
+    install_pressure,
+    install_vm,
+    pressure,
+    upgrade_runner,
+)
 from .install_common import InstallError, require_ubuntu
 
 
@@ -59,6 +68,13 @@ def apply(folder: Path, source: Path) -> None:
             )
         if action != "none":
             install_vm.install(values, apply=True, source=source, restart=action == "restart")
+    watcher = folder / "monitor.env"
+    if watcher.exists():
+        values = read_env(watcher)
+        print("Fallback monitor: apply.")
+        install_monitor.install(
+            values, Path(values.get("ENGSYS_METRICS_TEXTFILE_DIR", "")), apply=True
+        )
     runners = [name for name in deploy.components(folder) if deploy.RUNNERS.fullmatch(name)]
     if runners:
         print("Runner listeners: check.")
