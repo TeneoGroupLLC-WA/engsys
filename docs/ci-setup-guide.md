@@ -70,6 +70,8 @@ The pipeline uses three kinds of runner:
 
 The pools make your own work faster. An outsider's pull request always uses GitHub's runners, for two reasons. First, anyone can open many pull requests, and on your pools they could take all of the capacity. Second, a job on the host pool can read the runner's own credentials, because the runner stays up between jobs. So only people with write access, and their bots, may use the host pool.
 
+`Choose runners` gives this result only if the pull request leaves the workflow alone. `PR file checks` always runs the default branch's copy, but `Tests and quality` runs the pull request's own copy, so a fork can edit `runs-on` to name one of your pools. Two settings stop that. The host pool's runner group accepts only the default branch's copy of a workflow, so an edited copy cannot use it. For the VM pool, GitHub holds every run of an outside contributor's pull request until a maintainer approves it, so a maintainer reads the fork's changes to `.github/` and `ci/` before any of its jobs start.
+
 Some jobs always use GitHub's runners, even for your own work:
 
 - A report reader, such as `Coverage threshold`, must not run where the pull request's code ran, because that code could change the machine.
@@ -107,7 +109,8 @@ Pin every action by its full commit SHA, as the starters do, and update the pins
 1. Make one runner group for the host pool and one for the VM pool, for example `example-host-group` and `example-vm-group`.
 2. Limit each group to the repositories that use it.
 3. Limit the host pool's group to the default branch's copy of each workflow that uses it, for example `example-org/example-repo/.github/workflows/pr-file-checks.yml@refs/heads/main`. A pull request's own copy of a workflow runs from another ref, so it cannot use the host pool.
-4. Set the repository variables. Each runner variable holds a JSON `runs-on` value:
+4. At Settings → Actions → General, choose Require approval for all external contributors. Then GitHub holds each run of a fork's pull request until a maintainer approves it. Before you approve a run, read the fork's changes to `.github/` and `ci/`. If a change names one of your pools, or changes what a job runs, do not approve the run.
+5. Set the repository variables. Each runner variable holds a JSON `runs-on` value:
 
 | Variable | Example | Use |
 | --- | --- | --- |
@@ -158,12 +161,13 @@ Give an administrator a bypass on each ruleset for emergencies. Do not give a by
 ## Test the setup
 
 1. Open a pull request from a branch of the repository. Make sure that the file checks run on the host pool, the code jobs run on the VM pool, and both gates pass.
-2. Open a pull request from a fork. Make sure that every job runs on GitHub's runners.
-3. Open a pull request that lowers a threshold in `ci/thresholds.json`. Make sure that `Threshold changes` fails. A maintainer approves the current commit, and then reruns `PR file checks`, because an approval does not start a new run. Make sure that `Threshold changes` and `File checks gate` then pass.
-4. Merge a pull request, and make sure that `Tests and quality` runs on the push to `main`.
-5. Open a release pull request from `main` into `prod`. Make sure that the release App posts `example / main CI verified`.
-6. Push a new commit to `main` while the release pull request is open. Make sure that the pull request cannot merge until the check passes for the new commit. The release check runs when the pull request changes, not when CI finishes, so if it ran before `main`'s CI finished, rerun the release check after CI passes.
-7. Run `Runner pool test` for each pool from the Actions tab.
+2. Open a pull request from a fork. Make sure that GitHub holds its `Tests and quality` run until a maintainer approves it, and that every job then runs on GitHub's runners.
+3. Open a pull request from a fork that names the VM pool in a job's `runs-on`. Make sure that GitHub holds the run, so that no job reaches the pool unless a maintainer approves it.
+4. Open a pull request that lowers a threshold in `ci/thresholds.json`. Make sure that `Threshold changes` fails. A maintainer approves the current commit, and then reruns `PR file checks`, because an approval does not start a new run. Make sure that `Threshold changes` and `File checks gate` then pass.
+5. Merge a pull request, and make sure that `Tests and quality` runs on the push to `main`.
+6. Open a release pull request from `main` into `prod`. Make sure that the release App posts `example / main CI verified`.
+7. Push a new commit to `main` while the release pull request is open. Make sure that the pull request cannot merge until the check passes for the new commit. The release check runs when the pull request changes, not when CI finishes, so if it ran before `main`'s CI finished, rerun the release check after CI passes.
+8. Run `Runner pool test` for each pool from the Actions tab.
 
 ## Add a layer on top
 

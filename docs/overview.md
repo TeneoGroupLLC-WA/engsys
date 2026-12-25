@@ -20,14 +20,14 @@ engsys uses three kinds of runner:
 
 The rule follows from the risk. In a public repository, anyone can open a pull request, so its code can be malicious. A public repository's code therefore runs only on the VM pool. The host pool runs only jobs that read files, such as a linter, with tools from the default branch. In a private repository, only its writers can open a pull request, so most of its jobs can use the host pool.
 
-An outsider's pull request, from a fork, always runs on GitHub's runners. Anyone can open many pull requests, and on your pools they could take all of the capacity. So your own work and your releases get your fast runners, and outsiders get GitHub's slower runners ([decision 7](architecture.md#decision-7--run-outsiders-pull-requests-on-github-hosted-runners)).
+An outsider's pull request, from a fork, always runs on GitHub's runners. Anyone can open many pull requests, and on your pools they could take all of the capacity. So your own work and your releases get your fast runners, and outsiders get GitHub's slower runners ([decision 7](architecture.md#decision-7--run-outsiders-pull-requests-on-github-hosted-runners)). The routing holds for a workflow that the pull request leaves alone. A fork can edit its copy of the tests workflow, so GitHub holds every run of an outsider's pull request until a maintainer approves it, and the maintainer reads the fork's changes to the workflows first.
 
 ## The path of a change
 
 1. You open a pull request into `main`.
 2. Two workflows check it. One reads the pull request's files with the default branch's tools and never runs them. GitHub runs the default branch's copy of that workflow, so a pull request cannot change these checks. The other runs the pull request's code: the type check, the unit tests, and the mutation tests. Then it measures coverage and the mutation score against the thresholds.
 3. Each workflow ends with a gate, and `main` requires both gates. A gate passes only if every job that it covers ran and passed. A skipped job counts as a failure, because GitHub counts a skipped job as a passed required check.
-4. A reviewer approves the pull request, and a code owner approves too if it changes a restricted path, such as a workflow. The pull request merges.
+4. A maintainer approves the pull request, and a code owner approves too if it changes a restricted path, such as a workflow. The pull request merges.
 5. The push to `main` runs the full set of checks again, on the merged commit.
 6. A release is a pull request from `main` into `prod`. It runs no tests. A release check makes sure that `main`'s full run for that exact commit passed, and posts a check as its own App. A maintainer approves the release. This is the only human approval in a release.
 7. Each host fetches `prod` with a read-only credential and installs it. No CI runner holds a deployment credential.
@@ -37,7 +37,7 @@ An outsider's pull request, from a fork, always runs on GitHub's runners. Anyone
 - The checks that a pull request cannot change come from `main`. A pull request can edit its own copy of a workflow, so the checks that matter most read their tools, configuration, thresholds, and list of required jobs from `main`.
 - Code from a pull request never runs where a token or a key is. Jobs that hold a token, and jobs that read test reports, run on GitHub's runners, apart from the pull request's code.
 - An App's check cannot be faked. GitHub records which App posted each check, and a ruleset can require a check from one App only. Only the program that holds the App's private key can post it.
-- People approve only what is high-risk: restricted paths, escalations, and releases. Automated checks handle everything else.
+- A maintainer approves every pull request to `main`, and a code owner approves each change to a restricted path. A layer on top, such as an automated reviewer, can take over ordinary pull requests, so that people approve only what is high-risk: restricted paths, escalations, and releases.
 - An administrator can always bypass a ruleset in an emergency. No App or bot has a bypass.
 
 ## What keeps it running

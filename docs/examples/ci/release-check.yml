@@ -93,19 +93,23 @@ jobs:
           PYTHON
       - name: Get a token for the release App, limited to writing checks
         id: app
+        if: ${{ !cancelled() }}
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_KEY }}
           repositories: ${{ github.event.repository.name }}
           permission-checks: write
+      # Post a result even if the verify step crashed, so that a success from an earlier
+      # run on the same commit cannot stay.
       - name: Post the check as the release App
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPOSITORY: ${{ github.repository }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          CONCLUSION: ${{ steps.verify.outputs.conclusion }}
-          SUMMARY: ${{ steps.verify.outputs.summary }}
+          CONCLUSION: ${{ steps.verify.outputs.conclusion || 'failure' }}
+          SUMMARY: ${{ steps.verify.outputs.summary || 'The verify step failed. Read the job log.' }}
         run: |
           gh api "repos/$REPOSITORY/check-runs" \
             -f name="example / main CI verified" -f head_sha="$HEAD" \
