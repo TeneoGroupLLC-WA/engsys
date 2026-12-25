@@ -503,6 +503,8 @@ def record(name: str, run: Any) -> dict[str, Any]:
         "workflow": PurePosixPath(str(run["path"])).name,
         "pull": int(pulls[0]["number"]) if pulls else None,
         "pull_head": str(pulls[0]["head"]["sha"]) if pulls else None,
+        # GitHub lists no pull request for a fork's run, so a fork's run is never restarted.
+        "fork": (run.get("head_repository") or {}).get("full_name", name).lower() != name.lower(),
         "stage": "recorded",
     }
 
@@ -674,9 +676,14 @@ def advance(
         return None
     if state.clear_since is None:
         state.clear_since = now
-    if now - state.clear_since >= settings.recover_sec and (
-        state.canary == "success" or not canary
-    ):
+    # Only the latest canary counts: it ended, passed, and started after the pool looked clear.
+    passed = (
+        state.canary == "success"
+        and state.canary_run is None
+        and state.canary_at is not None
+        and state.canary_at >= state.clear_since
+    )
+    if now - state.clear_since >= settings.recover_sec and (passed or not canary):
         state.down = False
         state.clear_since = None
         state.canary = state.canary_at = state.canary_run = None
@@ -705,7 +712,11 @@ def run_canary(
             return
     if state.canary_at is not None and now - state.canary_at < settings.canary_interval_sec:
         return
-    branch = github.call("GET", f"/repos/{name}")["default_branch"]
+    found = github.call("GET", f"/repos/{name}")
+    if found.get("private") is not False or found.get("visibility") != "public":
+        # The monitor's scope is public repositories only.
+        raise ApiError(f"The {pool.name} pool's canary repository {name} is not public.")
+    branch = found["default_branch"]
     started = github.call(
         "POST",
         f"/repos/{name}/actions/workflows/{workflow}/dispatches",
@@ -774,6 +785,14 @@ def restart(github: GitHub, item: dict[str, Any]) -> bool:
         return True
     if run["status"] != "completed":
         if item["stage"] == "recorded":
+            # Cancel only a run that still has a job waiting and none running.
+            found = github.pages(
+                f"/repos/{name}/actions/runs/{identifier}/jobs?filter=latest", "jobs"
+            )
+            statuses = {job["status"] for job in found}
+            if "queued" not in statuses or "in_progress" in statuses:
+                log(f"Run {identifier} in {name} no longer waits; it is not restarted.")
+                return True
             cancel(github, name, identifier)
             item["stage"] = "cancelling"
             log(f"Cancelled run {identifier} in {name}, attempt {item['attempt']}.")
@@ -855,6 +874,9 @@ def act(
             allowed = settings.restartable(run["repository"])
             if (
                 run["workflow"] in allowed
+                # A rerun routes away from the pool only where fallback is set.
+                and present.get(run["repository"]) == "true"
+                and not run.get("fork", True)
                 and key not in state.restarts
                 and key not in state.restarted
             ):
@@ -873,6 +895,12 @@ def act(
                 failed.append(name)
         state.fallback = bool(failed)
     for key, item in list(state.restarts.items()):
+        owner = str(item.get("repository"))
+        if owner not in repositories or item.get("workflow") not in settings.restartable(owner):
+            # The configuration no longer covers this run, so it is left alone.
+            log(f"Dropped the restart of run {item.get('id')} in {owner}: it is no longer covered.")
+            del state.restarts[key]
+            continue
         try:
             finished = restart(github, item)
         except (ApiError, KeyError, TypeError, ValueError) as error:

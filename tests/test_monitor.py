@@ -760,6 +760,7 @@ def test_scan_finds_the_oldest_wait_the_latest_start_and_waiting_runs():
         "workflow": "ci.yml",
         "pull": 7,
         "pull_head": "b" * 40,
+        "fork": False,
         "stage": "recorded",
     }
     assert jobs.waiting[1]["pull"] is None
@@ -1048,6 +1049,19 @@ def test_a_down_pool_recovers_after_its_canary_and_the_recovery_time():
     )
 
 
+@pytest.mark.parametrize(
+    ("canary_at", "canary_run"),
+    [(NOW - 1, None), (NOW + 10, 7), (None, None)],
+)
+def test_recovery_needs_the_latest_canary_to_pass_after_the_pool_cleared(canary_at, canary_run):
+    """An older pass, or a newer canary that has not ended, never ends a fallback."""
+    state = monitor.PoolState(
+        down=True, clear_since=NOW, canary="success", canary_at=canary_at, canary_run=canary_run
+    )
+    assert monitor.advance(state, [], SETTINGS, NOW + 900, canary=True) is None
+    assert state.down is True
+
+
 def test_alert_only_recovery_needs_no_canary():
     state = monitor.PoolState(down=True, clear_since=NOW - 900)
     assert monitor.advance(state, [], SETTINGS, NOW, canary=False) == "up"
@@ -1060,7 +1074,11 @@ def test_alert_only_recovery_needs_no_canary():
 
 def canary_api(**runs):
     api = Api()
-    api.add("GET", "/repos/example-org/alpha", {"default_branch": "main", "private": False})
+    api.add(
+        "GET",
+        "/repos/example-org/alpha",
+        {"default_branch": "main", "private": False, "visibility": "public"},
+    )
     api.add(
         "POST",
         "/repos/example-org/alpha/actions/workflows/canary.yml/dispatches",
@@ -1069,6 +1087,22 @@ def canary_api(**runs):
     for identifier, answer in runs.items():
         api.add("GET", f"/repos/example-org/alpha/actions/runs/{identifier[1:]}", answer)
     return api
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"default_branch": "main", "private": True, "visibility": "private"},
+        {"default_branch": "main", "private": False, "visibility": "internal"},
+        {"default_branch": "main"},
+    ],
+)
+def test_canary_never_dispatches_outside_a_public_repository(answer):
+    api = Api()
+    api.add("GET", "/repos/example-org/alpha", answer)
+    with pytest.raises(monitor.ApiError, match="is not public"):
+        monitor.run_canary(client(api), VM, monitor.PoolState(), SETTINGS, NOW)
+    assert [call for call in api.actions() if call[0] == "POST"] == []
 
 
 def test_canary_starts_a_run_on_the_pool(capsys):
@@ -1206,13 +1240,17 @@ def test_head_is_current_compares_the_branch_tip():
         monitor.head_is_current(github, item())
 
 
-def restart_api(status, conclusion=None, attempt=2):
+JOBS_9 = "/repos/example-org/alpha/actions/runs/9/jobs?filter=latest&per_page=100&page=1"
+
+
+def restart_api(status, conclusion=None, attempt=2, jobs=("queued",)):
     api = Api()
     api.add(
         "GET",
         "/repos/example-org/alpha/actions/runs/9",
         {"status": status, "conclusion": conclusion, "run_attempt": attempt},
     )
+    api.add("GET", JOBS_9, {"jobs": [{"status": value, "labels": ["x"]} for value in jobs]})
     api.add("GET", "/repos/example-org/alpha/branches/feature", {"commit": {"sha": "a" * 40}})
     return api
 
@@ -1229,6 +1267,14 @@ def test_restart_cancels_a_waiting_run_once(capsys):
     assert capsys.readouterr().out == (
         "engsys monitor: Cancelled run 9 in example-org/alpha, attempt 2.\n"
     )
+
+
+@pytest.mark.parametrize("jobs", [("in_progress", "queued"), ("completed",), ()])
+def test_restart_never_cancels_a_run_that_no_longer_only_waits(capsys, jobs):
+    api = restart_api("in_progress", jobs=jobs)
+    assert monitor.restart(client(api), item()) is True
+    assert [call for call in api.actions() if call[0] == "POST"] == []
+    assert "no longer waits; it is not restarted" in capsys.readouterr().out
 
 
 def test_restart_reruns_a_cancelled_run_whose_commit_is_current(capsys):
@@ -1314,7 +1360,11 @@ def test_check_schedules_counts_api_errors():
 def world():
     """Two public repositories, healthy metrics, and no jobs."""
     api = Api()
-    api.add("GET", "/repos/example-org/alpha", {"private": False, "default_branch": "main"})
+    api.add(
+        "GET",
+        "/repos/example-org/alpha",
+        {"private": False, "default_branch": "main", "visibility": "public"},
+    )
     api.add("GET", "/repos/example-org/beta", {"private": False})
     for name in ("alpha", "beta"):
         add_runs(api, f"example-org/{name}")
@@ -1495,7 +1545,9 @@ def test_recovery_deletes_the_fallback_after_the_canary(world, capsys):
     world.api.add("DELETE", "/repos/example-org/beta/actions/variables/ENGSYS_FALLBACK", 500)
     state = monitor.State(
         pools={
-            "vm": monitor.PoolState(down=True, clear_since=NOW - 900, canary="success", taken=NOW),
+            "vm": monitor.PoolState(
+                down=True, clear_since=NOW - 900, canary="success", canary_at=NOW - 600, taken=NOW
+            ),
             "host": monitor.PoolState(taken=NOW),
         },
         fallback=True,
@@ -1513,6 +1565,37 @@ def test_recovery_deletes_the_fallback_after_the_canary(world, capsys):
     world.api.add("GET", "/repos/example-org/alpha/actions/variables/ENGSYS_FALLBACK", 404)
     run(world, state)
     assert state.fallback is False
+
+
+def test_a_down_pool_restarts_only_covered_runs_where_fallback_is_set(world, capsys):
+    fork = {"full_name": "someone/alpha"}
+    add_runs(
+        world.api,
+        "example-org/alpha",
+        queued=[run_answer(1), run_answer(5, head_repository=fork)],
+        jobs={1: [job("queued", ["engsys-vm"])], 5: [job("queued", ["engsys-vm"])]},
+    )
+    # The fallback write fails in alpha, so a rerun there would route back to the pool.
+    world.api.add("POST", "/repos/example-org/alpha/actions/variables", 403)
+    state = monitor.State(
+        pools={"vm": monitor.PoolState(since=NOW - 300, taken=NOW)},
+        # Saved under an older configuration that also covered beta.
+        restarts={"example-org/beta#7": item(id=7, repository="example-org/beta")},
+    )
+    run(world, state)
+    assert state.restarts == {}
+    assert not any(call[1].endswith("/cancel") for call in writes(world.api))
+    output = capsys.readouterr().out
+    assert "Recorded run" not in output
+    assert "Dropped the restart of run 7 in example-org/beta: it is no longer covered." in output
+
+
+def test_record_marks_a_fork_run():
+    assert monitor.record("example-org/alpha", run_answer(1))["fork"] is False
+    own = run_answer(1, head_repository={"full_name": "Example-Org/Alpha"})
+    assert monitor.record("example-org/alpha", own)["fork"] is False
+    fork = run_answer(1, head_repository={"full_name": "someone/alpha"})
+    assert monitor.record("example-org/alpha", fork)["fork"] is True
 
 
 def test_restarts_finish_after_recovery(world):
@@ -1785,7 +1868,7 @@ def test_every_failed_step_of_a_pass_is_counted(world, capsys):
     world.api.add("GET", "/repos/example-org/alpha/actions/runs/8", 500)
     world.api.add(
         "GET",
-        "/repos/example-org/beta/actions/runs/7",
+        "/repos/example-org/alpha/actions/runs/7",
         {"status": "completed", "conclusion": "success", "run_attempt": 2},
     )
     state = monitor.State(
@@ -1793,13 +1876,13 @@ def test_every_failed_step_of_a_pass_is_counted(world, capsys):
         restarts={
             "example-org/alpha#9": item(),
             "example-org/alpha#8": item(id=8),
-            "example-org/beta#7": item(id=7, repository="example-org/beta"),
+            "example-org/alpha#7": item(id=7),
         },
     )
     report = run(world, state)
     assert report.errors == 5
     assert set(state.restarts) == {"example-org/alpha#9", "example-org/alpha#8"}
-    assert state.restarted == ["example-org/beta#7"]
+    assert state.restarted == ["example-org/alpha#7"]
     assert "Could not restart run 9 in example-org/alpha" in capsys.readouterr().err
 
 
