@@ -106,11 +106,21 @@ def test_the_head_must_be_the_current_tip():
         [run(event="workflow_dispatch")],
         [run(head_branch="feature")],
         [run(path=".github/workflows/other.yml")],
+        [run(path=".github/workflows/other.yml@main")],
+        [run(path=".github/workflows/ci.yml.bak@main")],
+        [run(path=None)],
     ],
 )
 def test_only_a_push_run_of_ci_on_main_for_the_commit_counts(runs):
     with pytest.raises(vp.VerifyError, match="No push run of ci.yml on main"):
         vp.verify(github(runs=runs), ENV)
+
+
+@pytest.mark.parametrize(
+    "path", [".github/workflows/ci.yml@main", ".github/workflows/ci.yml@refs/heads/main"]
+)
+def test_a_path_with_a_ref_suffix_counts(path):
+    assert vp.verify(github(runs=[run(path=path)]), ENV)["conclusion"] == "success"
 
 
 @pytest.mark.parametrize(
@@ -371,15 +381,3 @@ def test_post_sends_the_check_run(monkeypatch):
         "body": {"name": "n"},
         "type": "application/json",
     }
-
-
-def test_the_expected_jobs_match_ci_yml():
-    """Every job name in ci.yml, matrix entries included, is expected, except mutation parts."""
-    import re
-    from pathlib import Path
-
-    text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
-    names = set(re.findall(r"^    name: (.+)$", text, re.MULTILINE))
-    names |= set(re.findall(r"- \{ name: ([^,]+), check:", text))
-    names = {name for name in names if "${{" not in name}
-    assert names == vp.EXPECTED

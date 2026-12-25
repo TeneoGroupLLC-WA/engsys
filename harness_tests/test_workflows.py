@@ -205,3 +205,20 @@ def test_hosted_jobs_use_the_pinned_default_branch_commit():
     for job in ("coverage", "plan", "score"):
         body = text.split(f"\n  {job}:\n", 1)[1].split("\n\n  ", 1)[0]
         assert re.search(r"needs: (\[route\b|route$)", body, re.MULTILINE), job
+
+
+def test_promotion_verifier_expects_every_ci_yml_job():
+    """Every job name in ci.yml, matrix entries included, is expected, except mutation parts.
+
+    It lives here, not in tests/, because the mutation run copies only the paths that
+    pyproject.toml lists, and .github is not one of them.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "verify_promotion", ROOT / "ci" / "verify_promotion.py"
+    )
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    text = (WORKFLOWS / "ci.yml").read_text()
+    names = set(re.findall(r"^    name: (.+)$", text, re.MULTILINE))
+    names |= set(re.findall(r"- \{ name: ([^,]+), check:", text))
+    assert {name for name in names if "${{" not in name} == verifier.EXPECTED

@@ -1,8 +1,9 @@
 """Verify a promotion pull request and post the check that the deployment branch requires.
 
 A promotion pull request merges the default branch into the deployment branch. This script
-runs from the deployment branch's copy, on a GitHub-hosted runner, and never runs anything
-from the pull request. It uses only the standard library.
+runs from the default branch's copy, which GitHub uses for pull_request_target even
+when the pull request targets the deployment branch. It runs on a GitHub-hosted runner
+and never runs anything from the pull request. It uses only the standard library.
 
 ``verify`` reads GitHub with the job's token (actions and contents read). The candidate
 passes only if all of these hold:
@@ -138,7 +139,8 @@ def latest_run(fetch: Fetch, repository: str, head: str, default: str) -> dict[s
         if run.get("head_sha") == head
         and run.get("event") == "push"
         and run.get("head_branch") == default
-        and run.get("path") == WORKFLOW
+        # The workflow runs endpoint may give the path with a ref suffix, such as "@main".
+        and str(run.get("path", "")).split("@", 1)[0] == WORKFLOW
     ]
     if not matching:
         raise VerifyError(f"No push run of ci.yml on {default} for {head[:12]}.")
