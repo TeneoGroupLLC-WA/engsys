@@ -46,6 +46,7 @@ Use the [host installation runbook](docs/installation.md) to preview, prepare, a
 - [Workflow contracts and implementation sequence](docs/technical-design.md)
 - [Fast-forward promotion and pull deployment](docs/deployment.md)
 - [Diff-scoped mutation testing](docs/mutation.md)
+- [CI/CD guidance](docs/ci-cd.md), [how engsys follows it](docs/ci-cd-engsys.md), and [a CI setup guide with starter workflows](docs/ci-setup-guide.md)
 - [Prometheus metrics and log retention](docs/operations.md)
 - [CI tool inventory](docs/tooling.md)
 - [Standalone code review with local models and Codex](docs/code-review.md)

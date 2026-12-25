@@ -1,0 +1,3 @@
+{
+  "Tests and quality gate": ["route", "types", "unit", "coverage", "mutation", "score"]
+}
