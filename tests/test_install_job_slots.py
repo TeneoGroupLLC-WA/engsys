@@ -262,3 +262,26 @@ def test_cli_reports_installation_errors(monkeypatch, tmp_path, capsys, error):
     monkeypatch.setattr(installer, "guard_operator", Mock(side_effect=error))
     assert installer.main(["--env-file", str(tmp_path / ".env")]) == 1
     assert capsys.readouterr().err == f"Host job slots installer stopped: {error}\n"
+
+
+def test_pending_compares_installed_admission_with_this_release(tmp_path, monkeypatch):
+    limit = tmp_path / "job-slots" / "limit"
+    units = tmp_path / "units"
+    monkeypatch.setattr(installer, "LIMIT", limit)
+    monkeypatch.setattr(installer, "SYSTEMD", units)
+    assert installer.pending() is False
+    limit.parent.mkdir()
+    units.mkdir()
+    limit.write_text("2\n")
+    assert installer.pending() is True
+    program = limit.parent / "job_slots.py"
+    program.write_text(Path(job_slots.__file__).resolve().read_text())
+    for name, text in installer.unit_files(program).items():
+        (units / name).write_text(text)
+    assert installer.pending() is False
+    (units / installer.SOCKET).write_text("old")
+    assert installer.pending() is True
+    (units / installer.SOCKET).write_text(installer.unit_files(program)[installer.SOCKET])
+    program.write_text("old")
+    assert installer.pending() is True
+    assert installer.text(tmp_path / "missing") == ""

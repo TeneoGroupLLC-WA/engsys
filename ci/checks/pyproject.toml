@@ -1,0 +1,14 @@
+# The trusted tools the data checks install on persistent runners. Restricted path: a
+# code owner approves every change, because these tools execute on the host pool.
+[project]
+name = "engsys-checks"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+  "bandit==1.9.4",
+  "pip-audit==2.10.1",
+  "ruff==0.17.8",
+]
+
+[tool.uv]
+package = false

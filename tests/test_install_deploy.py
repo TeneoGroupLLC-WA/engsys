@@ -106,8 +106,11 @@ def test_install_preview_reports_components_and_changes_nothing(host, capsys):
     assert host.calls == []
     assert "no components yet" in capsys.readouterr().out
     (host.settings / "vm.env").write_text("")
+    (host.settings / "runner-pilot.env").write_text("")
     install_deploy.install(VALUES, apply=False, root=ROOT)
-    assert "every 7 min" in capsys.readouterr().out.replace("\n", " ")
+    shown = capsys.readouterr().out.replace("\n", " ")
+    assert "every 7 min" in shown
+    assert shown.endswith(": vm.env, runner-pilot.env. ")
 
 
 def test_install_rejects_invalid_settings(host):
@@ -210,20 +213,55 @@ def components(monkeypatch, tmp_path):
     monkeypatch.setattr(
         deploy_apply.install_pressure,
         "install",
-        lambda values, exporter, total, apply: calls.append(("pressure", values, apply)),
+        lambda values, exporter, total, apply: calls.append(
+            ("pressure", values, apply) if (exporter, total) == (Path("."), 4096) else ()
+        ),
     )
-    monkeypatch.setattr(deploy_apply.pressure, "total_memory_mib", lambda proc: 4096)
+    monkeypatch.setattr(
+        deploy_apply.pressure,
+        "total_memory_mib",
+        lambda proc: 4096 if proc == deploy_apply.pressure.PROC else 0,
+    )
     monkeypatch.setattr(
         deploy_apply.install_vm,
         "install",
-        lambda values, apply, source, restart: calls.append(("vm", source, restart)),
+        lambda values, apply, source, restart: calls.append(
+            ("vm", source, restart) if (values, apply) == ({"FILE": "vm.env"}, True) else ()
+        ),
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_monitor,
+        "install",
+        lambda values, exporter, apply: calls.append(("monitor", values, exporter, apply)),
     )
     monkeypatch.setattr(
         deploy_apply.install_deploy,
         "install",
-        lambda values, apply, root, start: calls.append(("deploy", values, root, start)),
+        lambda values, apply, root, start: calls.append(
+            ("deploy", values, root, start) if apply is True else ()
+        ),
     )
     return SimpleNamespace(folder=folder, calls=calls)
+
+
+def test_apply_installs_the_monitor_before_the_deploy_service(components, monkeypatch, capsys):
+    (components.folder / "monitor.env").write_text("")
+    monkeypatch.setattr(
+        deploy_apply,
+        "read_env",
+        lambda path: {"FILE": path.name, "ENGSYS_METRICS_TEXTFILE_DIR": "/x/y"},
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert [entry[0] for entry in components.calls] == ["monitor", "deploy"]
+    assert components.calls[0][1:] == (
+        {"FILE": "monitor.env", "ENGSYS_METRICS_TEXTFILE_DIR": "/x/y"},
+        Path("/x/y"),
+        True,
+    )
+    assert "Fallback monitor: apply.\n" in capsys.readouterr().out
+    monkeypatch.setattr(deploy_apply, "read_env", lambda path: {"FILE": path.name})
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert components.calls[2][2] == Path("")
 
 
 def test_apply_installs_only_the_deploy_service_without_components(components):
@@ -251,7 +289,9 @@ def test_apply_runs_each_component_then_the_deploy_service(
         ("deploy", {"FILE": "deploy.env"}, Path("/releases/x"), False),
     ]
     shown = "reload" if action == "none" else action
-    assert f"VM pool: {shown}." in capsys.readouterr().out
+    assert capsys.readouterr().out == (
+        f"Pressure governor: apply.\nVM pool: {shown}.\nDeploy service: apply.\n"
+    )
 
 
 def test_apply_leaves_a_switched_off_stopped_pool_alone(components, monkeypatch):
@@ -301,3 +341,132 @@ def test_release_runs_as_a_module_from_its_folder(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "--settings-dir" in result.stdout
+
+
+def test_apply_upgrades_the_runner_listeners_before_the_deploy_service(
+    components, monkeypatch, capsys
+):
+    for name in ("runner-b.env", "runner-a.env", "runner-.env", "other.env"):
+        (components.folder / name).write_text("")
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner,
+        "apply",
+        lambda settings: components.calls.append(("runners", settings)),
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert capsys.readouterr().out == "Runner listeners: check.\nDeploy service: apply.\n"
+    assert [call[0] for call in components.calls] == ["runners", "deploy"]
+    assert components.calls[0][1] == [{"FILE": "runner-a.env"}, {"FILE": "runner-b.env"}]
+
+
+def test_apply_skips_the_runner_step_without_listener_settings(components, monkeypatch, capsys):
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner, "apply", lambda settings: pytest.fail("no listeners")
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert "Runner listeners" not in capsys.readouterr().out
+
+
+def test_apply_passes_each_component_its_settings(monkeypatch, tmp_path, capsys):
+    folder = tmp_path / "settings"
+    folder.mkdir()
+    for name in ("deploy.env", "pressure.env", "vm.env"):
+        (folder / name).write_text("")
+    calls = []
+    monkeypatch.setattr(
+        deploy_apply,
+        "read_env",
+        lambda path: {"FILE": path.name, "ENGSYS_METRICS_TEXTFILE_DIR": f"/x/{path.stem}"},
+    )
+    monkeypatch.setattr(
+        deploy_apply.pressure, "total_memory_mib", lambda proc: calls.append(proc) or 4096
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_pressure,
+        "install",
+        lambda values, exporter, total, apply: calls.append(
+            ("pressure", values["FILE"], exporter, total, apply)
+        ),
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_vm,
+        "pending",
+        lambda values, source: calls.append(("pending", values["FILE"], source)) or "none",
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_vm,
+        "enabled",
+        lambda values: calls.append(("enabled", values["FILE"])) or True,
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_vm,
+        "install",
+        lambda values, apply, source, restart: calls.append(
+            ("vm", values["FILE"], apply, source, restart)
+        ),
+    )
+    monkeypatch.setattr(
+        deploy_apply.install_deploy,
+        "install",
+        lambda values, apply, root, start: calls.append(
+            ("deploy", values["FILE"], apply, root, start)
+        ),
+    )
+    source = Path("/releases/x/install")
+    deploy_apply.apply(folder, source)
+    assert calls == [
+        deploy_apply.pressure.PROC,
+        ("pressure", "pressure.env", Path("/x/pressure"), 4096, True),
+        ("pending", "vm.env", source),
+        ("enabled", "vm.env"),
+        ("vm", "vm.env", True, source, False),
+        ("deploy", "deploy.env", True, Path("/releases/x"), False),
+    ]
+    assert capsys.readouterr().out == (
+        "Pressure governor: apply.\nVM pool: reload.\nDeploy service: apply.\n"
+    )
+
+
+def test_apply_explains_why_it_will_not_turn_the_pool_off(components, monkeypatch):
+    (components.folder / "vm.env").write_text("")
+    monkeypatch.setattr(deploy_apply.install_vm, "pending", lambda values, source: "disable")
+    with pytest.raises(deploy_apply.InstallError) as raised:
+        deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert str(raised.value) == (
+        "vm.env turns the VM pool off, which ends running VM jobs. Turn it off with "
+        "the VM installer by hand, or remove vm.env to leave the pool alone."
+    )
+
+
+def test_apply_main_checks_the_release_and_needs_its_settings(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(deploy_apply.os, "geteuid", lambda: 1000)
+    assert deploy_apply.main(["--settings-dir", str(tmp_path)]) == 1
+    assert capsys.readouterr().err == (
+        "Release apply stopped: The deploy service applies releases as root.\n"
+    )
+    monkeypatch.setattr(deploy_apply.os, "geteuid", lambda: 0)
+    versions = []
+    monkeypatch.setattr(deploy_apply, "require_ubuntu", lambda *given: versions.append(given))
+    monkeypatch.setattr(deploy_apply, "apply", lambda folder, source: None)
+    assert deploy_apply.main(["--settings-dir", str(tmp_path)]) == 0
+    assert versions == [("24.04", "26.04")]
+    with pytest.raises(SystemExit):
+        deploy_apply.main([])
+    with pytest.raises(SystemExit):
+        deploy_apply.main(["--help"])
+    assert "Apply a staged engsys release to this host." in capsys.readouterr().out
+
+
+def test_apply_installs_the_monitor_then_upgrades_listeners(components, monkeypatch, capsys):
+    for name in ("monitor.env", "runner-a.env"):
+        (components.folder / name).write_text("")
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner,
+        "apply",
+        lambda settings: components.calls.append(("runners", settings)),
+    )
+    deploy_apply.apply(components.folder, Path("/releases/x/install"))
+    assert [call[0] for call in components.calls] == ["monitor", "runners", "deploy"]
+    assert capsys.readouterr().out == (
+        "Fallback monitor: apply.\nRunner listeners: check.\nDeploy service: apply.\n"
+    )

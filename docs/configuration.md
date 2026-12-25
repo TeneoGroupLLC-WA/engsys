@@ -20,6 +20,9 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | `ENGSYS_DEPLOY_USER`, `ENGSYS_DEPLOY_GROUP`, `ENGSYS_DEPLOY_WORKSPACE`, `ENGSYS_DEPLOY_CONTAINER_SERVICE` | Separate deployment identity, workspace, and container service. Keep deployment and promotion credential references in the operator's private inventory. |
 | `ENGSYS_DEPLOY_REPOSITORY`, `ENGSYS_DEPLOY_APP_ID`, `ENGSYS_DEPLOY_APP_KEY_FILE` | For the [engsys host deploy service](deployment.md#deploy-the-engsys-host-services): the repository as `OWNER/REPOSITORY`, the ID of a GitHub App with only `Contents: read` on it, and the path of that App's root-only private key, under `/etc`. Set them in `/etc/engsys/deploy/deploy.env`. |
 | `ENGSYS_DEPLOY_INTERVAL_MIN` | Minutes between the end of one deploy run and the start of the next. Default `5`, range 1–99. The deploy service defaults the source and target branches to `main` and `prod`. |
+| `ENGSYS_RUNNER_DRAIN_SEC` | Seconds an in-place listener upgrade waits for the listener's running job to finish before it gives up and leaves the listener unchanged. Default `3600`, range 1–999999. Set it in the listener's settings, which the deploy service reads from `/etc/engsys/deploy/runner-NAME.env`. |
+| `ENGSYS_RUNNER_QUIET_SEC` | Seconds an upgrade keeps the listener paused before its last checks. It must exceed GitHub's job poll, so a job that GitHub was handing over shows as busy. Default `90`, range 60–9999. |
+| `ENGSYS_RUNNER_STATUS_APP_ID`, `ENGSYS_RUNNER_STATUS_APP_KEY_FILE` | The runner status App, which an upgrade asks whether GitHub has given the listener a job before it stops a running listener. The App has one permission: read self-hosted runners on the organization, for a listener in a runner group, or administration read on the repository otherwise. The key file is under `/etc`, owned by root with mode `0600`. Without them, an upgrade still updates a stopped listener but refuses to stop a running one. |
 | `ENGSYS_RUNNER_SLOTS` | Host-wide limit on jobs executing across all engsys listeners. Default `1` when host admission is installed. Set it in the operator's private `.env`. |
 | `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Concurrent shard workers requested by one mutation job. Default `1`. |
 | `ENGSYS_MUTATION_SHARDS` | Total shard count for one mutation job. Defaults to the requested concurrency and must be at least that large. |
@@ -50,7 +53,7 @@ These host settings apply when `ENGSYS_VM_ENABLED=true`, which is off by default
 | `ENGSYS_VM_ENABLED` | `false` | Install and run the VM controller. |
 | `ENGSYS_VM_UID_BASE`, `ENGSYS_VM_GROUP` | none | First of 16 reserved UIDs, one per VM slot, that run QEMU, and the group of those UIDs that alone can open `/dev/kvm`. Each UID in the range belongs to the account `engsys-vm-slot<N>`, and no other account belongs to the group. |
 | `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | none | Label and runner group for single-use VM runners. Use a pool label starting with `engsys-`, separate from the host pool's. |
-| `ENGSYS_VM_ORGANIZATION`, `ENGSYS_VM_REPOSITORIES` | none | Organization that registers the VM runners, and the comma-separated enrolled repositories in it whose queued VM jobs the controller serves. |
+| `ENGSYS_VM_REPOSITORIES`, `ENGSYS_VM_ORGANIZATION` | none | Comma-separated enrolled repositories whose queued VM jobs the controller serves, each `organization/name` or a bare name, and the organization of bare names. The pool serves every listed organization, and each registers its own VM runners. |
 | `ENGSYS_VM_HOST_ID` | short host name | 1–12 lowercase letters, digits, and hyphens that start this host's VM runner names. Set it explicitly to a neutral ID, such as `vm1`, and differently on each host that runs a VM controller in the same organization. Runner names appear in CI logs, which are public for a public repository, so the default would publish the host's name. If the host is renamed while the ID is unset, the controller no longer recognizes its earlier registrations. |
 | `ENGSYS_VM_MAX` | `2` | Most VMs running at once. This is also the `vm` pool's ladder maximum. |
 | `ENGSYS_VM_MEMORY_MIB`, `ENGSYS_VM_VCPUS`, `ENGSYS_VM_DISK_GIB` | `8192`, `4`, `40` | Fixed memory, virtual CPUs, and largest overlay for each VM. The overlay is at least 16 GiB, the size of the built base image. |
@@ -77,11 +80,52 @@ Each pool `<POOL>` in `ENGSYS_PRESSURE_POOLS` has its own ladder settings, named
 | `RESUME_HOLD_SEC`, `CLEAR_HOLD_SEC` | `300`, `600` | How long Resume or All clear must last before each step up. |
 | `REPEAT_WINDOW_SEC`, `HOLD_MAX_SEC` | `1800`, `3600` | High within this window after a step up doubles the step-up holds, up to the cap. |
 
+### Fallback monitor
+
+The [fallback monitor](ci-cd.md#the-monitor) runs on the monitoring host. `install/install_monitor.py --env-file <file> --apply` installs it from these settings and `ENGSYS_METRICS_TEXTFILE_DIR`, or the deploy service does from `/etc/engsys/deploy/monitor.env`. The installer copies only `ENGSYS_MONITOR_` keys to the root-only `/etc/engsys/monitor/settings.env`. Write each workflow as `owner/name:file.yml`, comma-separated.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `ENGSYS_MONITOR_APP_ID`, `ENGSYS_MONITOR_APP_KEY_FILE` | none | The monitor App's ID and the path of its private key, under `/etc`, root's, mode `0600`, in folders only root can change. Each pass checks the key and never logs its path. |
+| `ENGSYS_MONITOR_REPOSITORIES` | none | `all` for every public repository the App is installed on, or `owner/name` entries that narrow them. The monitor ignores private repositories. |
+| `ENGSYS_MONITOR_RESTART` | none | The check workflows whose waiting runs the monitor may restart. Never list release, deployment, or promotion workflows. |
+| `ENGSYS_MONITOR_SCHEDULED` | none | Workflows whose last successful `schedule` run must be newer than `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC`. |
+| `ENGSYS_MONITOR_VM_METRICS`, `ENGSYS_MONITOR_HOST_METRICS` | none | Each pool's metrics endpoints, comma-separated `http` or `https` URLs. A pool without endpoints is not monitored. |
+| `ENGSYS_MONITOR_VM_LABEL`, `ENGSYS_MONITOR_HOST_LABEL` | none | Each monitored pool's runner label. |
+| `ENGSYS_MONITOR_VM_CANARY`, `ENGSYS_MONITOR_HOST_CANARY` | none | Each monitored pool's canary workflow. The monitor dispatches it on the repository's default branch with the input `pool` set to `vm` or `host`. |
+| `ENGSYS_MONITOR_ACT` | `false` | `false` only reports: the monitor changes no variable, restarts no run, and starts no canary. Set `true` to act. |
+| `ENGSYS_MONITOR_POLL_SEC` | `60` | Seconds between the end of one pass and the start of the next. |
+| `ENGSYS_MONITOR_FALLBACK_AFTER_SEC`, `ENGSYS_MONITOR_STALE_SEC`, `ENGSYS_MONITOR_QUEUE_SEC`, `ENGSYS_MONITOR_RECOVER_SEC` | `300`, `120`, `600`, `900` | The [down conditions'](ci-cd.md#when-a-pool-is-down) thresholds. |
+| `ENGSYS_MONITOR_CANARY_INTERVAL_SEC` | `900` | How often a down pool's canary runs. A canary that has not finished by the next one counts as failed and is cancelled. |
+| `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC` | `1209600` | Two weeks. |
+
+For planned maintenance, an operator forces a fallback in every covered repository with `sudo /usr/bin/python3 -I /etc/engsys/monitor/monitor.py force --on`, and ends it with `--off`. Without `--apply`, the command only lists the repositories it would change. It uses the monitor's App and settings, whatever `ENGSYS_MONITOR_ACT` says, and writes only `ENGSYS_FALLBACK_FORCE`. A monitor pass never writes that variable.
+
 ### Workflow routing
 
 Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access only on that group and, when VM runners are enabled, on the separate [VM runner group](vm-runners.md#routing-for-a-public-repository). Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies the event is a push or manual dispatch, the branch is protected, and both the original and current actor are approved before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
 Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, dedicated label, and shard limits before routing any work. Set the mutation values as Actions variables for the pilot workflow. Every runner handles one job at a time, and concurrent jobs on different runners each get their own shard allocation. `Config template` separately checks the example. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+
+### CI lane settings
+
+The lanes in [How engsys follows the CI/CD guidance](ci-cd-engsys.md) read these repository Actions variables. Their values are deployment settings: they belong in the repository's variables and the private deployment inventory, not in examples.
+
+| Variable | Purpose |
+| --- | --- |
+| `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | The VM pool's label and runner group. They must differ from the host pool's. |
+| `ENGSYS_HOSTED_LABEL` | The exact GitHub-hosted image for fallback and report jobs, the same release as the VM image. |
+| `ENGSYS_FALLBACK`, `ENGSYS_FALLBACK_FORCE` | Absent, empty, or `true`. The monitor sets and deletes the first; an operator sets the second to force a fallback. |
+| `ENGSYS_MUTATION_SHARDS_PER_JOB`, `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` | Shards one mutation job runs at once on a self-hosted runner, and on a GitHub-hosted runner. Positive whole numbers. |
+| `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run starts. A positive whole number, at most 256. |
+| `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard of their own. A positive whole number. |
+| `ENGSYS_THRESHOLD_APPROVERS` | Comma-separated maintainer logins whose approval of a pull request's head clears a lowered threshold. |
+
+The route guard fails a run if any of these is missing or invalid, so set them before enabling `ci.yml`. Size the shard and job values from measured runner capacity; nothing in the code assumes a pool size.
+
+The gate and tool settings are files in the repository, not variables: `ci/gates.toml` holds the coverage and mutation thresholds as whole percentages, and `ci/ruff.toml`, `ci/bandit.ini`, `ci/mypy.ini`, and `ci/coverage.toml` configure the checks. `ci/checks/uv.lock` pins the data-only tools. All of them are restricted paths. engsys reads `ci/gates.toml` from the checkout its own code comes from, so it runs from an editable install of a checkout, never from a built wheel.
+
+The pilot's mutation variables below stay in use by `pilot-ci.yml` until the cutover removes it.
 
 ### Override mutation shard defaults
 

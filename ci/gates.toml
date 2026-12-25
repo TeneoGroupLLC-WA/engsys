@@ -1,0 +1,5 @@
+# Gate thresholds. The threshold check fails a pull request that lowers or removes one,
+# until a maintainer approves its current head. Restricted path: see .github/CODEOWNERS.
+[thresholds]
+coverage = 90
+mutation = 85

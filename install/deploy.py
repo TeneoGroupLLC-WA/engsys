@@ -42,7 +42,9 @@ from engsys.evidence import EvidenceError
 SETTINGS_DIR = Path("/etc/engsys/deploy")
 SETTINGS = SETTINGS_DIR / "deploy.env"
 # Each present file enables one component. The release's apply step reads them.
-COMPONENTS = ("pressure.env", "vm.env")
+COMPONENTS = ("pressure.env", "vm.env", "monitor.env")
+# One file for each host runner listener the deploy service upgrades.
+RUNNERS = re.compile(r"runner-[a-z0-9][a-z0-9-]{0,62}\.env")
 STATE_DIR = Path("/var/lib/engsys-deploy")
 REPOSITORY = STATE_DIR / "repository.git"
 RELEASES = STATE_DIR / "releases"
@@ -188,14 +190,18 @@ def save_state(path: Path, state: State) -> None:
     write_atomic(path, json.dumps(asdict(state), sort_keys=True) + "\n", 0o600)
 
 
+def components(folder: Path) -> list[str]:
+    """The component settings files present: the fixed ones, then each listener's, sorted."""
+    names = [name for name in COMPONENTS if (folder / name).exists()]
+    if folder.is_dir():
+        names += sorted(path.name for path in folder.iterdir() if RUNNERS.fullmatch(path.name))
+    return names
+
+
 def snapshot(folder: Path, target: Path) -> str:
     """Copy the deploy settings and every component's settings into a fresh root-only folder,
     and return their digest. The run applies the copy it hashed."""
-    present = {
-        name: read_env(folder / name)
-        for name in ("deploy.env", *COMPONENTS)
-        if name == "deploy.env" or (folder / name).exists()
-    }
+    present = {name: read_env(folder / name) for name in ("deploy.env", *components(folder))}
     shutil.rmtree(target, ignore_errors=True)
     target.mkdir(mode=0o700)
     for name, values in present.items():

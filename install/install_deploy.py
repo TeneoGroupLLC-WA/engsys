@@ -130,7 +130,7 @@ def install(values: dict[str, str], *, apply: bool, root: Path, start: bool = Tr
     except deploy.DeployError as error:
         raise InstallError(str(error)) from error
     retention = journal_retention(values)
-    components = [name for name in deploy.COMPONENTS if (deploy.SETTINGS_DIR / name).exists()]
+    components = deploy.components(deploy.SETTINGS_DIR)
     print(
         f"{TIMER} deploys {config.target} every {config.interval_min} min from "
         f"{deploy.SETTINGS_DIR}: {', '.join(components) or 'no components yet'}."

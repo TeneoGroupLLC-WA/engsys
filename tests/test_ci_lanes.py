@@ -1,0 +1,1093 @@
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from ci import (
+    data_lane,
+    fetch_subject,
+    gate,
+    install_gitleaks,
+    lock_audit,
+    suppressions,
+    thresholds,
+)
+from engsys import gates
+from engsys.evidence import EvidenceError
+
+ENV = fetch_subject.git_environment(os.environ)
+IDENTITY = ("-c", "user.name=CI Fixture", "-c", "user.email=ci@example.invalid")
+
+
+def run_git(root: Path, *args: str) -> str:
+    result = subprocess.run(
+        ("git", "-C", str(root), *IDENTITY, *args),
+        env=ENV,
+        check=True,
+        capture_output=True,
+    )
+    return result.stdout.decode().strip()
+
+
+@pytest.fixture
+def origin(tmp_path):
+    """A repository with a main branch and a pull request ref, like GitHub's."""
+    root = tmp_path / "origin"
+    root.mkdir()
+    run_git(root, "init", "-q", "-b", "main")
+    (root / "README.md").write_text("base\n")
+    run_git(root, "add", "-A")
+    run_git(root, "commit", "-qm", "base")
+    base = run_git(root, "rev-parse", "HEAD")
+    run_git(root, "checkout", "-q", "-b", "topic")
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("x = 1  # noqa: E501\n")
+    (root / "run.sh").write_text("#!/bin/sh\n")
+    (root / "run.sh").chmod(0o755)
+    run_git(root, "add", "-A")
+    run_git(root, "commit", "-qm", "head")
+    head = run_git(root, "rev-parse", "HEAD")
+    run_git(root, "update-ref", "refs/pull/7/head", head)
+    run_git(root, "checkout", "-q", "main")
+    return root, base, head
+
+
+def add_entry(root: Path, mode: str, name: str) -> str:
+    """Commit a tree entry of the given mode on the topic branch and point the PR at it."""
+    run_git(root, "checkout", "-q", "topic")
+    blob = (
+        subprocess.run(
+            ("git", "-C", str(root), "hash-object", "-w", "--stdin"),
+            input=b"target",
+            env=ENV,
+            check=True,
+            capture_output=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    if mode == "160000":
+        blob = run_git(root, "rev-parse", "HEAD")
+    run_git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}")
+    run_git(root, "commit", "-qm", f"add {mode}")
+    head = run_git(root, "rev-parse", "HEAD")
+    run_git(root, "update-ref", "refs/pull/7/head", head)
+    run_git(root, "checkout", "-q", "main")
+    return head
+
+
+# fetch_subject
+
+
+def test_git_environment_drops_inherited_settings():
+    env = fetch_subject.git_environment(
+        {"PATH": "/bin", "GIT_DIR": "/elsewhere", "HOME": "/home/x", "LANG": "C", "SECRET": "s"}
+    )
+    assert env["PATH"] == "/bin" and env["LANG"] == "C"
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_CONFIG_GLOBAL"] == env["HOME"] == os.devnull
+    assert env["GIT_TERMINAL_PROMPT"] == "0" and env["GIT_ATTR_NOSYSTEM"] == "1"
+    assert "GIT_DIR" not in env and "SECRET" not in env
+
+
+def test_fetch_and_materialize_writes_regular_files_only(tmp_path, origin):
+    root, base, head = origin
+    git_dir = tmp_path / "subject.git"
+    merge_base = fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+    assert merge_base == base
+    destination = tmp_path / "subject"
+    assert fetch_subject.materialize(git_dir, head, destination, ENV) == 3
+    assert (destination / "src" / "app.py").read_text() == "x = 1  # noqa: E501\n"
+    assert not os.access(destination / "run.sh", os.X_OK)
+    with pytest.raises(fetch_subject.FetchError, match="must not exist"):
+        fetch_subject.materialize(git_dir, head, destination, ENV)
+    with pytest.raises(fetch_subject.FetchError, match="must not exist"):
+        fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+    with pytest.raises(fetch_subject.FetchError, match="exceed 5 bytes"):
+        fetch_subject.materialize(git_dir, head, tmp_path / "small", ENV, limit=5)
+    # The size check comes from the listing, before any file is written.
+    assert not (tmp_path / "small").exists()
+    total = sum(path.stat().st_size for path in destination.rglob("*") if path.is_file())
+    assert fetch_subject.materialize(git_dir, head, tmp_path / "exact", ENV, limit=total) == 3
+    with pytest.raises(fetch_subject.FetchError, match="exceed"):
+        fetch_subject.materialize(git_dir, head, tmp_path / "under", ENV, limit=total - 1)
+
+
+def test_materialize_removes_partial_output(tmp_path, origin, monkeypatch):
+    root, _, head = origin
+    git_dir = tmp_path / "subject.git"
+    fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+
+    def fail(_root):
+        raise fetch_subject.FetchError("late failure")
+
+    monkeypatch.setattr(fetch_subject, "check_tree", fail)
+    with pytest.raises(fetch_subject.FetchError, match="late failure"):
+        fetch_subject.materialize(git_dir, head, tmp_path / "subject", ENV)
+    assert not (tmp_path / "subject").exists()
+
+
+def test_fetch_reports_a_failed_init(tmp_path, origin):
+    root, _, head = origin
+    (tmp_path / "file").write_text("x")
+    with pytest.raises(fetch_subject.FetchError, match="git init failed"):
+        fetch_subject.fetch(tmp_path / "file" / "a.git", str(root), 7, head, "main", ENV)
+
+
+def test_fetch_refuses_a_moved_head_and_bad_input(tmp_path, origin):
+    root, base, head = origin
+    with pytest.raises(fetch_subject.FetchError, match="moved"):
+        fetch_subject.fetch(tmp_path / "a.git", str(root), 7, base, "main", ENV)
+    for pull, sha, branch in ((0, head, "main"), (7, "abc", "main"), (7, head, "main branch")):
+        with pytest.raises(fetch_subject.FetchError, match="Invalid"):
+            fetch_subject.fetch(tmp_path / "b.git", str(root), pull, sha, branch, ENV)
+    with pytest.raises(fetch_subject.FetchError, match="git fetch failed"):
+        fetch_subject.fetch(tmp_path / "c.git", str(root), 8, head, "main", ENV)
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [("120000", "symbolic link"), ("160000", "submodule")],
+)
+def test_materialize_refuses_links_and_submodules(tmp_path, origin, mode, message):
+    root, _, _ = origin
+    head = add_entry(root, mode, "trap")
+    git_dir = tmp_path / "subject.git"
+    fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+    with pytest.raises(fetch_subject.FetchError, match=message):
+        fetch_subject.materialize(git_dir, head, tmp_path / "subject", ENV)
+    assert not (tmp_path / "subject").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [b"../escape", b"/abs", b"a/../b", b".git/config", b"x/.GIT/hooks", b"a\\b", b"./a", b""],
+)
+def test_safe_path_refuses_escapes(name):
+    with pytest.raises(fetch_subject.FetchError, match="unsafe path"):
+        fetch_subject.safe_path(name)
+
+
+def test_safe_path_accepts_ordinary_names():
+    assert fetch_subject.safe_path(b"src/a.py").parts == ("src", "a.py")
+    assert fetch_subject.safe_path(b".github/x.yml").parts == (".github", "x.yml")
+
+
+def test_entries_refuse_other_kinds_and_too_many_files(tmp_path, origin, monkeypatch):
+    root, _, head = origin
+    git_dir = tmp_path / "subject.git"
+    fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+    monkeypatch.setattr(fetch_subject, "MAX_FILES", 2)
+    with pytest.raises(fetch_subject.FetchError, match="more than 2 files"):
+        fetch_subject.entries(git_dir, head, ENV)
+    monkeypatch.setattr(fetch_subject, "MAX_FILES", 10)
+    monkeypatch.setattr(fetch_subject, "REGULAR", {b"100644"})
+    with pytest.raises(fetch_subject.FetchError, match="not a regular file"):
+        fetch_subject.entries(git_dir, head, ENV)
+
+
+def test_check_tree_refuses_links(tmp_path):
+    (tmp_path / "file").write_text("x")
+    fetch_subject.check_tree(tmp_path)
+    (tmp_path / "link").symlink_to(tmp_path / "file")
+    with pytest.raises(fetch_subject.FetchError, match="link or special"):
+        fetch_subject.check_tree(tmp_path)
+
+
+def test_fetch_main_prints_the_merge_base(tmp_path, origin, capsys):
+    root, base, head = origin
+    arguments = [
+        "--repository",
+        "example-org/example",
+        "--pull",
+        "7",
+        "--head",
+        head,
+        "--base-branch",
+        "main",
+        "--git-dir",
+        str(tmp_path / "s.git"),
+        "--destination",
+        str(tmp_path / "s"),
+        "--remote",
+        str(root),
+    ]
+    assert fetch_subject.main(arguments, os.environ) == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"merge-base={base}\n"
+    assert "Fetched 3 files." in captured.err
+    assert fetch_subject.main(arguments, os.environ) == 1
+    assert "Fetch failed" in capsys.readouterr().err
+    bad = [*arguments[:1], "not a repository", *arguments[2:]]
+    assert fetch_subject.main(bad) == 1
+    assert "Give --repository and --pull" in capsys.readouterr().err
+
+
+def test_fetch_main_local_mode(tmp_path, origin, capsys):
+    root, _, head = origin
+    common = ["--local", "--git-dir", str(root / ".git"), "--destination"]
+    assert fetch_subject.main([*common, str(tmp_path / "s"), "--head", head]) == 0
+    assert (tmp_path / "s" / "run.sh").is_file()
+    assert "Wrote 3 files." in capsys.readouterr().err
+    assert fetch_subject.main([*common, str(tmp_path / "t"), "--head", "HEAD"]) == 1
+    assert "Invalid head commit" in capsys.readouterr().err
+
+
+# lock_audit
+
+WHEEL = "sha256:" + "a" * 64
+SDIST = "sha256:" + "b" * 64
+LOCK = f"""
+version = 1
+
+[[package]]
+name = "example"
+version = "0.1.0"
+source = {{ editable = "." }}
+dependencies = [{{ name = "alpha" }}]
+
+[package.dev-dependencies]
+dev = [{{ name = "beta" }}]
+
+[[package]]
+name = "Alpha"
+version = "1.2.3"
+source = {{ registry = "https://pypi.org/simple" }}
+sdist = {{ url = "https://files.example/alpha.tar.gz", hash = "{SDIST}" }}
+wheels = [
+  {{ url = "https://files.example/alpha.whl", hash = "{WHEEL}" }},
+  {{ url = "https://files.example/alpha2.whl", hash = "{WHEEL}" }},
+]
+
+[[package]]
+name = "beta"
+version = "2.0"
+source = {{ registry = "https://pypi.org/simple" }}
+wheels = [{{ url = "https://files.example/beta.whl", hash = "{WHEEL}" }}]
+"""
+
+
+ONLY_PROJECT = """version = 1
+
+[[package]]
+name = "example"
+version = "0.1.0"
+source = { editable = "." }
+"""
+
+
+def test_lock_requirements_pin_every_registry_package():
+    assert lock_audit.requirements(LOCK) == [
+        f"Alpha==1.2.3 --hash={WHEEL} --hash={SDIST}",
+        f"beta==2.0 --hash={WHEEL}",
+    ]
+    virtual = LOCK.replace('editable = "."', 'virtual = "."')
+    assert len(lock_audit.requirements(virtual)) == 2
+    assert lock_audit.requirements(ONLY_PROJECT) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (
+            ('registry = "https://pypi.org/simple" }\nsdist', 'git = "https://x" }\nsdist'),
+            "does not",
+        ),
+        (('editable = "."', 'editable = "../other"'), "does not come"),
+        (('editable = "."', 'path = "."'), "does not come"),
+        (("https://pypi.org/simple", "https://mirror.example/simple"), "does not come"),
+        (('version = "2.0"', 'version = "2.0 ; os"'), "invalid version"),
+        (('name = "beta"', 'name = "-beta"'), "invalid name"),
+        ((WHEEL, "md5:" + "a" * 32), "not SHA-256"),
+        (("wheels = [{", "wheels = 3\nx = [{"), "not a list"),
+        (('{ url = "https://files.example/beta.whl", hash', '{ url = "u", other'), "no hash"),
+        (("[[package]]", "[[nothing]]"), "no package list"),
+        (('dev = [{ name = "beta" }]', 'dev = [{ name = "gamma" }]'), "no package entry: gamma"),
+        (('dev = [{ name = "beta" }]', "dev = 3"), "not a list"),
+        (('dev = [{ name = "beta" }]', "dev = [3]"), "no name"),
+        (("[package.dev-dependencies]\ndev = ", "dev-dependencies = "), "not a table"),
+    ],
+)
+def test_lock_requirements_refuse_unsafe_entries(change, message):
+    old, new = change
+    text = LOCK.replace(old, new)
+    with pytest.raises(lock_audit.LockError, match=message):
+        lock_audit.requirements(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("not toml [", "not valid TOML"),
+        ("package = 3\n", "no package list"),
+        ("version = 1\n", "no package list"),
+        ("package = []\n", "exactly one project"),
+        (LOCK.replace('source = { editable = "." }\n', ""), "invalid version|does not come"),
+        (LOCK + ONLY_PROJECT.replace("version = 1\n", ""), "exactly one project"),
+        (ONLY_PROJECT.replace('editable = "."', "x = 1"), "does not come"),
+        ("package = [3]\n", "not a table"),
+        (
+            '[[package]]\nname = "x"\nversion = "1"\n'
+            'source = { registry = "https://pypi.org/simple" }\n',
+            "no hashed artifact",
+        ),
+    ],
+)
+def test_lock_requirements_refuse_malformed_files(text, message):
+    with pytest.raises(lock_audit.LockError, match=message):
+        lock_audit.requirements(text)
+
+
+def fake_tool(tmp_path: Path, name: str, code: int = 0) -> Path:
+    log = tmp_path / f"{name}.log"
+    path = tmp_path / name
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "body = open(args[-1]).read() if args and args[-1].endswith('.txt') else ''\n"
+        f"open({str(log)!r}, 'w').write(json.dumps([args, body]))\n"
+        f"sys.exit({code})\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+def test_lock_audit_runs_pip_audit_without_pip(tmp_path, capsys):
+    lock = tmp_path / "uv.lock"
+    lock.write_text(LOCK)
+    tool = fake_tool(tmp_path, "pip-audit", code=3)
+    assert lock_audit.main(["--lock", str(lock), "--pip-audit", str(tool)]) == 3
+    args, body = json.loads((tmp_path / "pip-audit.log").read_text())
+    assert args[:-1] == [
+        "--strict",
+        "--disable-pip",
+        "--require-hashes",
+        "--no-deps",
+        "--progress-spinner",
+        "off",
+        "-r",
+    ]
+    assert body.splitlines() == lock_audit.requirements(LOCK)
+    lock.write_text(ONLY_PROJECT)
+    assert lock_audit.main(["--lock", str(lock), "--pip-audit", str(tool)]) == 0
+    assert "no registry packages" in capsys.readouterr().out
+    lock.write_text("version = 1\n")
+    assert lock_audit.main(["--lock", str(lock), "--pip-audit", str(tool)]) == 1
+    assert "no package list" in capsys.readouterr().err
+    lock.write_text(LOCK.replace("https://pypi.org/simple", "https://evil.example"))
+    assert lock_audit.main(["--lock", str(lock), "--pip-audit", str(tool)]) == 1
+    assert "does not come from" in capsys.readouterr().err
+    assert lock_audit.main(["--lock", str(tmp_path / "missing"), "--pip-audit", str(tool)]) == 1
+
+
+# suppressions
+
+DIFF = b"""diff --git a/src/a.py b/src/a.py
+--- a/src/a.py
++++ b/src/a.py
+@@ -3,0 +4,3 @@
++import os  # noqa: F401
++x = eval(y)  # nosec B307
++value = 1
+@@ -10 +13 @@
+-old = 1
++new = f()  # type: ignore[call-arg]  # pragma: no cover
+diff --git a/b.toml b/b.toml
+deleted file mode 100644
+--- a/b.toml
++++ /dev/null
+@@ -1 +0,0 @@
+-# noqa
+diff --git a/c.py b/c.py
+--- /dev/null
++++ b/c.py
+@@ -0,0 +1,2 @@
++key = "x"  # gitleaks:allow
++y = 1  # pyright: ignore  # pragma: no mutate
+"""
+
+
+def test_added_suppressions_report_path_line_and_kind():
+    assert suppressions.added(DIFF) == [
+        ("src/a.py", 4, "noqa"),
+        ("src/a.py", 5, "nosec"),
+        ("src/a.py", 13, "type-ignore"),
+        ("src/a.py", 13, "no-cover"),
+        ("c.py", 1, "gitleaks-allow"),
+        ("c.py", 2, "pyright-ignore"),
+        ("c.py", 2, "no-mutate"),
+    ]
+
+
+def test_added_counts_context_lines():
+    diff = b"+++ b/a.py\n@@ -1,2 +1,2 @@\n context\n-x\n+y  # noqa\n"
+    assert suppressions.added(diff) == [("a.py", 2, "noqa")]
+
+
+def test_added_reads_header_lookalikes_inside_a_hunk_as_content():
+    diff = (
+        b"+++ b/a.py\n@@ -0,0 +1,3 @@\n+++ b/other.py  # noqa\n--- a/x  # nosec\n+z = 1  # nosec\n"
+    )
+    # The first body line is added content that starts with "++ b/other.py"; the next is deleted.
+    with pytest.raises(ValueError, match="ended a hunk early"):
+        suppressions.added(diff)
+    diff = b"+++ b/a.py\n@@ -1 +1,2 @@\n--- old\n+++ b/other.py  # noqa\n+z = 1  # nosec\n"
+    assert suppressions.added(diff) == [("a.py", 1, "noqa"), ("a.py", 2, "nosec")]
+
+
+def test_added_skips_the_no_newline_marker_and_defaults_counts_to_one():
+    diff = b"+++ b/a.py\n@@ -1 +1 @@\n-x\n\\ No newline at end of file\n+y  # noqa\n"
+    assert suppressions.added(diff) == [("a.py", 1, "noqa")]
+    diff = b"+++ b/a.py\n@@ -2,0 +3 @@\n+y  # noqa\n+++ b/c.py\n@@ -0,0 +1 @@\n+k  # nosec\n"
+    assert suppressions.added(diff) == [("a.py", 3, "noqa"), ("c.py", 1, "nosec")]
+
+
+@pytest.mark.parametrize(
+    ("header", "path"),
+    [
+        (b'"b/tab\\there.py"', "tab\there.py"),
+        (b'"b/say \\"hi\\".py"', 'say "hi".py'),
+        (b'"b/back\\\\slash.py"', "back\\slash.py"),
+        (b'"b/caf\\303\\251.py"', "caf\u00e9.py"),
+        (b'"b/bell\\a.py"', "bell\a.py"),
+        (b"b/plain.py", "plain.py"),
+        (b"b/with space.py\t", "with space.py"),
+        (b'"b"', None),
+        (b'"a/x.py"', None),
+        (b"/dev/null", None),
+    ],
+)
+def test_new_path_unquotes_git_paths(header, path):
+    assert suppressions.new_path(header) == path
+
+
+@pytest.mark.parametrize(
+    "header", [b'"b/bad\\q.py"', b'"b/end\\"', b'"b/short\\12"', b'"b/big\\400.py"']
+)
+def test_new_path_refuses_malformed_quoting(header):
+    with pytest.raises(ValueError, match="malformed quoted path"):
+        suppressions.new_path(header)
+
+
+def test_unquote_leaves_unquoted_and_short_names():
+    assert suppressions.unquote(b'"') == b'"'
+    assert suppressions.unquote(b'"x') == b'"x'
+    assert suppressions.unquote(b'x"') == b'x"'
+    assert suppressions.unquote(b'""') == b""
+
+
+def test_suppressions_names_a_path_with_a_space(tmp_path, origin):
+    root, _base, head = origin
+    (root / "with space.py").write_text("y = 2  # nosec\n")
+    run_git(root, "add", "-A")
+    run_git(root, "commit", "-qm", "space")
+    after = run_git(root, "rev-parse", "HEAD")
+    report = tmp_path / "space.json"
+    arguments = ["--git-dir", str(root / ".git"), "--base", head, "--head", after]
+    assert suppressions.main([*arguments, "--report", str(report)]) == 0
+    assert json.loads(report.read_text()) == [{"path": "with space.py", "line": 1, "kind": "nosec"}]
+
+
+def test_suppressions_main_reads_the_git_diff(tmp_path, origin, capsys):
+    root, base, head = origin
+    report = tmp_path / "out.json"
+    arguments = ["--git-dir", str(root / ".git"), "--base", base, "--head", head]
+    assert suppressions.main([*arguments, "--report", str(report)]) == 0
+    assert json.loads(report.read_text()) == [{"path": "src/app.py", "line": 1, "kind": "noqa"}]
+    out = capsys.readouterr().out
+    assert out == 'New suppressions: 1\n"src/app.py":1 noqa\n'
+    assert "x = 1" not in out
+    bad = ["--git-dir", str(root / ".git"), "--base", "HEAD", "--head", head]
+    assert suppressions.main([*bad, "--report", str(report)], {}) == 1
+    assert "full commit SHAs" in capsys.readouterr().err
+    missing = ["--git-dir", str(tmp_path / "none"), "--base", base, "--head", head]
+    assert suppressions.main([*missing, "--report", str(report)]) == 1
+
+
+# thresholds
+
+HEAD = "c" * 40
+
+
+def gates_file(path: Path, body: str) -> Path:
+    path.write_text(body)
+    return path
+
+
+def test_thresholds_parse_and_compare(tmp_path):
+    trusted = gates_file(tmp_path / "a.toml", "[thresholds]\ncoverage = 90\nmutation = 85\n")
+    values = thresholds.thresholds(trusted)
+    assert values == {"coverage": 90, "mutation": 85}
+    assert thresholds.thresholds(tmp_path / "missing.toml") is None
+    assert thresholds.lowered(values, None) == ["coverage", "mutation"]
+    assert thresholds.lowered(values, {"coverage": 90, "mutation": 86}) == []
+    assert thresholds.lowered(values, {"coverage": 89, "mutation": 90}) == ["coverage"]
+    assert thresholds.lowered(values, {"coverage": 95}) == ["mutation"]
+    assert thresholds.lowered({"coverage": 1}, {"coverage": 1}) == []
+    for body, message in (
+        ("x = [", "not valid TOML"),
+        ("thresholds = 3\n", "no \\[thresholds\\]"),
+        ('[thresholds]\ncoverage = "90"\n', "whole percentage"),
+        ("[thresholds]\ncoverage = true\n", "whole percentage"),
+        ("[thresholds]\ncoverage = 89.5\n", "whole percentage"),
+        ("[thresholds]\ncoverage = nan\n", "whole percentage"),
+        ("[thresholds]\ncoverage = 0\n", "whole percentage"),
+        ("[thresholds]\ncoverage = 101\n", "whole percentage"),
+    ):
+        with pytest.raises(thresholds.ThresholdError, match=message):
+            thresholds.thresholds(gates_file(tmp_path / "b.toml", body))
+    for value in (1, 100):
+        path = gates_file(tmp_path / "c.toml", f"[thresholds]\ncoverage = {value}\n")
+        assert thresholds.thresholds(path) == {"coverage": value}
+
+
+def test_a_missing_trusted_file_fails(tmp_path):
+    subject = gates_file(tmp_path / "s.toml", "[thresholds]\ncoverage = 90\n")
+    with pytest.raises(thresholds.ThresholdError, match="trusted missing.toml is missing"):
+        thresholds.check(tmp_path / "missing.toml", subject, {})
+    assert (
+        thresholds.main(
+            ["--trusted", str(tmp_path / "missing.toml"), "--subject", str(subject)], {}
+        )
+        == 1
+    )
+
+
+def test_approvers_must_be_logins():
+    assert thresholds.approvers(" Alice, bob-2 ,") == {"alice", "bob-2"}
+    for text in ("", " , ", "alice,not valid", "-x"):
+        with pytest.raises(thresholds.ThresholdError, match="maintainer logins"):
+            thresholds.approvers(text)
+
+
+def review(login: str, state: str, commit: str = HEAD) -> dict[str, object]:
+    return {"user": {"login": login}, "state": state, "commit_id": commit}
+
+
+def pages(*batches: list[object]):
+    calls = []
+
+    def fetch(path: str, query: str) -> object:
+        calls.append((path, query))
+        return batches[len(calls) - 1]
+
+    return fetch, calls
+
+
+def test_approved_uses_each_login_s_latest_review_of_the_head():
+    fetch, calls = pages([review("Alice", "APPROVED")])
+    assert thresholds.approved(fetch, "example-org/example", 7, HEAD, {"alice"})
+    assert calls == [("/repos/example-org/example/pulls/7/reviews", "per_page=100&page=1")]
+    cases = [
+        ([review("alice", "APPROVED", "d" * 40)], False),
+        ([review("alice", "APPROVED"), review("alice", "CHANGES_REQUESTED")], False),
+        ([review("alice", "APPROVED"), review("alice", "DISMISSED")], False),
+        ([review("alice", "APPROVED"), review("alice", "COMMENTED")], True),
+        ([review("mallory", "APPROVED")], False),
+    ]
+    for batch, expected in cases:
+        fetch, _ = pages(batch)
+        assert thresholds.approved(fetch, "o/r", 7, HEAD, {"alice"}) is expected
+    full = [review("bob", "COMMENTED")] * thresholds.PAGE
+    fetch, calls = pages(full, [review("alice", "APPROVED")])
+    assert thresholds.approved(fetch, "o/r", 7, HEAD, {"alice"})
+    assert calls[1][1] == "per_page=100&page=2"
+    for bad in ({"x": 1}, [3], [{"user": "alice"}]):
+        fetch, _ = pages(bad)
+        with pytest.raises(thresholds.ThresholdError, match="unexpected review"):
+            thresholds.approved(fetch, "o/r", 7, HEAD, {"alice"})
+
+
+def test_threshold_check_passes_lowering_only_with_approval(tmp_path, capsys):
+    trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\n")
+    same = gates_file(tmp_path / "s.toml", "[thresholds]\ncoverage = 90\n")
+    lower = gates_file(tmp_path / "l.toml", "[thresholds]\ncoverage = 80\n")
+    environ = {
+        "GITHUB_REPOSITORY": "example-org/example",
+        "ENGSYS_HEAD_SHA": HEAD,
+        "ENGSYS_PULL_NUMBER": "7",
+        "ENGSYS_THRESHOLD_APPROVERS": "alice",
+    }
+    assert thresholds.check(trusted, same, {}) == 0
+    assert "none lowered" in capsys.readouterr().out
+    fetch, _ = pages([review("alice", "APPROVED")])
+    assert thresholds.check(trusted, lower, environ, fetch) == 0
+    assert "approved the current head: PASS" in capsys.readouterr().out
+    fetch, _ = pages([])
+    assert thresholds.check(trusted, lower, environ, fetch) == 1
+    assert "then re-run this check" in capsys.readouterr().out
+    for key, value in (("ENGSYS_HEAD_SHA", "abc"), ("ENGSYS_PULL_NUMBER", "x")):
+        with pytest.raises(thresholds.ThresholdError, match="pull request details"):
+            thresholds.check(trusted, lower, environ | {key: value}, fetch)
+    with pytest.raises(thresholds.ThresholdError, match="GITHUB_TOKEN"):
+        thresholds.check(trusted, lower, environ)
+    assert isinstance(thresholds.github("token"), type(thresholds.github))
+
+
+def test_threshold_main_reports_errors(tmp_path, capsys):
+    trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\n")
+    broken = gates_file(tmp_path / "b.toml", "nope = [")
+    assert thresholds.main(["--trusted", str(trusted), "--subject", str(trusted)], {}) == 0
+    assert thresholds.main(["--trusted", str(trusted), "--subject", str(broken)], {}) == 1
+    assert "Threshold check failed" in capsys.readouterr().err
+
+
+def test_github_fetch_sends_the_token(monkeypatch):
+    seen = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *args):
+            return b"[]"
+
+    def urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["auth"] = request.get_header("Authorization")
+        seen["timeout"] = timeout
+        return Response()
+
+    monkeypatch.setattr(thresholds.urllib.request, "urlopen", urlopen)
+    assert thresholds.github("secret")("/repos/o/r/pulls/1/reviews", "page=1") == []
+    assert seen == {
+        "url": "https://api.github.com/repos/o/r/pulls/1/reviews?page=1",
+        "auth": "Bearer secret",
+        "timeout": 30,
+    }
+
+
+# data_lane
+
+
+@pytest.fixture
+def lane(tmp_path):
+    trusted, tools, subject = (
+        tmp_path / "trusted",
+        tmp_path / "bin",
+        tmp_path / "subject",
+    )
+    for name in ("ruff", "bandit", "pip-audit", "gitleaks"):
+        tools.mkdir(exist_ok=True)
+        (tools / name).write_text("")
+    (subject / "src").mkdir(parents=True)
+    (subject / "ci").mkdir()
+    trusted.mkdir()
+    return trusted, tools, subject
+
+
+def test_lane_commands_use_trusted_tools_and_settings(lane):
+    trusted, tools, subject = lane
+    lint = data_lane.command("lint", trusted, tools, subject)
+    assert lint[0] == str(tools / "ruff") and lint[1] == "check"
+    assert lint[lint.index("--config") + 1] == str(trusted / "ci" / "ruff.toml")
+    assert "--no-cache" in lint and "--no-respect-gitignore" in lint and lint[-1] == "."
+    fmt = data_lane.command("format", trusted, tools, subject)
+    assert fmt[1:3] == ("format", "--check") and "--no-respect-gitignore" in fmt
+    assert fmt[fmt.index("--config") + 1] == str(trusted / "ci" / "ruff.toml")
+    bandit = data_lane.command("static-analysis", trusted, tools, subject)
+    assert bandit[bandit.index("--ini") + 1] == str(trusted / "ci" / "bandit.ini")
+    assert bandit[bandit.index("-r") + 1 : bandit.index("--severity-level")] == (
+        "src",
+        "ci",
+    )
+    # The report names the location and finding, never the source line.
+    assert bandit[bandit.index("--format") + 1] == "custom"
+    template = bandit[bandit.index("--msg-template") + 1]
+    assert template == "{relpath}:{line}: {test_id} [{severity}]"
+    audit = data_lane.command("dependency-audit", trusted, tools, subject)
+    assert audit[:3] == (sys.executable, "-I", str(trusted / "ci" / "lock_audit.py"))
+    assert audit[-4:] == (
+        "--lock",
+        str(subject / "uv.lock"),
+        "--pip-audit",
+        str(tools / "pip-audit"),
+    )
+    with pytest.raises(data_lane.LaneError, match="Unknown check"):
+        data_lane.command("other", trusted, tools, subject)
+    (tools / "ruff").unlink()
+    with pytest.raises(data_lane.LaneError, match="ruff is missing"):
+        data_lane.command("lint", trusted, tools, subject)
+    for name in ("src", "ci"):
+        (subject / name).rmdir()
+    with pytest.raises(data_lane.LaneError, match="No source directories"):
+        data_lane.command("static-analysis", trusted, tools, subject)
+
+
+def test_secret_scan_scans_files_then_history(tmp_path):
+    calls = []
+
+    def execute(command, cwd):
+        calls.append(tuple(command))
+        policy = Path(command[command.index("--config") + 1])
+        assert policy.read_text() == data_lane.GITLEAKS_POLICY
+        assert cwd == tmp_path
+        return 0
+
+    scan = data_lane.secret_scan
+    sha = "a" * 40 + ".." + "b" * 40
+    assert scan("/t/gitleaks", tmp_path, tmp_path / "g", sha, execute, "8.30.1") == 0
+    files, history = calls
+    assert files[:5] == (
+        "/t/gitleaks",
+        "--redact=100",
+        "--no-banner",
+        "--ignore-gitleaks-allow",
+        "--config",
+    )
+    assert files[-2:] == ("dir", str(tmp_path))
+    log = f"--log-opts=--diff-merges=first-parent {sha}"
+    assert history[0] == "/t/gitleaks"
+    assert history[-3:] == ("git", log, str((tmp_path / "g").resolve()))
+    calls.clear()
+    assert scan("/t/gitleaks", tmp_path, None, None, execute, "8.30.1") == 0
+    assert len(calls) == 1
+    calls.clear()
+    assert scan("/t/gitleaks", tmp_path, tmp_path, "--all", execute, "8.30.1") == 0
+    assert calls[1][-2] == "--log-opts=--diff-merges=first-parent --all"
+
+
+@pytest.mark.parametrize(("files", "history"), [(1, 0), (0, 1), (1, 1)])
+def test_secret_scan_runs_both_scans_and_fails_on_either(tmp_path, files, history):
+    results = iter((files, history))
+    calls = []
+
+    def execute(command, cwd):
+        calls.append(command[-2])
+        return next(results)
+
+    assert data_lane.secret_scan("g", tmp_path, tmp_path, "--all", execute, "8.30.1") == 1
+    assert len(calls) == 2
+
+
+def test_secret_scan_resolves_a_relative_git_dir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    seen = []
+    data_lane.secret_scan(
+        "g",
+        tmp_path,
+        Path("trusted/.git"),
+        "--all",
+        lambda c, d: seen.append(c) or 0,
+        "8.30.1",
+    )
+    assert seen[1][-1] == str(tmp_path / "trusted" / ".git")
+
+
+@pytest.mark.parametrize(
+    ("git_dir", "log_range", "version", "message"),
+    [
+        (None, None, "8.0", "Install gitleaks"),
+        ("dir", None, "8.30.1", "both"),
+        (None, "--all", "8.30.1", "both"),
+        ("dir", "main..HEAD", "8.30.1", "full SHAs"),
+    ],
+)
+def test_secret_scan_refuses_bad_input(tmp_path, git_dir, log_range, version, message):
+    git = tmp_path if git_dir else None
+    with pytest.raises(data_lane.LaneError, match=message):
+        data_lane.secret_scan("g", tmp_path, git, log_range, lambda c, d: 0, version)
+
+
+def test_static_analysis_hides_warnings_that_quote_the_subject(lane, tmp_path, capfd):
+    trusted, tools, subject = lane
+    (subject / "src").mkdir(exist_ok=True)
+    common = ["--trusted", str(trusted), "--tools", str(tools), "--subject", str(subject)]
+
+    def refuse(command, cwd):
+        raise AssertionError("static analysis must not print the tool's warnings")
+
+    seen = []
+
+    def quiet(command, cwd):
+        seen.append(command[0])
+        return 3
+
+    assert data_lane.main(["static-analysis", *common], {}, refuse, quiet=quiet) == 3
+    assert seen == [str(tools / "bandit")]
+    tool = tmp_path / "bandit"
+    script = "import sys\nprint('SECRET-MARKER', file=sys.stderr)\nprint('a:1: B1 [HIGH] x')\n"
+    tool.write_text(f"#!{sys.executable}\n{script}raise SystemExit(4)\n")
+    tool.chmod(0o755)
+    assert data_lane.run_without_warnings([str(tool)], tmp_path) == 4
+    out, err = capfd.readouterr()
+    assert "a:1: B1 [HIGH] x" in out and "SECRET-MARKER" not in err
+    assert "bandit wrote 1 warning lines" in err
+    silent = tmp_path / "silent"
+    silent.write_text(f"#!{sys.executable}\n")
+    silent.chmod(0o755)
+    assert data_lane.run_without_warnings([str(silent)], tmp_path) == 0
+    assert capfd.readouterr().err == ""
+
+
+def test_lane_main_runs_one_check(lane, capsys):
+    trusted, tools, subject = lane
+    seen = []
+
+    def execute(command, cwd):
+        seen.append((command[0], cwd))
+        return 5
+
+    common = ["--trusted", str(trusted), "--tools", str(tools), "--subject", str(subject)]
+    assert data_lane.main(["lint", *common], {}, execute) == 5
+    assert seen == [(str(tools / "ruff"), subject.resolve())]
+    secrets = ["secret-scan", *common]
+    versions = []
+
+    def version(gitleaks, environ):
+        versions.append(gitleaks)
+        return "8.30.1"
+
+    seen.clear()
+    assert data_lane.main(secrets, {}, execute, version) == 5
+    assert versions == [str(tools / "gitleaks")]
+    assert seen == [(str(tools / "gitleaks"), subject.resolve())]
+    assert data_lane.main(secrets, {}, execute, lambda gitleaks, environ: "1.0") == 2
+    assert "Install gitleaks" in capsys.readouterr().err
+    (tools / "gitleaks").unlink()
+    assert data_lane.main(secrets, {}, execute, version) == 2
+    assert "gitleaks is missing" in capsys.readouterr().err
+    missing = [
+        "lint",
+        "--trusted",
+        str(trusted),
+        "--tools",
+        str(tools),
+        "--subject",
+        "/nope",
+    ]
+    assert data_lane.main(missing, {}, execute) == 2
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_gitleaks_version_reads_the_tool(monkeypatch):
+    def check_output(command, text, env):
+        assert command == ("/t/gitleaks", "version") and env == {"PATH": "/x"}
+        return " 8.30.1\n"
+
+    monkeypatch.setattr(data_lane.subprocess, "check_output", check_output)
+    assert data_lane.gitleaks_version("/t/gitleaks", {"PATH": "/x"}) == "8.30.1"
+
+
+def test_lane_run_returns_the_exit_code(tmp_path):
+    assert data_lane.run((sys.executable, "-c", "raise SystemExit(3)"), tmp_path) == 3
+
+
+# gates
+
+
+def test_threshold_reads_whole_percentages(tmp_path):
+    path = tmp_path / "gates.toml"
+    for body, message in (
+        ("[thresholds]\ncoverage = 0\n", "from 1 to 100"),
+        ("[thresholds]\ncoverage = 101\n", "from 1 to 100"),
+        ("[thresholds]\ncoverage = 90.5\n", "from 1 to 100"),
+        ("[thresholds]\ncoverage = true\n", "from 1 to 100"),
+        ("thresholds = 1\n", "from 1 to 100"),
+        ("[other]\n", "from 1 to 100"),
+        ("x = [", "Cannot read"),
+    ):
+        path.write_text(body)
+        with pytest.raises(EvidenceError, match=message):
+            gates.threshold("coverage", path)
+    path.write_text("[thresholds]\ncoverage = 1\nmutation = 100\n")
+    assert gates.threshold("coverage", path) == 1 and gates.threshold("mutation", path) == 100
+    missing = tmp_path / "missing.toml"
+    with pytest.raises(EvidenceError, match="Cannot read") as caught:
+        gates.threshold("coverage", missing)
+    assert str(missing) in str(caught.value) and "editable mode" in str(caught.value)
+
+
+# gate
+
+
+def needs(**jobs: str) -> str:
+    return json.dumps({name: {"result": result, "outputs": {}} for name, result in jobs.items()})
+
+
+@pytest.fixture
+def test_gate(monkeypatch):
+    """A gate named G that requires job a, beside the real gates."""
+    monkeypatch.setitem(gate.REQUIRED, "G", frozenset({"a"}))
+    monkeypatch.setitem(gate.REQUIRED, "Open", frozenset())
+
+
+@pytest.mark.parametrize(
+    ("jobs", "may_skip", "blocked"),
+    [
+        ({"a": "success", "b": "success"}, [], []),
+        ({"a": "success", "b": "skipped"}, [], ["b (skipped)"]),
+        ({"a": "success", "b": "skipped"}, ["b"], []),
+        ({"a": "failure", "b": "skipped"}, ["a", "b"], ["a (failure)"]),
+        ({"a": "cancelled", "b": "success"}, [], ["a (cancelled)"]),
+        ({"b": "failure", "a": "skipped"}, [], ["a (skipped)", "b (failure)"]),
+    ],
+)
+def test_gate_requires_every_needed_job(jobs, may_skip, blocked, capsys, test_gate):
+    argv = [
+        "--name",
+        "Open",
+        *(item for name in may_skip for item in ("--may-skip", name)),
+    ]
+    code = gate.main(argv, {"ENGSYS_NEEDS": needs(**jobs)})
+    out, err = capsys.readouterr()
+    assert code == (1 if blocked else 0)
+    if blocked:
+        assert err == "Open: jobs did not succeed: " + ", ".join(blocked) + "\n"
+    else:
+        assert out == "Open: PASS\n"
+
+
+@pytest.mark.parametrize(("name", "jobs"), sorted(gate.REQUIRED.items()))
+def test_gate_requires_its_mandatory_jobs(name, jobs, capsys):
+    every = dict.fromkeys(jobs, "success")
+    assert gate.main(["--name", name], {"ENGSYS_NEEDS": needs(**every)}) == 0
+    for job in sorted(jobs):
+        fewer = {key: value for key, value in every.items() if key != job} or {"extra": "success"}
+        assert gate.main(["--name", name], {"ENGSYS_NEEDS": needs(**fewer)}) == 1
+        assert f"{job} (missing)" in capsys.readouterr().err
+
+
+def test_gate_names_both_gates():
+    assert gate.REQUIRED == {
+        "CI gate": {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"},
+        "Data-only gate": {"route", "checks", "thresholds"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "argv", "message"),
+    [
+        ("", [], "not valid JSON"),
+        ("[]", [], "at least one job"),
+        ("{}", [], "at least one job"),
+        ('{"a": 3}', [], "Job a has no result"),
+        ('{"a": {"result": null}}', [], "Job a has no result"),
+        (needs(a="success"), ["--may-skip", "z"], "does not need: z"),
+        (needs(b="success"), [], "a (missing)"),
+    ],
+)
+def test_gate_fails_closed_on_bad_input(text, argv, message, capsys, test_gate):
+    assert gate.main(["--name", "G", *argv], {"ENGSYS_NEEDS": text}) == 1
+    assert message in capsys.readouterr().err
+
+
+def test_gate_refuses_an_unknown_gate(capsys):
+    assert gate.main(["--name", "Other"], {"ENGSYS_NEEDS": needs(a="success")}) == 1
+    assert "does not know that gate" in capsys.readouterr().err
+
+
+def test_gate_reads_the_environment(monkeypatch, capsys, test_gate):
+    monkeypatch.setenv("ENGSYS_NEEDS", needs(a="success"))
+    assert gate.main(["--name", "G"]) == 0
+    assert capsys.readouterr().out == "G: PASS\n"
+
+
+# install_gitleaks
+
+
+def archive(members: dict[str, bytes], kind: bytes = tarfile.REGTYPE) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.type = kind
+            bundle.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def pinned(monkeypatch):
+    """Pin a fixture archive's digest in place of the real release's."""
+
+    def pin(data: bytes) -> bytes:
+        monkeypatch.setattr(install_gitleaks, "SHA256", hashlib.sha256(data).hexdigest())
+        return data
+
+    return pin
+
+
+def test_install_gitleaks_writes_only_the_verified_binary(tmp_path, pinned, capsys):
+    data = pinned(archive({"README.md": b"docs", "gitleaks": b"\x7fELF binary"}))
+    urls = []
+
+    def fetch(url):
+        urls.append(url)
+        return data
+
+    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch) == 0
+    target = tmp_path / "bin" / "gitleaks"
+    assert target.read_bytes() == b"\x7fELF binary"
+    assert os.access(target, os.X_OK)
+    assert sorted(path.name for path in (tmp_path / "bin").iterdir()) == ["gitleaks"]
+    assert urls == [
+        "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/"
+        "gitleaks_8.30.1_linux_x64.tar.gz"
+    ]
+    assert "Installed Gitleaks 8.30.1" in capsys.readouterr().err
+    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch) == 1
+    assert "already installed" in capsys.readouterr().err
+
+
+def test_install_gitleaks_refuses_a_wrong_archive(tmp_path, pinned, capsys, monkeypatch):
+    good = pinned(archive({"gitleaks": b"x"}))
+    for data, message in (
+        (good + b"tampered", "does not match"),
+        (b"x" * (install_gitleaks.MAX_ARCHIVE + 1), "larger than expected"),
+    ):
+        fetch = (lambda archive: lambda url: archive)(data)
+        assert install_gitleaks.main(["--bin", str(tmp_path / "a")], fetch) == 1
+        assert message in capsys.readouterr().err
+    missing = pinned(archive({"other": b"x"}))
+    assert install_gitleaks.main(["--bin", str(tmp_path / "b")], lambda url: missing) == 1
+    assert "Gitleaks install failed" in capsys.readouterr().err
+    link = pinned(archive({"gitleaks": b""}, tarfile.SYMTYPE))
+    assert install_gitleaks.main(["--bin", str(tmp_path / "c")], lambda url: link) == 1
+    assert "no regular gitleaks file" in capsys.readouterr().err
+    assert not (tmp_path / "a" / "gitleaks").exists()
+
+
+def test_install_gitleaks_reports_an_unreadable_member(pinned, monkeypatch):
+    data = pinned(archive({"gitleaks": b"x"}))
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", lambda self, member: None)
+    with pytest.raises(install_gitleaks.InstallError, match="cannot be read"):
+        install_gitleaks.binary(data)
+
+
+def test_install_gitleaks_download_reads_at_most_the_limit(monkeypatch):
+    sizes = []
+
+    class Response(io.BytesIO):
+        def read(self, size=-1):
+            sizes.append(size)
+            return b"data"
+
+    def urlopen(url, timeout):
+        assert url == "https://example.invalid/x" and timeout == 60
+        return Response()
+
+    monkeypatch.setattr(install_gitleaks.urllib.request, "urlopen", urlopen)
+    assert install_gitleaks.download("https://example.invalid/x") == b"data"
+    assert sizes == [install_gitleaks.MAX_ARCHIVE + 1]
+
+
+def test_install_gitleaks_refuses_an_existing_target(tmp_path, pinned, capsys):
+    data = pinned(archive({"gitleaks": b"verified"}))
+    argv = ["--bin", str(tmp_path / "bin")]
+    assert install_gitleaks.main(argv, lambda url: data) == 0
+    assert install_gitleaks.main(argv, lambda url: data) == 1
+    assert "already installed" in capsys.readouterr().err
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "gitleaks").symlink_to(tmp_path / "nowhere")
+    assert install_gitleaks.main(["--bin", str(tmp_path / "other")], lambda url: data) == 1

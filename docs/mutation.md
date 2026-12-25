@@ -1,14 +1,14 @@
 # Diff-scoped mutation testing
 
-Use Python to plan, execute, and score `mutmut` runs. Keep `Mutation tests` separate from `Coverage` and `Unit tests` in GitHub. The posture for engsys-owned Python code is at least 90% line coverage and 85% mutation score, measured on their documented scopes. Use a repository-wide mutation run to establish the baseline and recheck it on a schedule or before release. The PR gate uses changed functions so unchanged, well-tested code cannot hide weak tests for a change.
+Use Python to plan, execute, and score `mutmut` runs. Keep `Mutation tests` separate from `Unit tests`, which also checks coverage, in GitHub. The posture for engsys-owned Python code is at least 90% line coverage and 85% mutation score, measured on their documented scopes. Use a repository-wide mutation run to establish the baseline and recheck it on a schedule or before release. The PR gate uses changed functions so unchanged, well-tested code cannot hide weak tests for a change.
 
 | Event | Mutation scope |
 | --- | --- |
-| Pull request | Use the validated PR merge revision and its first parent as the two sides of the diff. Verify source and base against the PR event. Run mutants from the changed functions and methods, including changes to decorators, definitions, and old-side deletions. Treat added and renamed modules as whole files. |
+| Pull request | Use the validated PR merge revision and its first parent as the two sides of the diff. Verify source and base against the PR event: the second parent is the event's head, and the first parent contains the event's base, since GitHub may build the merge on a newer base. Run mutants from the changed functions and methods, including changes to decorators, definitions, and old-side deletions. Treat added and renamed modules as whole files. |
 | Source-branch push | Use the event's exact before and after revisions. Run all mutants in changed files as a backstop for function selection. A branch bootstrap without a usable prior revision uses a full scope. An unexpected missing base is an error. |
 | Scheduled, release, or explicit full run | Cover all eligible first-party Python. Report this score separately from diff-scoped runs. |
 
-Changes to the tests, test configuration, lockfile, example settings, or interpreter pin widen a diff run to all engsys Python sources, including the installer scripts. Test-only changes can lower the mutation score even when no application function changed.
+Changes to the tests, test configuration, lockfile, example settings, or interpreter pin widen a diff run to all engsys Python sources, including the installer scripts. A change to a file's `pragma: no mutate` lines changes which mutants exist without changing the syntax tree, so it widens function scope to that whole file. Test-only changes can lower the mutation score even when no application function changed.
 
 ## Plan, run, and score
 
