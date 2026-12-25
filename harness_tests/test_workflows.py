@@ -11,8 +11,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
-WORKFLOW_NAMES = ["ci.yml", "canary.yml"]
-GATES = [("ci.yml", "CI gate", {"data", "mutation"})]
+WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml"]
+GATES = [("ci.yml", "CI gate", {"data", "mutation"}), ("data-checks.yml", "Data-only gate", set())]
 
 MATRICES = {
     ("ci.yml", "data"): ["Lint", "Format", "Static analysis", "Dependency audit", "Secret scan"],
@@ -70,7 +70,7 @@ def test_workflows_never_expand_expressions_inside_scripts(name):
 
 def jobs_and_needs(name: str, gate: str) -> tuple[list[str], list[str]]:
     text = (WORKFLOWS / name).read_text()
-    jobs = re.findall(r"^  (\w+):\n", text.split("\njobs:\n", 1)[1], re.MULTILINE)
+    jobs = re.findall(r"^  ([\w-]+):\n", text.split("\njobs:\n", 1)[1], re.MULTILINE)
     needs = re.search(rf"  {gate}:\n(?:.*\n)*?    needs: \[(.*)\]", text)
     assert needs is not None
     return jobs, needs.group(1).split(", ")

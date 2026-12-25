@@ -66,8 +66,8 @@ This is safe because a pull request's code executes only on single-use runners, 
 
 | Runner | Lifetime | Use |
 | --- | --- | --- |
-| GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, and a public repository's jobs during a [fallback](#fallback). |
-| VM pool | One job, then destroyed | Every job of a public repository that executes repository code, on every event, and any job that needs root, a container engine, or netlink, which the host sandbox blocks. |
+| GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, every job of a pull request from a fork, and a public repository's jobs during a [fallback](#fallback). |
+| VM pool | One job, then destroyed | Every job of a public repository that executes repository code, on every event except a fork's pull request, and any job that needs root, a container engine, or netlink, which the host sandbox blocks. |
 | Host pool | Persistent | A public repository's data checks, which read files with trusted tools, and a private repository's jobs that need no root-like privileges. |
 
 On the host pool, never share a runner account across organizations, and keep public and private repositories on separate listeners. A listener registered to an organization serves every repository its runner group allows, under one account, so those repositories' jobs may reach each other's leftover files. One account per repository is a later improvement.
@@ -96,6 +96,7 @@ A guard job runs first, on a GitHub-hosted runner, and picks the runner for each
 | --- | --- |
 | The job needs Windows or macOS | GitHub-hosted |
 | A public repository while a fallback is active | GitHub-hosted |
+| A pull request from a fork, on any pull request event ([decision 7](architecture.md#decision-7--run-outsiders-pull-requests-on-github-hosted-runners)) | GitHub-hosted |
 | A repository outside an organization | GitHub-hosted |
 | The job needs root, a container engine, or netlink | VM pool |
 | A private or internal repository | Host pool |

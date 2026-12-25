@@ -1,0 +1,229 @@
+# The data-only lane: reads a pull request's files as data. Our own pull requests use the
+# host pool, and a fork's use GitHub-hosted runners (architecture decision 7).
+# GitHub loads this file from the default branch on pull_request_target, so a pull request
+# cannot change it. No job runs anything from the pull request: tools and settings come
+# from the default branch, and the pull request's files are fetched as inert Git objects.
+# See docs/ci-cd.md (Data-only lane) and docs/ci-cd-engsys.md.
+name: Data checks
+
+on:
+  pull_request_target:
+    branches: [main]
+    # edited covers a pull request retargeted to main without a new commit.
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: data-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  UV_NO_CACHE: "1"
+  UV_PYTHON_DOWNLOADS: never
+
+jobs:
+  route:
+    name: Route (data)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      data-runner: ${{ steps.route.outputs.data-runner }}
+      pull-request-source: ${{ steps.route.outputs.pull-request-source }}
+    steps:
+      - &trusted
+        name: Check out the default branch into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Route
+        id: route
+        env:
+          ENGSYS_ALLOWED_EVENTS: pull_request_target
+          ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          ENGSYS_OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          ENGSYS_RUNNER_LABEL: ${{ vars.ENGSYS_RUNNER_LABEL }}
+          ENGSYS_GITHUB_RUNNER_GROUP: ${{ vars.ENGSYS_GITHUB_RUNNER_GROUP }}
+          ENGSYS_VM_LABEL: ${{ vars.ENGSYS_VM_LABEL }}
+          ENGSYS_VM_RUNNER_GROUP: ${{ vars.ENGSYS_VM_RUNNER_GROUP }}
+          ENGSYS_HOSTED_LABEL: ${{ vars.ENGSYS_HOSTED_LABEL }}
+          ENGSYS_FALLBACK: ${{ vars.ENGSYS_FALLBACK }}
+          ENGSYS_FALLBACK_FORCE: ${{ vars.ENGSYS_FALLBACK_FORCE }}
+          ENGSYS_MUTATION_SHARDS_PER_JOB: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_JOB }}
+          ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB: ${{ vars.ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB }}
+          ENGSYS_MUTATION_MAX_JOBS: ${{ vars.ENGSYS_MUTATION_MAX_JOBS }}
+          ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD: ${{ vars.ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD }}
+        run: python3 -I trusted/ci/route.py >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: lint
+    # The five checks are separate jobs, not a matrix, so the gate sees each result.
+    steps: &check-steps
+      - name: Create a fresh home and temporary directory
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+          import tempfile
+
+          root = os.environ["RUNNER_TEMP"]
+          home = tempfile.mkdtemp(prefix="engsys-home-", dir=root)
+          temp = tempfile.mkdtemp(prefix="engsys-tmp-", dir=root)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"HOME={home}", file=env)
+              print(f"TMPDIR={temp}", file=env)
+          PYTHON
+      - *trusted
+      # Never setup-uv here: it runs a uv from the runner's tool cache, which an
+      # earlier job on a persistent listener could have left, before any check.
+      - name: Provide the pinned uv
+        run: |
+          python3 -I trusted/ci/install_tool.py uv --bin "$RUNNER_TEMP/engsys-uv"
+          echo "$RUNNER_TEMP/engsys-uv" >> "$GITHUB_PATH"
+      - name: Install the trusted tools from ci/checks/uv.lock
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/engsys-checks
+        run: uv sync --locked --project trusted/ci/checks
+      - name: Provide the pinned Gitleaks
+        if: ${{ env.CHECK == 'secret-scan' }}
+        run: python3 -I trusted/ci/install_tool.py gitleaks --bin "$RUNNER_TEMP/engsys-checks/bin"
+      - &fetch
+        name: Fetch the pull request as data
+        id: fetch
+        env:
+          REPOSITORY: ${{ github.repository }}
+          PULL: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: >-
+          python3 -I trusted/ci/fetch_subject.py --repository "$REPOSITORY" --pull "$PULL"
+          --head "$HEAD" --base-branch "$BASE_BRANCH"
+          --git-dir "$RUNNER_TEMP/subject.git" --destination "$RUNNER_TEMP/subject"
+          >> "$GITHUB_OUTPUT"
+      - name: List new suppressions for the reviewer
+        if: ${{ env.CHECK == 'lint' }}
+        env:
+          BASE: ${{ steps.fetch.outputs.merge-base }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          python3 -I trusted/ci/suppressions.py --git-dir "$RUNNER_TEMP/subject.git"
+          --base "$BASE" --head "$HEAD" --report "$RUNNER_TEMP/suppressions.json"
+          | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Run the check
+        env:
+          BASE: ${{ steps.fetch.outputs.merge-base }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -- --trusted trusted --tools "$RUNNER_TEMP/engsys-checks/bin" --subject "$RUNNER_TEMP/subject"
+          if [ "$CHECK" = secret-scan ]; then
+            set -- "$@" --git-dir "$RUNNER_TEMP/subject.git" --range "$BASE..$HEAD"
+          fi
+          python3 -I trusted/ci/data_lane.py "$CHECK" "$@"
+
+  format:
+    name: Format
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: format
+    steps: *check-steps
+
+  static-analysis:
+    name: Static analysis
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: static-analysis
+    steps: *check-steps
+
+  dependency-audit:
+    name: Dependency audit
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: dependency-audit
+    steps: *check-steps
+
+  secret-scan:
+    name: Secret scan
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: secret-scan
+    steps: *check-steps
+
+  thresholds:
+    name: Thresholds
+    needs: route
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - *trusted
+      - *fetch
+      - name: Read gates.toml at the merge base
+        env:
+          BASE: ${{ steps.fetch.outputs.merge-base }}
+        run: >-
+          python3 -I trusted/ci/thresholds.py --extract-base "$BASE"
+          --git-dir "$RUNNER_TEMP/subject.git" --output "$RUNNER_TEMP/base-gates.toml"
+      - name: Fail if a threshold is lowered without a maintainer's approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ENGSYS_PULL_NUMBER: ${{ github.event.pull_request.number }}
+          ENGSYS_THRESHOLD_APPROVERS: ${{ vars.ENGSYS_THRESHOLD_APPROVERS }}
+        run: >-
+          python3 -I trusted/ci/thresholds.py --trusted trusted/ci/gates.toml
+          --subject "$RUNNER_TEMP/subject/ci/gates.toml" --base "$RUNNER_TEMP/base-gates.toml"
+
+  gate:
+    name: Data-only gate
+    needs: [route, lint, format, static-analysis, dependency-audit, secret-scan, thresholds]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the gate script into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: ci/gate.py
+          sparse-checkout-cone-mode: false
+      - env:
+          ENGSYS_NEEDS: ${{ toJSON(needs) }}
+        run: python3 -I trusted/ci/gate.py --name "Data-only gate"

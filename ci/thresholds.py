@@ -1,7 +1,9 @@
 """Fail a pull request that lowers or removes a gate threshold, unless a maintainer approved it.
 
-It compares ``ci/gates.toml`` in the pull request with the default branch's copy. If a
-threshold is lower or missing, it passes only when a maintainer listed in
+It compares ``ci/gates.toml`` in the pull request with the default branch's copy. A
+threshold counts only if the pull request changed it from the merge base, so a branch that
+predates a raise on the default branch is not blocked. If a changed threshold is lower than
+the default branch's or missing, it passes only when a maintainer listed in
 ``ENGSYS_THRESHOLD_APPROVERS`` has approved the pull request's current head. A maintainer
 who approves after this check failed re-runs it to clear it.
 """
@@ -12,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 import urllib.request
@@ -23,6 +26,9 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", re.ASCII
 SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 API = "https://api.github.com"
 PAGE = 100
+GATES = "ci/gates.toml"
+MAX_GATES = 1024 * 1024
+TREE_ENTRY = re.compile(rb"100(644|755) blob ([0-9a-f]{40})\tci/gates\.toml\n?", re.ASCII)
 Fetch = Callable[[str, str], object]
 
 
@@ -53,11 +59,72 @@ def thresholds(path: Path) -> dict[str, int] | None:
     return values
 
 
-def lowered(trusted: dict[str, int], subject: dict[str, int] | None) -> list[str]:
-    """Return the names of thresholds the pull request lowers or removes."""
+def lowered(
+    trusted: dict[str, int],
+    subject: dict[str, int] | None,
+    base: dict[str, int] | None = None,
+    *,
+    compare_base: bool = False,
+) -> list[str]:
+    """Return the names of thresholds the pull request lowers or removes.
+
+    With ``compare_base``, a threshold whose value the pull request left as it was at the
+    merge base is not its change: merging keeps the default branch's value.
+    """
     if subject is None:
+        if compare_base and base is None:
+            return []
         return sorted(trusted)
-    return sorted(key for key, value in trusted.items() if subject.get(key, 0) < value)
+    names = [key for key, value in trusted.items() if subject.get(key, 0) < value]
+    if compare_base:
+        before = base or {}
+        names = [key for key in names if subject.get(key) != before.get(key)]
+    return sorted(names)
+
+
+def git_environment() -> dict[str, str]:
+    """An environment in which no system, global or inherited Git setting applies."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ATTR_NOSYSTEM": "1",
+    }
+
+
+def git_output(git_dir: Path, *args: str) -> bytes:
+    try:
+        result = subprocess.run(  # nosec B603 B607 - fixed git arguments, no shell
+            ("git", "--git-dir", str(git_dir), *args),
+            env=git_environment(),
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ThresholdError(f"git {args[0]} failed.") from error
+    return result.stdout
+
+
+def extract_base(git_dir: Path, commit: str, output: Path) -> bool:
+    """Write the merge base's gates.toml to ``output``; False if the base has none."""
+    if not SHA.fullmatch(commit):
+        raise ThresholdError("The merge base must be a full commit SHA.")
+    git_output(git_dir, "cat-file", "-e", f"{commit}^{{commit}}")
+    entry = git_output(git_dir, "ls-tree", "--full-tree", commit, "--", GATES)
+    if not entry:
+        return False
+    match = TREE_ENTRY.fullmatch(entry)
+    if match is None:
+        raise ThresholdError(f"{GATES} at the merge base is not a regular file.")
+    data = git_output(git_dir, "cat-file", "blob", match.group(2).decode("ascii"))
+    if len(data) > MAX_GATES:
+        raise ThresholdError(f"{GATES} at the merge base is larger than expected.")
+    descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+    return True
 
 
 def approvers(text: str) -> set[str]:
@@ -109,11 +176,13 @@ def check(
     subject: Path,
     environ: Mapping[str, str],
     fetch: Fetch | None = None,
+    base: Path | None = None,
 ) -> int:
     baseline = thresholds(trusted)
     if baseline is None:
         raise ThresholdError(f"The trusted {trusted.name} is missing.")
-    names = lowered(baseline, thresholds(subject))
+    before = None if base is None else thresholds(base)
+    names = lowered(baseline, thresholds(subject), before, compare_base=base is not None)
     if not names:
         print("Thresholds: none lowered.")
         return 0
@@ -138,11 +207,24 @@ def check(
 
 def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="thresholds")
-    parser.add_argument("--trusted", type=Path, required=True, help="default branch gates.toml")
-    parser.add_argument("--subject", type=Path, required=True, help="pull request gates.toml")
+    parser.add_argument("--trusted", type=Path, help="default branch gates.toml")
+    parser.add_argument("--subject", type=Path, help="pull request gates.toml")
+    parser.add_argument("--base", type=Path, help="merge base gates.toml, absent if it had none")
+    parser.add_argument("--extract-base", metavar="SHA", help="write the merge base's copy")
+    parser.add_argument("--git-dir", type=Path, help="the fetched pull request's Git directory")
+    parser.add_argument("--output", type=Path, help="where --extract-base writes the copy")
     args = parser.parse_args(argv)
     try:
-        return check(args.trusted, args.subject, os.environ if environ is None else environ)
+        if args.extract_base is not None:
+            if args.git_dir is None or args.output is None:
+                parser.error("--extract-base needs --git-dir and --output")
+            found = extract_base(args.git_dir, args.extract_base, args.output)
+            print(f"Merge base {GATES}: {'found' if found else 'none'}.")
+            return 0
+        if args.trusted is None or args.subject is None:
+            parser.error("--trusted and --subject are required")
+        environ = os.environ if environ is None else environ
+        return check(args.trusted, args.subject, environ, base=args.base)
     except (ThresholdError, OSError, ValueError) as error:
         print(f"Threshold check failed: {error}", file=sys.stderr)
         return 1

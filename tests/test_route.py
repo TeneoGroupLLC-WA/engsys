@@ -95,6 +95,75 @@ def test_pull_request_target_reads_data_on_the_host_pool() -> None:
     }
 
 
+@pytest.mark.parametrize("head", ["someone/example", "example-org/example2", "", None])
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+def test_an_outsiders_pull_request_runs_everything_github_hosted(
+    head: str | None, event: str
+) -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS=event, GITHUB_EVENT_NAME=event, ENGSYS_HEAD_REPOSITORY=head
+    )
+    outputs = route.route(values)
+    assert outputs["data-runner"] == HOSTED
+    assert outputs["pull-request-source"] == "fork"
+    assert outputs["shards-per-job"] == "2"
+    if event == "pull_request":
+        assert outputs["code-runner"] == HOSTED
+        assert outputs["privileged-runner"] == HOSTED
+    else:
+        assert "code-runner" not in outputs
+
+
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+def test_our_own_pull_request_uses_our_runners(event: str) -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS=event,
+        GITHUB_EVENT_NAME=event,
+        ENGSYS_HEAD_REPOSITORY="Example-Org/Example",
+    )
+    outputs = route.route(values)
+    assert outputs["data-runner"] == (VM if event == "pull_request" else HOST)
+    assert outputs["shards-per-job"] == "4"
+
+
+@pytest.mark.parametrize("visibility", ["private", "internal"])
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+def test_a_private_forks_pull_request_never_uses_our_runners(visibility: str, event: str) -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS=event,
+        GITHUB_EVENT_NAME=event,
+        ENGSYS_HEAD_REPOSITORY="someone/example",
+        ENGSYS_REPOSITORY_VISIBILITY=visibility,
+    )
+    outputs = route.route(values)
+    assert outputs["data-runner"] == HOSTED
+    if event == "pull_request":
+        assert outputs["code-runner"] == HOSTED
+    # Without a hosted label it refuses, rather than use the persistent host pool.
+    values["ENGSYS_HOSTED_LABEL"] = ""
+    assert failure(values) == "A fork's pull request needs ENGSYS_HOSTED_LABEL."
+
+
+@pytest.mark.parametrize("visibility", ["private", "internal"])
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+def test_a_private_repositorys_own_pull_request_needs_no_hosted_label(
+    visibility: str, event: str
+) -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS=event,
+        GITHUB_EVENT_NAME=event,
+        ENGSYS_REPOSITORY_VISIBILITY=visibility,
+        ENGSYS_HOSTED_LABEL=None,
+    )
+    assert route.route(values)["data-runner"] == HOST
+
+
+@pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
+def test_a_missing_head_repository_does_not_matter_off_pull_requests(event: str) -> None:
+    values = reviewed(GITHUB_EVENT_NAME=event, ENGSYS_HEAD_REPOSITORY="someone/example")
+    assert route.route(values)["code-runner"] == VM
+
+
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
 def test_public_default_branch_reads_on_the_host_and_executes_on_a_vm(event: str) -> None:
     outputs = route.route(reviewed(GITHUB_EVENT_NAME=event))
@@ -297,17 +366,6 @@ def test_longest_names_are_accepted() -> None:
         "macos-latest-xlarge",
         "ubuntu-2604",
         "windows-11",
-    ],
-)
-def test_hosted_label_must_be_a_pinned_image(label: str) -> None:
-    message = failure(settings(ENGSYS_HOSTED_LABEL=label))
-    assert message == "ENGSYS_HOSTED_LABEL must name a pinned GitHub-hosted image."
-
-
-@pytest.mark.parametrize(
-    "label",
-    [
-        "ubuntu-24.04",
         "ubuntu-24.04-arm",
         "windows-2025",
         "windows-11-arm",
@@ -316,6 +374,15 @@ def test_hosted_label_must_be_a_pinned_image(label: str) -> None:
         "macos-15-large",
         "macos-15-xlarge",
     ],
+)
+def test_hosted_label_must_be_a_pinned_image(label: str) -> None:
+    message = failure(settings(ENGSYS_HOSTED_LABEL=label))
+    assert message == "ENGSYS_HOSTED_LABEL must name a pinned x86-64 Ubuntu image."
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["ubuntu-24.04", "ubuntu-26.04"],
 )
 def test_pinned_hosted_images_are_accepted(label: str) -> None:
     outputs = route.route(settings(ENGSYS_FALLBACK="true", ENGSYS_HOSTED_LABEL=label))
