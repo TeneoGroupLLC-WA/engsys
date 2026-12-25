@@ -21,15 +21,15 @@ A pull request controls its own workflow file. A job in a `pull_request` workflo
 
 ## Human oversight
 
-Human attention is scarce, so people approve only what is high-risk. **The automated reviewer approves every pull request to the default branch.** A person is added on top of it for restricted paths and escalations, never instead of it. Otherwise a restricted change could merge with no system check.
+Human attention is scarce, so people approve only what is high-risk. The pipeline's own controls are mechanical: the gates, the threshold check, code owner review of restricted paths, and the release check. A repository can add an automated reviewer as a layer on top of the pipeline. engsys does not include one, and nothing in the pipeline depends on one. Without a reviewer, a person approves every pull request to the default branch. With one, the reviewer approves every pull request to the default branch, and a person is added on top of it for restricted paths and escalations, never instead of it. Otherwise a restricted change could merge with no review.
 
-| Change | Who approves |
-| --- | --- |
-| Pull request to the default branch that touches no restricted path | The automated reviewer |
-| Pull request to the default branch that touches a restricted path | The automated reviewer and a code owner |
-| Pull request that the automated reviewer escalates | The automated reviewer and a person |
-| Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes |
-| Deployment after that merge | Nobody: each host pulls the deployment branch and installs it |
+| Change | Who approves, without an automated reviewer | Who approves, with one |
+| --- | --- | --- |
+| Pull request to the default branch that touches no restricted path | A maintainer | The automated reviewer |
+| Pull request to the default branch that touches a restricted path | A code owner | The automated reviewer and a code owner |
+| Pull request that the automated reviewer escalates | Not applicable | The automated reviewer and a person |
+| Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes | The same |
+| Deployment after that merge | Nobody: each host pulls the deployment branch and installs it | The same |
 
 **Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards. A repository may name a planned break-glass case that its gates cannot pass by design, such as engsys's toolchain updates. That pull request stays minimal and explains the bypass before it merges.
 
@@ -43,13 +43,13 @@ Human attention is scarce, so people approve only what is high-risk. **The autom
 - gate settings, meaning thresholds and check configuration;
 - the code that computes gate results;
 - promotion and deployment code;
-- the automated reviewer's own rules.
+- the automated reviewer's own rules, if the repository has a reviewer.
 
 `CODEOWNERS` lists them, and the default branch requires code owner review, so the rule is mechanical, not the reviewer's judgement. Keep the list narrow: everything else still reaches a person at release.
 
 **The release approval must not depend on which files changed.** A deployment branch shares `CODEOWNERS` with the default branch, so code owner review alone would let a release that touches no restricted path through without a person. The deployment branch's ruleset therefore requires the maintainers as reviewers for every file. Prove it with a test promotion that touches no restricted path.
 
-**The automated reviewer** must meet these conditions:
+**An automated reviewer**, if a repository adds one, must meet these conditions:
 - It has its own identity, an App separate from the author's.
 - It approves through a required check, `reviewer approved`, that only its App posts. The default branch's ruleset requires that check with the App as its only accepted source. Approvals counted by number are not enough: GitHub counts any eligible approval, so one from a code owner alone would satisfy "an approval from the reviewer or a person". A workflow must never post the check, because a pull request can add a workflow job with the same name.
 - The check passes only when the reviewer has approved the current head and a person has approved any escalation of that head. It fails closed: a new push, or a missing or incomplete review, makes it fail until the reviewer reviews again.
