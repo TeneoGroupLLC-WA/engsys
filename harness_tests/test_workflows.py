@@ -145,7 +145,18 @@ def test_duplicate_guard_reads_triggers_past_blank_lines(tmp_path, monkeypatch):
 def test_coverage_reports_even_when_a_unit_test_fails():
     unit, coverage = job_text("ci.yml", "unit"), job_text("ci.yml", "coverage")
     assert "if: ${{ !cancelled() }}" in unit.split("id: upload", 1)[1].split("with:", 1)[0]
-    assert "if: ${{ !cancelled() && needs.route.result == 'success'" in coverage
+    assert "if: ${{ !cancelled() && needs.route.result == 'success' }}" in coverage
+    # Never skipped for a missing report: it fails instead.
+    assert "coverage-id != ''" not in coverage
+    assert "if: ${{ needs.unit.outputs.coverage-id == '' }}" in coverage
+    assert 'raise SystemExit("Unit tests produced no coverage report.")' in coverage
+
+
+def test_pr_coverage_reports_even_when_a_unit_test_fails():
+    unit, coverage = job_text("pr-quality.yml", "unit"), job_text("pr-quality.yml", "coverage")
+    upload = unit.split("id: coverage-upload", 1)[1].split("with:", 1)[0]
+    assert "if: ${{ !cancelled() }}" in upload
+    assert "if: ${{ !cancelled() }}" in coverage.split("steps:", 1)[0]
 
 
 def test_ci_runs_only_on_pull_requests_until_the_cutover():

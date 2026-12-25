@@ -214,12 +214,17 @@ jobs:
   coverage:
     name: Coverage
     needs: [route, unit]
-    if: ${{ !cancelled() && needs.route.result == 'success' && needs.unit.outputs.coverage-id != '' }}
+    # Runs whatever Unit tests concluded, so a coverage shortfall shows beside failing tests.
+    # Without a report it fails, never skips: GitHub counts a skipped required check as passed.
+    if: ${{ !cancelled() && needs.route.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
+      - name: Require the report from Unit tests
+        if: ${{ needs.unit.outputs.coverage-id == '' }}
+        run: python3 -c 'raise SystemExit("Unit tests produced no coverage report.")'
       - &subject-dir
         name: Check out the commit under test into subject/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

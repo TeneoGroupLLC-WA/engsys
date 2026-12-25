@@ -79,6 +79,31 @@ def coverage_counts(report: dict[str, object]) -> Score:
     return Score(count(totals, "covered_lines"), count(totals, "num_statements"))
 
 
+def uncovered_lines(report: dict[str, object]) -> dict[str, int]:
+    """Each measured file's count of statements no test ran, from a coverage.py report.
+
+    These only feed the job summary, so a report without them still counts: none are given.
+    """
+    try:
+        files = object_data(report.get("files"))
+        return {
+            name: count(object_data(object_data(data).get("summary")), "missing_lines")
+            for name, data in files.items()
+        }
+    except EvidenceError:
+        return {}
+
+
+def coverage_files(path: Path) -> dict[str, int]:
+    """The per-file uncovered counts in coverage evidence, or none if it has none."""
+    value = read_json(path).get("uncovered", {})
+    try:
+        found = object_data(value)
+        return {name: count(found, name) for name in found}
+    except EvidenceError:
+        return {}
+
+
 def coverage_result(path: Path, identity: Identity) -> Score:
     report = read_json(path)
     if report.get("schema") != "engsys-coverage/1" or report.get("identity") != asdict(identity):
