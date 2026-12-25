@@ -4,7 +4,7 @@ Add a dedicated review service after the initial CI rollout. It runs outside Git
 
 ## Maintainer review
 
-Review engsys changes using locally hosted GPT-family spotters and Claude Opus as the independent reviewer. Spotters provide leads. The reviewer checks the changed files and tests, verifies or dismisses the leads, and reports its own findings. Keep all model paths and credentials configurable. This maintainer workflow is available independently of the later review service for enrolled repositories.
+Review engsys changes with spotters and an independent reviewer. The spotters are locally hosted models. The reviewer comes from a different model family than the author. Codex, a GPT model, reviews changes that Claude wrote, and Claude reviews changes that Codex wrote. Spotters provide leads. The reviewer checks the changed files and tests, verifies or dismisses the leads, and reports its own findings. Keep all model paths and credentials configurable. This maintainer workflow is available independently of the later review service for enrolled repositories.
 
 ## Review contract
 
