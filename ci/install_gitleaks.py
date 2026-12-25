@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import io
 import os
+import platform
 import sys
 import tarfile
 import urllib.request
@@ -54,7 +55,22 @@ def binary(archive: bytes) -> bytes:
         return stream.read()
 
 
+def supported(system: str, machine: str) -> bool:
+    """The pinned archive is the Linux x86-64 build."""
+    return system == "Linux" and machine.lower() in {"x86_64", "amd64"}
+
+
+def host() -> tuple[str, str]:
+    return platform.system(), platform.machine()
+
+
 def install(directory: Path, fetch: Download = download) -> Path:
+    system, machine = host()
+    if not supported(system, machine):
+        raise InstallError(
+            f"The pinned Gitleaks build needs Linux on x86-64, not {system} on {machine}."
+            " Choose an x86-64 Linux image for ENGSYS_HOSTED_LABEL."
+        )
     target = directory / "gitleaks"
     if target.exists() or target.is_symlink():
         raise InstallError("Gitleaks is already installed in that directory.")

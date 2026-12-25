@@ -96,33 +96,54 @@ def test_pull_request_target_reads_data_on_the_host_pool() -> None:
 
 
 @pytest.mark.parametrize("head", ["someone/example", "example-org/example2", "", None])
-@pytest.mark.parametrize("visibility", ["public", "private", "internal"])
-def test_a_forks_data_checks_run_github_hosted(head: str | None, visibility: str) -> None:
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+def test_an_outsiders_pull_request_runs_everything_github_hosted(
+    head: str | None, event: str
+) -> None:
     values = settings(
-        ENGSYS_ALLOWED_EVENTS="pull_request_target",
-        GITHUB_EVENT_NAME="pull_request_target",
-        ENGSYS_HEAD_REPOSITORY=head,
-        ENGSYS_REPOSITORY_VISIBILITY=visibility,
+        ENGSYS_ALLOWED_EVENTS=event, GITHUB_EVENT_NAME=event, ENGSYS_HEAD_REPOSITORY=head
     )
     outputs = route.route(values)
     assert outputs["data-runner"] == HOSTED
     assert outputs["pull-request-source"] == "fork"
-    assert "code-runner" not in outputs
+    assert outputs["shards-per-job"] == "2"
+    if event == "pull_request":
+        assert outputs["code-runner"] == HOSTED
+        assert outputs["privileged-runner"] == HOSTED
+    else:
+        assert "code-runner" not in outputs
+
+
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+def test_our_own_pull_request_uses_our_runners(event: str) -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS=event,
+        GITHUB_EVENT_NAME=event,
+        ENGSYS_HEAD_REPOSITORY="Example-Org/Example",
+    )
+    outputs = route.route(values)
+    assert outputs["data-runner"] == (VM if event == "pull_request" else HOST)
+    assert outputs["shards-per-job"] == "4"
 
 
 @pytest.mark.parametrize("visibility", ["private", "internal"])
-def test_a_forks_data_checks_never_fall_back_to_the_host(visibility: str) -> None:
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+def test_a_private_forks_pull_request_stays_on_our_runners(visibility: str, event: str) -> None:
+    """Only people with access to a private repository can fork it."""
     values = settings(
-        ENGSYS_ALLOWED_EVENTS="pull_request_target",
-        GITHUB_EVENT_NAME="pull_request_target",
+        ENGSYS_ALLOWED_EVENTS=event,
+        GITHUB_EVENT_NAME=event,
         ENGSYS_HEAD_REPOSITORY="someone/example",
         ENGSYS_REPOSITORY_VISIBILITY=visibility,
         ENGSYS_HOSTED_LABEL=None,
     )
-    assert failure(values) == "A fork's data checks need ENGSYS_HOSTED_LABEL."
-    # A branch of the repository still reads on the host without a hosted label.
-    values["ENGSYS_HEAD_REPOSITORY"] = "Example-Org/Example"
     assert route.route(values)["data-runner"] == HOST
+
+
+@pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
+def test_a_missing_head_repository_does_not_matter_off_pull_requests(event: str) -> None:
+    values = reviewed(GITHUB_EVENT_NAME=event, ENGSYS_HEAD_REPOSITORY="someone/example")
+    assert route.route(values)["code-runner"] == VM
 
 
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])

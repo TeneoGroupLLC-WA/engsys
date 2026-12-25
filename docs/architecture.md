@@ -66,6 +66,14 @@ Push rulesets that restrict changes to workflow paths are not available for publ
 
 Private repositories' jobs stay on the persistent host listeners. A public repository may also keep its default-branch Linux jobs on a host listener when the VM overhead matters more than a separate kernel. Windows and macOS jobs stay on GitHub-hosted runners. See the [VM runner contract](vm-runners.md). [Just-in-time runners](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-an-organization) · [Ruleset availability](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)
 
+## Decision 7 · Run outsiders' pull requests on GitHub-hosted runners
+
+Every job of a pull request from a fork to a public repository runs on GitHub-hosted runners, data checks and code alike, on every pull request event. Our runners serve the repository's own branches, pushes to the default branch, and releases. Anyone can open pull requests to a public repository, so a flood of them could fill the host and VM pools and stall our own work. GitHub's capacity absorbs that instead. An outsider's pull request runs slower, and ours start at once.
+
+A pull request from a branch of the repository itself counts as ours, because pushing that branch needs write access. A pull request from any fork counts as an outsider's, even a writer's own fork, and so does one whose head repository is gone. A private repository can be forked only by people with access to it, so its forks' pull requests stay on our runners. The guard decides from GitHub's event data, which a pull request cannot change, and a fallback still sends everything to GitHub-hosted runners.
+
+This is a standing rule about capacity, not an interim security measure. Making host runners single-use (#115) does not bring outsiders' pull requests back onto our runners. Decided by the maintainer on 2026-12-25.
+
 ## Deployment preflight
 
 - Verify the dedicated mount, unit startup, service identity, filesystem and network access, and host capacity. Record inventory, measurements, and provisioning evidence in the private deployment workspace.

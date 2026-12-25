@@ -164,9 +164,17 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
     if owner == "Organization" and host is None and vm is None:
         raise RouteError("An organization repository needs the host pool or the VM pool.")
 
+    # An outsider's pull request on a public repository runs every job on GitHub-hosted
+    # runners, so a flood of pull requests cannot take the host or VM pools' capacity.
+    # A pull request from a branch of the repository needs write access, so it is ours.
+    outsider = (
+        visibility == "public"
+        and event in PULL_REQUEST_EVENTS
+        and pull_request_source(values) == "fork"
+    )
     outputs: dict[str, str] = {}
     if github is not None and (
-        owner == "User" or (visibility == "public" and (fallback or forced))
+        owner == "User" or (visibility == "public" and (fallback or forced or outsider))
     ):
         outputs["data-runner"] = github
         if event != "pull_request_target":
@@ -174,15 +182,7 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
             outputs["privileged-runner"] = github
         shards = hosted_shards
     elif event == "pull_request_target":
-        # Interim, until host runners are single-use: a job on the host pool can read the
-        # listener's registration. Only a branch of this repository, which needs write access,
-        # reads data there. A fork's data checks run on a GitHub-hosted runner.
-        if pull_request_source(values) == "same-repository":
-            outputs["data-runner"] = selector(host, HOST)
-        elif github is not None:
-            outputs["data-runner"] = github
-        else:
-            raise RouteError("A fork's data checks need ENGSYS_HOSTED_LABEL.")
+        outputs["data-runner"] = selector(host, HOST)
     elif visibility != "public":
         # Only trusted writers can open a pull request here, so code executes on the
         # host pool. Jobs that need root-like privileges still use a VM.

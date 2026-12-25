@@ -18,7 +18,17 @@ REQUIRED = {
     "CI gate": frozenset(
         {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"}
     ),
-    "Data-only gate": frozenset({"route", "checks", "thresholds"}),
+    "Data-only gate": frozenset(
+        {
+            "route",
+            "lint",
+            "format",
+            "static-analysis",
+            "dependency-audit",
+            "secret-scan",
+            "thresholds",
+        }
+    ),
 }
 
 

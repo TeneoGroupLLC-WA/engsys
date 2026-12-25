@@ -516,6 +516,187 @@ def test_suppressions_main_reads_the_git_diff(tmp_path, origin, capsys):
 HEAD = "c" * 40
 
 
+@pytest.fixture(autouse=True)
+def linux_x64(monkeypatch):
+    """The pinned Gitleaks build installs only on Linux x86-64, the data lane's runners."""
+    monkeypatch.setattr(install_gitleaks, "host", lambda: ("Linux", "x86_64"))
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "expected"),
+    [
+        ("Linux", "x86_64", True),
+        ("Linux", "AMD64", True),
+        ("Linux", "aarch64", False),
+        ("Linux", "arm64", False),
+        ("Darwin", "x86_64", False),
+        ("Windows", "AMD64", False),
+    ],
+)
+def test_gitleaks_installs_only_on_linux_x64(system, machine, expected):
+    assert install_gitleaks.supported(system, machine) is expected
+
+
+def test_gitleaks_refuses_another_platform_before_downloading(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(install_gitleaks, "host", lambda: ("Linux", "aarch64"))
+
+    def fetch(url):
+        raise AssertionError("downloaded on an unsupported platform")
+
+    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch) == 1
+    error = capsys.readouterr().err
+    assert "needs Linux on x86-64, not Linux on aarch64" in error
+    assert "ENGSYS_HOSTED_LABEL" in error
+    assert not (tmp_path / "bin").exists()
+
+
+def test_gitleaks_host_reads_the_platform(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(install_gitleaks.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(install_gitleaks.platform, "machine", lambda: "x86_64")
+    assert install_gitleaks.host() == ("Linux", "x86_64")
+
+
+def git_repo(path: Path, files: dict[str, bytes | None]) -> tuple[Path, str]:
+    """A bare repository with one commit holding ``files``; returns it and the commit."""
+    work = path / "work"
+    env = thresholds.git_environment() | {
+        "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.invalid",
+        "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.invalid",
+    }
+    subprocess.run(["git", "init", "-q", str(work)], env=env, check=True)
+    for name, data in files.items():
+        target = work / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if data is None:
+            target.mkdir()
+            (target / "x").write_text("x")
+        else:
+            target.write_bytes(data)
+    subprocess.run(["git", "-C", str(work), "add", "-A"], env=env, check=True)
+    subprocess.run(
+        ["git", "-C", str(work), "commit", "-q", "--allow-empty", "-m", "c"], env=env, check=True
+    )
+    commit = subprocess.run(
+        ["git", "-C", str(work), "rev-parse", "HEAD"], env=env, check=True, capture_output=True
+    ).stdout.decode().strip()
+    return work / ".git", commit
+
+
+def test_extract_base_writes_the_merge_bases_gates(tmp_path):
+    body = b"[thresholds]\ncoverage = 90\n"
+    git_dir, commit = git_repo(tmp_path, {"ci/gates.toml": body, "other.toml": b"x"})
+    output = tmp_path / "base.toml"
+    assert thresholds.extract_base(git_dir, commit, output)
+    assert output.read_bytes() == body
+    assert output.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(FileExistsError):
+        thresholds.extract_base(git_dir, commit, output)
+
+
+def test_extract_base_reports_a_base_without_gates(tmp_path):
+    git_dir, commit = git_repo(tmp_path, {"README.md": b"x"})
+    output = tmp_path / "base.toml"
+    assert not thresholds.extract_base(git_dir, commit, output)
+    assert not output.exists()
+    argv = ["--extract-base", commit, "--git-dir", str(git_dir), "--output", str(output)]
+    assert thresholds.main(argv, {}) == 0
+    assert not output.exists()
+
+
+def test_extract_base_refuses_a_directory_or_a_bad_commit(tmp_path, capsys):
+    git_dir, commit = git_repo(tmp_path, {"ci/gates.toml": None})
+    with pytest.raises(thresholds.ThresholdError, match="not a regular file"):
+        thresholds.extract_base(git_dir, commit, tmp_path / "o")
+    with pytest.raises(thresholds.ThresholdError, match="full commit SHA"):
+        thresholds.extract_base(git_dir, "main", tmp_path / "o")
+    with pytest.raises(thresholds.ThresholdError, match="git cat-file failed"):
+        thresholds.extract_base(git_dir, "d" * 40, tmp_path / "o")
+    argv = ["--extract-base", "d" * 40, "--git-dir", str(git_dir), "--output", str(tmp_path / "o")]
+    assert thresholds.main(argv, {}) == 1
+    assert "Threshold check failed: git cat-file failed." in capsys.readouterr().err
+
+
+def test_extract_base_refuses_a_large_file(tmp_path, monkeypatch):
+    git_dir, commit = git_repo(tmp_path, {"ci/gates.toml": b"x" * 11})
+    monkeypatch.setattr(thresholds, "MAX_GATES", 10)
+    with pytest.raises(thresholds.ThresholdError, match="larger than expected"):
+        thresholds.extract_base(git_dir, commit, tmp_path / "o")
+    monkeypatch.setattr(thresholds, "MAX_GATES", 11)
+    assert thresholds.extract_base(git_dir, commit, tmp_path / "o")
+
+
+def test_threshold_git_environment_drops_inherited_settings(monkeypatch):
+    monkeypatch.setenv("GIT_DIR", "/elsewhere")
+    monkeypatch.setenv("PATH", "/custom/bin")
+    env = thresholds.git_environment()
+    assert "GIT_DIR" not in env and env["PATH"] == "/custom/bin"
+    assert env["GIT_CONFIG_GLOBAL"] == os.devnull and env["HOME"] == os.devnull
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_ATTR_NOSYSTEM"] == "1"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    monkeypatch.delenv("PATH")
+    assert thresholds.git_environment()["PATH"] == "/usr/bin:/bin"
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--extract-base", "a" * 40], "--extract-base needs --git-dir and --output"),
+        (["--extract-base", "a" * 40, "--git-dir", "g"], "--extract-base needs --git-dir"),
+        (["--trusted", "t"], "--trusted and --subject are required"),
+        ([], "--trusted and --subject are required"),
+    ],
+)
+def test_threshold_main_needs_its_arguments(args, message, capsys):
+    with pytest.raises(SystemExit) as caught:
+        thresholds.main(args, {})
+    assert caught.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_lowered_counts_only_what_the_pull_request_changed():
+    trusted = {"coverage": 95, "mutation": 85}
+    stale = {"coverage": 90, "mutation": 85}
+
+    def changed(subject, base=stale):
+        return thresholds.lowered(trusted, subject, base, compare_base=True)
+
+    # main raised coverage after the branch point; the branch left it alone.
+    assert thresholds.lowered(trusted, stale) == ["coverage"]
+    assert changed(stale) == []
+    # The branch lowered mutation itself.
+    assert changed({"coverage": 90, "mutation": 80}) == ["mutation"]
+    # A key the base lacked and the branch also lacks was not removed by the branch.
+    assert changed({"mutation": 85}, {"mutation": 85}) == []
+    # A key the branch removed is lowered.
+    assert changed({"coverage": 95}, trusted) == ["mutation"]
+    # A branch that changed a value, but not below main's, lowers nothing.
+    assert changed({"coverage": 99, "mutation": 85}) == []
+    # A branch that changed coverage to a value still below main's lowers it.
+    assert changed({"coverage": 92, "mutation": 85}) == ["coverage"]
+
+
+def test_lowered_with_no_file_on_either_side():
+    trusted = {"coverage": 95}
+    assert thresholds.lowered(trusted, None, None, compare_base=True) == []
+    assert thresholds.lowered(trusted, None, {"coverage": 90}, compare_base=True) == ["coverage"]
+    assert thresholds.lowered(trusted, None, None) == ["coverage"]
+    assert thresholds.lowered(trusted, None) == ["coverage"]
+
+
+def test_check_reads_the_base_file(tmp_path, capsys):
+    trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 95\n")
+    stale = gates_file(tmp_path / "s.toml", "[thresholds]\ncoverage = 90\n")
+    assert thresholds.check(trusted, stale, {}, base=stale) == 0
+    assert "none lowered" in capsys.readouterr().out
+    argv = ["--trusted", str(trusted), "--subject", str(stale), "--base", str(stale)]
+    assert thresholds.main(argv, {}) == 0
+    # A missing base file means the base had none, so the branch's copy is its own change.
+    argv[-1] = str(tmp_path / "absent.toml")
+    assert thresholds.main(argv, {}) == 1
+    assert "Thresholds lowered or removed: coverage." in capsys.readouterr().out
+
+
 def gates_file(path: Path, body: str) -> Path:
     path.write_text(body)
     return path
@@ -961,7 +1142,15 @@ def test_gate_requires_its_mandatory_jobs(name, jobs, capsys):
 def test_gate_names_both_gates():
     assert gate.REQUIRED == {
         "CI gate": {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"},
-        "Data-only gate": {"route", "checks", "thresholds"},
+        "Data-only gate": {
+            "route",
+            "lint",
+            "format",
+            "static-analysis",
+            "dependency-audit",
+            "secret-scan",
+            "thresholds",
+        },
     }
 
 
