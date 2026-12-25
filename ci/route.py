@@ -174,7 +174,15 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
             outputs["privileged-runner"] = github
         shards = hosted_shards
     elif event == "pull_request_target":
-        outputs["data-runner"] = selector(host, HOST)
+        # Interim, until host runners are single-use: a job on the host pool can read the
+        # listener's registration. Only a branch of this repository, which needs write access,
+        # reads data there. A fork's data checks run on a GitHub-hosted runner.
+        if pull_request_source(values) == "same-repository":
+            outputs["data-runner"] = selector(host, HOST)
+        elif github is not None:
+            outputs["data-runner"] = github
+        else:
+            raise RouteError("A fork's data checks need ENGSYS_HOSTED_LABEL.")
     elif visibility != "public":
         # Only trusted writers can open a pull request here, so code executes on the
         # host pool. Jobs that need root-like privileges still use a VM.

@@ -48,7 +48,7 @@ The weekly `schedule` run rescans dependencies and secrets against the latest ad
    The engsys checks run from `trusted/ci/data_lane.py`, with the tools' directory, the trusted tree, and `subject/` as arguments. A step in `Lint`, `trusted/ci/suppressions.py`, lists each inline suppression the pull request adds, such as `# noqa` and `# nosec`, by file, line, and kind, never the line's text. The list is for the automated reviewer, which escalates any it cannot justify.
 4. **Inert files.** A script from `trusted/` fetches the pull request's head commit into a fresh repository, with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`. It lists the tree with `git ls-tree -r -l` and fails if any entry has mode `120000`, a symbolic link, or `160000`, a submodule, or if the files' total size exceeds its limit, before it reads any file. It then writes the regular files into `subject/` from Git objects, without filters, text conversion, or LFS, and checks `subject/` for links again; on any failure it removes `subject/`. The fetch itself is bounded only by the job's timeout and the runner's disk, as for any checkout. `Secret scan` scans the files, then the commits from the merge base to the head in the same repository, including each merge's changes, so a secret added and removed within the pull request is still found. It runs both scans and fails if either finds anything.
 5. **Authority.** The workflow sets `permissions: {}`. Jobs that fetch grant themselves `contents: read`. No job has a secret or an environment.
-6. **Runner state.** Job processes cannot read the listener's registration or credentials. Today's host runner installation still lets them, so `data-checks.yml` lands only after step 3 below closes that. Each job gets a fresh home and temporary directory, and the runner's tool cache is off.
+6. **Runner state.** Job processes cannot read the listener's registration or credentials. Today's host runner installation still lets them, so until step 3 below closes that, the host pool reads only pull requests from a branch of engsys itself, as the [interim exception](#exceptions) describes. Each job gets a fresh home and temporary directory, and the runner's tool cache is off.
 7. **Gate.** `Data-only gate` runs `trusted/ci/gate.py`, which requires `success` from every job the gate needs: the routing job, the five lane jobs, and `Thresholds`. It is required on `main`. `Thresholds`, a GitHub-hosted job, compares the pull request's `ci/gates.toml` with `main`'s and fails if a threshold is lowered or removed, unless a maintainer listed in `ENGSYS_THRESHOLD_APPROVERS` has approved the current head. A maintainer who approves after it failed re-runs it. It also fails, with no approval able to clear it, if `main`'s file is missing or either file holds a value that is not a whole percentage from 1 to 100.
 8. **Policy.** An Actions policy on the repository targets `.github/workflows/data-checks.yml` only and allows `pull_request_target`.
 
@@ -134,7 +134,9 @@ engsys promotes `main` to `prod` and deploys by pull, as the [deployment contrac
 
 ## Exceptions
 
-None. Every host component, the host runner listeners included, is deployed by pull.
+Every host component, the host runner listeners included, is deployed by pull.
+
+**Interim: forks' data checks run on GitHub-hosted runners.** Accepted by the maintainer on 2026-12-25, until host runners are single-use (#115). A job on the host pool can still read its listener's registration. A pull request whose files exploited a data-lane tool could then take the runner's identity and report forged results for later jobs. So `ci/route.py` sends `data-checks.yml` to the host pool only when the pull request comes from a branch of engsys itself, which needs write access. A pull request from a fork, or one whose head repository is gone, runs its data checks on `ENGSYS_HOSTED_LABEL`. A repository without that label refuses a fork's data checks rather than run them on the host pool. When #115 lands, this exception and its routing rule are removed.
 
 ## Changes from today
 
@@ -142,11 +144,11 @@ Today, pull requests run unit tests, coverage, and mutation on GitHub-hosted run
 
 1. *Done:* merge the multi-organization VM pool (#38) and drop the `Promotion source` workflow (#37).
 2. Set up the organization: install the VM registrar App, create the VM pool's runner group, enroll engsys in the VM pool, and set the new Actions variables.
-3. Make the host runner's registration and credentials unreadable by job processes, and prove it with a test job.
+3. Make the host runner's registration and credentials unusable by job processes, and prove it with a test job. Planned as single-use host runners (#115), after step 11. Until then the [interim exception](#exceptions) applies.
 4. *Done:* add `ci/route.py` with its tests (#40).
 5. Move the trusted tools to `ci/checks/uv.lock` and the gate settings to `ci/gates.toml`. Add the threshold check, the data-only lane's scripts, the gate script, and the planner and score commands. The existing workflows check this change, because the new ones need these commands on `main` first.
 6. Add `ci.yml` beside `pr-quality.yml` and `pilot-ci.yml`, on `pull_request` only, with code-lane jobs on the VM pool and the planner and score checker from `trusted/`. Add `canary.yml`. `pilot-ci.yml` still owns `push` to `main`, so no commit carries two checks with one name.
-7. After step 3, add `data-checks.yml` and the Actions policy, and add `data-checks.yml` at `refs/heads/main` to the host pool's runner group if that group restricts workflows. Test it with a pull request from a fork, including a symbolic link, a submodule, a hostile `.gitattributes`, and a non-registry lockfile entry.
+7. Add `data-checks.yml` and the Actions policy, under the [interim exception](#exceptions) until step 3 is done, and add `data-checks.yml` at `refs/heads/main` to the host pool's runner group if that group restricts workflows. Test it with a pull request from a fork, including a symbolic link, a submodule, a hostile `.gitattributes`, and a non-registry lockfile entry.
 8. Prepare the promotion App's change to check `ci.yml`'s `push` run, and deploy it in step 11's change window: until then only `pilot-ci.yml` runs on `push`, so a verifier that expects `ci.yml` could verify no candidate. In the same pull request, update the [deployment contract](deployment.md), the [VM runner contract](vm-runners.md), the [technical design](technical-design.md), and the [architecture](architecture.md).
 9. Add the automated reviewer, meeting the [guidance's conditions](ci-cd.md#human-oversight), and its App-posted `reviewer approved` check. Test the check before relying on it:
    - it fails on a new push;

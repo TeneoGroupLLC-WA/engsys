@@ -95,6 +95,36 @@ def test_pull_request_target_reads_data_on_the_host_pool() -> None:
     }
 
 
+@pytest.mark.parametrize("head", ["someone/example", "example-org/example2", "", None])
+@pytest.mark.parametrize("visibility", ["public", "private", "internal"])
+def test_a_forks_data_checks_run_github_hosted(head: str | None, visibility: str) -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS="pull_request_target",
+        GITHUB_EVENT_NAME="pull_request_target",
+        ENGSYS_HEAD_REPOSITORY=head,
+        ENGSYS_REPOSITORY_VISIBILITY=visibility,
+    )
+    outputs = route.route(values)
+    assert outputs["data-runner"] == HOSTED
+    assert outputs["pull-request-source"] == "fork"
+    assert "code-runner" not in outputs
+
+
+@pytest.mark.parametrize("visibility", ["private", "internal"])
+def test_a_forks_data_checks_never_fall_back_to_the_host(visibility: str) -> None:
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS="pull_request_target",
+        GITHUB_EVENT_NAME="pull_request_target",
+        ENGSYS_HEAD_REPOSITORY="someone/example",
+        ENGSYS_REPOSITORY_VISIBILITY=visibility,
+        ENGSYS_HOSTED_LABEL=None,
+    )
+    assert failure(values) == "A fork's data checks need ENGSYS_HOSTED_LABEL."
+    # A branch of the repository still reads on the host without a hosted label.
+    values["ENGSYS_HEAD_REPOSITORY"] = "Example-Org/Example"
+    assert route.route(values)["data-runner"] == HOST
+
+
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
 def test_public_default_branch_reads_on_the_host_and_executes_on_a_vm(event: str) -> None:
     outputs = route.route(reviewed(GITHUB_EVENT_NAME=event))
