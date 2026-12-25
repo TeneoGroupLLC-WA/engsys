@@ -92,20 +92,30 @@ def test_no_job_reads_a_secret():
     assert SECRETS.search("x: ${{ secrets['A'] }}") and SECRETS.search("${{ secrets.A }}")
 
 
-def test_each_check_gets_a_fresh_tool_cache_and_checks_its_uv():
+def test_each_check_installs_the_pinned_uv_never_setup_uv():
+    """setup-uv runs a uv from the runner's tool cache, which a persistent listener keeps."""
+    text = (WORKFLOWS / "data-checks.yml").read_text()
+    assert "astral-sh/setup-uv@" not in text
     steps = workflow()["jobs"]["lint"]["steps"]
-    fresh = steps[0]["run"]
-    assert 'print(f"RUNNER_TOOL_CACHE={tools}", file=env)' in fresh
-    names = [step.get("name", step.get("uses", "")) for step in steps]
-    setup = next(i for i, name in enumerate(names) if name.startswith("astral-sh/setup-uv@"))
-    assert names[setup + 1] == "Fail unless uv came from this job's tool cache"
-    assert '"$RUNNER_TOOL_CACHE"/*) ;;' in steps[setup + 1]["run"]
+    names = [step.get("name", "") for step in steps]
+    install = steps[names.index("Provide the pinned uv")]["run"]
+    assert 'python3 -I trusted/ci/install_tool.py uv --bin "$RUNNER_TEMP/engsys-uv"' in install
+    assert 'echo "$RUNNER_TEMP/engsys-uv" >> "$GITHUB_PATH"' in install
+    assert names.index("Provide the pinned uv") < names.index(
+        "Install the trusted tools from ci/checks/uv.lock"
+    )
+
+
+def test_ci_data_job_installs_the_pinned_uv():
+    data = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]["data"]["steps"]
+    assert not any(step.get("uses", "").startswith("astral-sh/setup-uv@") for step in data)
+    assert any(step.get("name") == "Provide the pinned uv" for step in data)
 
 
 def test_thresholds_compare_with_the_merge_base():
     steps = workflow()["jobs"]["thresholds"]["steps"]
     extract, check = steps[-2]["run"], steps[-1]["run"]
-    assert "--extract-base \"$BASE\"" in extract
+    assert '--extract-base "$BASE"' in extract
     assert steps[-2]["env"]["BASE"] == "${{ steps.fetch.outputs.merge-base }}"
     assert '--base "$RUNNER_TEMP/base-gates.toml"' in check
 

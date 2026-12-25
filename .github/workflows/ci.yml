@@ -123,11 +123,12 @@ jobs:
           path: trusted
           persist-credentials: false
           fetch-depth: ${{ matrix.check == 'secret-scan' && '0' || '1' }}
-      - &setup-uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.17"
-          enable-cache: false
+      # Never setup-uv on the host pool: it runs a uv from the runner's tool cache,
+      # which an earlier job on a persistent listener could have left, before any check.
+      - name: Provide the pinned uv
+        run: |
+          python3 -I trusted/ci/install_tool.py uv --bin "$RUNNER_TEMP/engsys-uv"
+          echo "$RUNNER_TEMP/engsys-uv" >> "$GITHUB_PATH"
       - name: Install the trusted tools from ci/checks/uv.lock
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/engsys-checks
@@ -135,7 +136,7 @@ jobs:
         run: uv sync --locked --project trusted/ci/checks
       - name: Provide the pinned Gitleaks
         if: ${{ matrix.check == 'secret-scan' }}
-        run: python3 -I trusted/ci/install_gitleaks.py --bin "$RUNNER_TEMP/engsys-checks/bin"
+        run: python3 -I trusted/ci/install_tool.py gitleaks --bin "$RUNNER_TEMP/engsys-checks/bin"
       - name: Write the commit's files as data
         env:
           HEAD: ${{ github.sha }}
@@ -173,7 +174,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - *setup-uv
+      - &setup-uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
       - &dependencies
         run: uv sync --locked --dev
       # CHECK is a command and its arguments, such as "config --example", so it splits.

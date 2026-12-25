@@ -19,11 +19,9 @@ from collections.abc import Mapping
 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", re.ASCII)
 GROUP = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", re.ASCII)
-# A pinned GitHub-hosted image, never a floating or self-hosted label.
-HOSTED = re.compile(
-    r"ubuntu-[0-9]{2}\.[0-9]{2}(-arm)?|windows-([0-9]{4}|11-arm)|macos-[0-9]{2}(-intel|-large|-xlarge)?",
-    re.ASCII,
-)
+# A pinned x86-64 Ubuntu image, never a floating or self-hosted label. It stands in for
+# the host and VM pools, which are Linux on x86-64, so their pinned tools run on it.
+HOSTED = re.compile(r"ubuntu-[0-9]{2}\.[0-9]{2}", re.ASCII)
 BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./+-]{0,254}", re.ASCII)
 EVENT = re.compile(r"[a-z_]+", re.ASCII)
 COUNT = re.compile(r"[1-9][0-9]{0,17}", re.ASCII)
@@ -84,7 +82,7 @@ def hosted(values: Mapping[str, str], *, required: bool) -> str | None:
     if not label and not required:
         return None
     if not HOSTED.fullmatch(label):
-        raise RouteError("ENGSYS_HOSTED_LABEL must name a pinned GitHub-hosted image.")
+        raise RouteError("ENGSYS_HOSTED_LABEL must name a pinned x86-64 Ubuntu image.")
     return json.dumps(label)
 
 
@@ -164,17 +162,17 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
     if owner == "Organization" and host is None and vm is None:
         raise RouteError("An organization repository needs the host pool or the VM pool.")
 
-    # An outsider's pull request on a public repository runs every job on GitHub-hosted
-    # runners, so a flood of pull requests cannot take the host or VM pools' capacity.
-    # A pull request from a branch of the repository needs write access, so it is ours.
-    outsider = (
-        visibility == "public"
-        and event in PULL_REQUEST_EVENTS
-        and pull_request_source(values) == "fork"
-    )
+    # An outsider's pull request runs every job on GitHub-hosted runners, so a flood of
+    # pull requests cannot take the host or VM pools' capacity. A pull request from a
+    # branch of the repository needs write access, so it is ours.
+    outsider = event in PULL_REQUEST_EVENTS and pull_request_source(values) == "fork"
+    if outsider and github is None:
+        # A private repository's persistent listeners must never run a fork's jobs, and
+        # fork workflows should be off there. Refuse rather than use the host pool.
+        raise RouteError("A fork's pull request needs ENGSYS_HOSTED_LABEL.")
     outputs: dict[str, str] = {}
     if github is not None and (
-        owner == "User" or (visibility == "public" and (fallback or forced or outsider))
+        owner == "User" or outsider or (visibility == "public" and (fallback or forced))
     ):
         outputs["data-runner"] = github
         if event != "pull_request_target":

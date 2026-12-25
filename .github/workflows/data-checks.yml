@@ -76,7 +76,7 @@ jobs:
       CHECK: lint
     # The five checks are separate jobs, not a matrix, so the gate sees each result.
     steps: &check-steps
-      - name: Create a fresh home, temporary directory and tool cache
+      - name: Create a fresh home and temporary directory
         run: |
           python3 -I - <<'PYTHON'
           import os
@@ -85,32 +85,24 @@ jobs:
           root = os.environ["RUNNER_TEMP"]
           home = tempfile.mkdtemp(prefix="engsys-home-", dir=root)
           temp = tempfile.mkdtemp(prefix="engsys-tmp-", dir=root)
-          tools = tempfile.mkdtemp(prefix="engsys-tools-", dir=root)
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               print(f"HOME={home}", file=env)
               print(f"TMPDIR={temp}", file=env)
-              # setup-uv reuses a cached uv without checking it again, so a
-              # persistent listener must never offer it one an earlier job left.
-              print(f"RUNNER_TOOL_CACHE={tools}", file=env)
           PYTHON
       - *trusted
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.17"
-          enable-cache: false
-      - name: Fail unless uv came from this job's tool cache
+      # Never setup-uv here: it runs a uv from the runner's tool cache, which an
+      # earlier job on a persistent listener could have left, before any check.
+      - name: Provide the pinned uv
         run: |
-          case "$(command -v uv)" in
-            "$RUNNER_TOOL_CACHE"/*) ;;
-            *) echo "uv did not come from this job's tool cache." >&2; exit 1 ;;
-          esac
+          python3 -I trusted/ci/install_tool.py uv --bin "$RUNNER_TEMP/engsys-uv"
+          echo "$RUNNER_TEMP/engsys-uv" >> "$GITHUB_PATH"
       - name: Install the trusted tools from ci/checks/uv.lock
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/engsys-checks
         run: uv sync --locked --project trusted/ci/checks
       - name: Provide the pinned Gitleaks
         if: ${{ env.CHECK == 'secret-scan' }}
-        run: python3 -I trusted/ci/install_gitleaks.py --bin "$RUNNER_TEMP/engsys-checks/bin"
+        run: python3 -I trusted/ci/install_tool.py gitleaks --bin "$RUNNER_TEMP/engsys-checks/bin"
       - &fetch
         name: Fetch the pull request as data
         id: fetch

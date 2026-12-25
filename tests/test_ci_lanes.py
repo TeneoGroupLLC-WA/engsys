@@ -13,7 +13,7 @@ from ci import (
     data_lane,
     fetch_subject,
     gate,
-    install_gitleaks,
+    install_tool,
     lock_audit,
     suppressions,
     thresholds,
@@ -519,7 +519,7 @@ HEAD = "c" * 40
 @pytest.fixture(autouse=True)
 def linux_x64(monkeypatch):
     """The pinned Gitleaks build installs only on Linux x86-64, the data lane's runners."""
-    monkeypatch.setattr(install_gitleaks, "host", lambda: ("Linux", "x86_64"))
+    monkeypatch.setattr(install_tool, "host", lambda: ("Linux", "x86_64"))
 
 
 @pytest.mark.parametrize(
@@ -534,35 +534,37 @@ def linux_x64(monkeypatch):
     ],
 )
 def test_gitleaks_installs_only_on_linux_x64(system, machine, expected):
-    assert install_gitleaks.supported(system, machine) is expected
+    assert install_tool.supported(system, machine) is expected
 
 
 def test_gitleaks_refuses_another_platform_before_downloading(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(install_gitleaks, "host", lambda: ("Linux", "aarch64"))
+    monkeypatch.setattr(install_tool, "host", lambda: ("Linux", "aarch64"))
 
     def fetch(url):
         raise AssertionError("downloaded on an unsupported platform")
 
-    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch) == 1
+    assert install_tool.main(["gitleaks", "--bin", str(tmp_path / "bin")], fetch) == 1
     error = capsys.readouterr().err
-    assert "needs Linux on x86-64, not Linux on aarch64" in error
+    assert "gitleaks build needs Linux on x86-64, not Linux on aarch64" in error
     assert "ENGSYS_HOSTED_LABEL" in error
     assert not (tmp_path / "bin").exists()
 
 
 def test_gitleaks_host_reads_the_platform(monkeypatch):
     monkeypatch.undo()
-    monkeypatch.setattr(install_gitleaks.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(install_gitleaks.platform, "machine", lambda: "x86_64")
-    assert install_gitleaks.host() == ("Linux", "x86_64")
+    monkeypatch.setattr(install_tool.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(install_tool.platform, "machine", lambda: "x86_64")
+    assert install_tool.host() == ("Linux", "x86_64")
 
 
 def git_repo(path: Path, files: dict[str, bytes | None]) -> tuple[Path, str]:
     """A bare repository with one commit holding ``files``; returns it and the commit."""
     work = path / "work"
     env = thresholds.git_environment() | {
-        "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.invalid",
-        "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.invalid",
+        "GIT_AUTHOR_NAME": "A",
+        "GIT_AUTHOR_EMAIL": "a@example.invalid",
+        "GIT_COMMITTER_NAME": "A",
+        "GIT_COMMITTER_EMAIL": "a@example.invalid",
     }
     subprocess.run(["git", "init", "-q", str(work)], env=env, check=True)
     for name, data in files.items():
@@ -577,9 +579,13 @@ def git_repo(path: Path, files: dict[str, bytes | None]) -> tuple[Path, str]:
     subprocess.run(
         ["git", "-C", str(work), "commit", "-q", "--allow-empty", "-m", "c"], env=env, check=True
     )
-    commit = subprocess.run(
-        ["git", "-C", str(work), "rev-parse", "HEAD"], env=env, check=True, capture_output=True
-    ).stdout.decode().strip()
+    commit = (
+        subprocess.run(
+            ["git", "-C", str(work), "rev-parse", "HEAD"], env=env, check=True, capture_output=True
+        )
+        .stdout.decode()
+        .strip()
+    )
     return work / ".git", commit
 
 
@@ -1182,7 +1188,7 @@ def test_gate_reads_the_environment(monkeypatch, capsys, test_gate):
     assert capsys.readouterr().out == "G: PASS\n"
 
 
-# install_gitleaks
+# install_tool
 
 
 def archive(members: dict[str, bytes], kind: bytes = tarfile.REGTYPE) -> bytes:
@@ -1201,13 +1207,13 @@ def pinned(monkeypatch):
     """Pin a fixture archive's digest in place of the real release's."""
 
     def pin(data: bytes) -> bytes:
-        monkeypatch.setattr(install_gitleaks, "SHA256", hashlib.sha256(data).hexdigest())
+        monkeypatch.setattr(install_tool, "SHA256", hashlib.sha256(data).hexdigest())
         return data
 
     return pin
 
 
-def test_install_gitleaks_writes_only_the_verified_binary(tmp_path, pinned, capsys):
+def test_install_tool_writes_only_the_verified_binary(tmp_path, pinned, capsys):
     data = pinned(archive({"README.md": b"docs", "gitleaks": b"\x7fELF binary"}))
     urls = []
 
@@ -1215,7 +1221,7 @@ def test_install_gitleaks_writes_only_the_verified_binary(tmp_path, pinned, caps
         urls.append(url)
         return data
 
-    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch) == 0
+    assert install_tool.main(["gitleaks", "--bin", str(tmp_path / "bin")], fetch) == 0
     target = tmp_path / "bin" / "gitleaks"
     assert target.read_bytes() == b"\x7fELF binary"
     assert os.access(target, os.X_OK)
@@ -1224,37 +1230,37 @@ def test_install_gitleaks_writes_only_the_verified_binary(tmp_path, pinned, caps
         "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/"
         "gitleaks_8.30.1_linux_x64.tar.gz"
     ]
-    assert "Installed Gitleaks 8.30.1" in capsys.readouterr().err
-    assert install_gitleaks.main(["--bin", str(tmp_path / "bin")], fetch) == 1
+    assert "Installed gitleaks 8.30.1" in capsys.readouterr().err
+    assert install_tool.main(["gitleaks", "--bin", str(tmp_path / "bin")], fetch) == 1
     assert "already installed" in capsys.readouterr().err
 
 
-def test_install_gitleaks_refuses_a_wrong_archive(tmp_path, pinned, capsys, monkeypatch):
+def test_install_tool_refuses_a_wrong_archive(tmp_path, pinned, capsys, monkeypatch):
     good = pinned(archive({"gitleaks": b"x"}))
     for data, message in (
         (good + b"tampered", "does not match"),
-        (b"x" * (install_gitleaks.MAX_ARCHIVE + 1), "larger than expected"),
+        (b"x" * (install_tool.MAX_ARCHIVE + 1), "larger than expected"),
     ):
         fetch = (lambda archive: lambda url: archive)(data)
-        assert install_gitleaks.main(["--bin", str(tmp_path / "a")], fetch) == 1
+        assert install_tool.main(["gitleaks", "--bin", str(tmp_path / "a")], fetch) == 1
         assert message in capsys.readouterr().err
     missing = pinned(archive({"other": b"x"}))
-    assert install_gitleaks.main(["--bin", str(tmp_path / "b")], lambda url: missing) == 1
-    assert "Gitleaks install failed" in capsys.readouterr().err
+    assert install_tool.main(["gitleaks", "--bin", str(tmp_path / "b")], lambda url: missing) == 1
+    assert "gitleaks install failed" in capsys.readouterr().err
     link = pinned(archive({"gitleaks": b""}, tarfile.SYMTYPE))
-    assert install_gitleaks.main(["--bin", str(tmp_path / "c")], lambda url: link) == 1
+    assert install_tool.main(["gitleaks", "--bin", str(tmp_path / "c")], lambda url: link) == 1
     assert "no regular gitleaks file" in capsys.readouterr().err
     assert not (tmp_path / "a" / "gitleaks").exists()
 
 
-def test_install_gitleaks_reports_an_unreadable_member(pinned, monkeypatch):
+def test_install_tool_reports_an_unreadable_member(pinned, monkeypatch):
     data = pinned(archive({"gitleaks": b"x"}))
     monkeypatch.setattr(tarfile.TarFile, "extractfile", lambda self, member: None)
-    with pytest.raises(install_gitleaks.InstallError, match="cannot be read"):
-        install_gitleaks.binary(data)
+    with pytest.raises(install_tool.InstallError, match="cannot be read"):
+        install_tool.binary(data)
 
 
-def test_install_gitleaks_download_reads_at_most_the_limit(monkeypatch):
+def test_install_tool_download_reads_at_most_the_limit(monkeypatch):
     sizes = []
 
     class Response(io.BytesIO):
@@ -1266,17 +1272,79 @@ def test_install_gitleaks_download_reads_at_most_the_limit(monkeypatch):
         assert url == "https://example.invalid/x" and timeout == 60
         return Response()
 
-    monkeypatch.setattr(install_gitleaks.urllib.request, "urlopen", urlopen)
-    assert install_gitleaks.download("https://example.invalid/x") == b"data"
-    assert sizes == [install_gitleaks.MAX_ARCHIVE + 1]
+    monkeypatch.setattr(install_tool.urllib.request, "urlopen", urlopen)
+    assert install_tool.download("https://example.invalid/x") == b"data"
+    assert sizes == [install_tool.MAX_ARCHIVE + 1]
 
 
-def test_install_gitleaks_refuses_an_existing_target(tmp_path, pinned, capsys):
+def test_install_tool_refuses_an_existing_target(tmp_path, pinned, capsys):
     data = pinned(archive({"gitleaks": b"verified"}))
-    argv = ["--bin", str(tmp_path / "bin")]
-    assert install_gitleaks.main(argv, lambda url: data) == 0
-    assert install_gitleaks.main(argv, lambda url: data) == 1
+    argv = ["gitleaks", "--bin", str(tmp_path / "bin")]
+    assert install_tool.main(argv, lambda url: data) == 0
+    assert install_tool.main(argv, lambda url: data) == 1
     assert "already installed" in capsys.readouterr().err
     (tmp_path / "other").mkdir()
     (tmp_path / "other" / "gitleaks").symlink_to(tmp_path / "nowhere")
-    assert install_gitleaks.main(["--bin", str(tmp_path / "other")], lambda url: data) == 1
+    assert install_tool.main(["gitleaks", "--bin", str(tmp_path / "other")], lambda url: data) == 1
+
+
+def tool_archive(member: str, payload: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
+        info = tarfile.TarInfo(member)
+        info.size = len(payload)
+        bundle.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+def test_install_tool_pins_uv(tmp_path, monkeypatch, capsys):
+    data = tool_archive("uv-x86_64-unknown-linux-gnu/uv", b"uv-binary")
+    monkeypatch.setattr(install_tool, "UV_SHA256", hashlib.sha256(data).hexdigest())
+    seen = []
+
+    def fetch(url):
+        seen.append(url)
+        return data
+
+    assert install_tool.main(["uv", "--bin", str(tmp_path / "bin")], fetch) == 0
+    assert seen == [install_tool.UV_URL]
+    assert (tmp_path / "bin" / "uv").read_bytes() == b"uv-binary"
+    assert (tmp_path / "bin" / "uv").stat().st_mode & 0o777 == 0o755
+    assert "Installed uv 0.13.17" in capsys.readouterr().err
+    # The real pin is never the test's archive.
+    monkeypatch.undo()
+    monkeypatch.setattr(install_tool, "host", lambda: ("Linux", "x86_64"))
+    assert install_tool.main(["uv", "--bin", str(tmp_path / "other")], fetch) == 1
+    assert "uv archive does not match its pinned SHA-256" in capsys.readouterr().err
+
+
+def test_install_tool_pins_the_released_uv():
+    uv = install_tool.tools()["uv"]
+    assert uv.version == "0.13.17" == install_tool.UV_VERSION
+    assert uv.url == (
+        "https://github.com/astral-sh/uv/releases/download/0.13.17/"
+        "uv-x86_64-unknown-linux-gnu.tar.gz"
+    )
+    assert uv.sha256 == "aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c"
+    assert uv.member == "uv-x86_64-unknown-linux-gnu/uv"
+    assert install_tool.tools()["gitleaks"].member == "gitleaks"
+
+
+def test_install_tool_refuses_an_unknown_tool(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        install_tool.main(["ruff", "--bin", str(tmp_path)], lambda url: b"")
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_install_tool_names_the_tool_in_errors(tmp_path, monkeypatch, capsys):
+    data = tool_archive("elsewhere/uv", b"x")
+    monkeypatch.setattr(install_tool, "UV_SHA256", hashlib.sha256(data).hexdigest())
+    assert install_tool.main(["uv", "--bin", str(tmp_path / "a")], lambda url: data) == 1
+    assert "uv install failed" in capsys.readouterr().err
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "uv").write_text("old")
+    assert install_tool.main(["uv", "--bin", str(tmp_path / "b")], lambda url: data) == 1
+    assert "uv is already installed in that directory." in capsys.readouterr().err
+    big = b"x" * (install_tool.MAX_ARCHIVE + 1)
+    with pytest.raises(install_tool.InstallError, match="The uv archive is larger"):
+        install_tool.binary(big, install_tool.tools()["uv"])
