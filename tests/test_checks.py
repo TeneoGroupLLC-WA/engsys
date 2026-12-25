@@ -174,7 +174,7 @@ def test_unit_status_is_independent_from_coverage(
         assert cli.main(["coverage", "--report", str(path)]) == 1
         assert summary.read_text(encoding="utf-8") == (
             "## Coverage\n\n80.00% (8/10), required 90%: FAIL\n\n"
-            "| Uncovered lines | File |\n| ---: | --- |\n| 2 | `src/a.py` |\n"
+            "| Uncovered lines | File |\n| ---: | --- |\n| 2 | ` src/a.py ` |\n"
         )
     else:
         assert cli.main(["coverage", "--report", str(path)]) == 2
@@ -189,19 +189,98 @@ def test_coverage_summary_lists_the_worst_files_safely(tmp_path):
     assert lines[2] == "95.00% (95/100), required 90%: PASS"
     rows = lines[6:]
     # The ten files with the most uncovered lines, most first, ties by name; none with zero.
-    assert rows[:2] == ["| 11 | `ab.py` |", "| 11 | `f11.py` |"]
-    assert len(rows) == cli.SUMMARY_FILES and rows[-1] == "| 3 | `f3.py` |"
+    assert rows[:2] == ["| 11 | `` a\\|`b`.py `` |", "| 11 | ` f11.py ` |"]
+    assert len(rows) == cli.SUMMARY_FILES and rows[-1] == "| 3 | ` f3.py ` |"
     cli.write_coverage_summary(summary, (True, "100.00% (1/1)"), 90, {"x.py": 0})
     assert summary.read_text(encoding="utf-8").endswith("required 90%: PASS\n")
 
 
-def test_coverage_files_reads_old_or_damaged_evidence_as_none(tmp_path):
+def test_file_names_stay_literal_and_distinct():
+    # A line break cannot leave the table cell.
+    assert cli.literal("a\n# b\r.py") == "` a\\n# b\\r.py `"
+    # Inside a code span, no link, emoji or formatting applies, and spaces are kept.
+    assert cli.literal("*x* www.example.com :rocket:  b.py") == (
+        "` *x* www.example.com :rocket:  b.py `"
+    )
+    # The fence outgrows any backtick run, and a pipe is escaped for the table.
+    assert cli.literal("a``b|c.py") == "``` a``b\\|c.py ```"
+    names = ["a|b.py", "ab.py", "a\\|b.py", "a\\nb", "a\nb", "a b", "a  b"]
+    assert len({cli.literal(name) for name in names}) == len(names)
+    # Any name can be written, even one that is not valid Unicode.
+    assert cli.literal("caf\u00e9\ud800.py") == "` caf\\xe9\\ud800.py `"
+
+
+def test_coverage_reads_its_evidence_once(tmp_path, monkeypatch):
+    identity = checkout_identity(Path.cwd().resolve())
+    path = tmp_path / "coverage.json"
+    report = {
+        "schema": "engsys-coverage/1",
+        "identity": asdict(identity),
+        "covered": 9,
+        "total": 10,
+        "uncovered": {"a.py": 1},
+    }
+    write_json(path, report)
+    reads = []
+
+    def read_once(target):
+        reads.append(target)
+        # A second read would see other evidence: the summary must not use it.
+        write_json(path, report | {"uncovered": {"other.py": 1}})
+        return report
+
+    monkeypatch.setattr(evidence, "read_json", read_once)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert cli.main(["coverage", "--report", str(path)]) == 0
+    assert reads == [path]
+    assert summary.read_text(encoding="utf-8").endswith("| 1 | ` a.py ` |\n")
+
+
+def test_coverage_keeps_its_score_when_the_summary_cannot_be_written(tmp_path, monkeypatch, capsys):
+    identity = checkout_identity(Path.cwd().resolve())
+    path = tmp_path / "coverage.json"
+    write_json(
+        path,
+        {
+            "schema": "engsys-coverage/1",
+            "identity": asdict(identity),
+            "covered": 95,
+            "total": 100,
+            "uncovered": {"a.py": 5},
+        },
+    )
+    # A folder cannot be appended to.
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path))
+    assert cli.main(["coverage", "--report", str(path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Coverage: 95.00% (95/100), required 90% — PASS\n"
+    assert captured.err.startswith("Coverage summary not written: ")
+    # A failing score still fails.
+    write_json(path, read_json(path) | {"covered": 80, "uncovered": {"a.py": 20}})
+    assert cli.main(["coverage", "--report", str(path)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "Coverage: 80.00% (80/100), required 90% — FAIL\n"
+    assert captured.err.startswith("Coverage summary not written: ")
+
+
+def test_coverage_evidence_reads_the_file_counts_only_when_they_add_up(tmp_path):
+    identity = evidence.Identity("run", "1", "revision", "default")
     path = tmp_path / "e.json"
-    write_json(path, {"uncovered": {"a.py": 3}})
-    assert evidence.coverage_files(path) == {"a.py": 3}
-    for value in ({}, {"uncovered": [1]}, {"uncovered": {"a.py": -1}}):
-        write_json(path, value)
-        assert evidence.coverage_files(path) == {}
+    base = {"schema": "engsys-coverage/1", "identity": asdict(identity), "covered": 7, "total": 10}
+    write_json(path, base | {"uncovered": {"a.py": 2, "b.py": 1, "c.py": 0}})
+    assert evidence.coverage_evidence(path, identity) == (
+        evidence.Score(7, 10),
+        {"a.py": 2, "b.py": 1, "c.py": 0},
+    )
+    for uncovered in ({"a.py": 4}, {"a.py": 2}, [1], {"a.py": -1}, {"a.py": True}):
+        write_json(path, base | {"uncovered": uncovered})
+        assert evidence.coverage_evidence(path, identity) == (evidence.Score(7, 10), {})
+    write_json(path, base)
+    assert evidence.coverage_evidence(path, identity) == (evidence.Score(7, 10), {})
+    # A fully covered report needs no file counts to add up.
+    write_json(path, base | {"covered": 10})
+    assert evidence.coverage_evidence(path, identity) == (evidence.Score(10, 10), {})
     assert evidence.uncovered_lines({"files": {"a.py": {"summary": {}}}}) == {}
 
 
