@@ -896,9 +896,19 @@ def act(
         state.fallback = bool(failed)
     for key, item in list(state.restarts.items()):
         owner = str(item.get("repository"))
-        if owner not in repositories or item.get("workflow") not in settings.restartable(owner):
+        current = next((name for name in repositories if same(name, owner)), None)
+        if current is None or item.get("workflow") not in settings.restartable(current):
             # The configuration no longer covers this run, so it is left alone.
             log(f"Dropped the restart of run {item.get('id')} in {owner}: it is no longer covered.")
+            del state.restarts[key]
+            continue
+        item["repository"] = current
+        if item.get("stage") == "recorded" and (
+            present.get(current) != "true" or item.get("fork", True)
+        ):
+            # Not cancelled yet: cancel only a run whose rerun leaves the pool. A record
+            # saved before forks were marked counts as a fork's run.
+            log(f"Dropped the restart of run {item.get('id')} in {owner}: it would not move.")
             del state.restarts[key]
             continue
         try:

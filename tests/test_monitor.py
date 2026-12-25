@@ -1590,6 +1590,47 @@ def test_a_down_pool_restarts_only_covered_runs_where_fallback_is_set(world, cap
     assert "Dropped the restart of run 7 in example-org/beta: it is no longer covered." in output
 
 
+@pytest.mark.parametrize(
+    ("saved", "fallback"),
+    [
+        ({}, 403),  # the fallback write fails
+        ({"fork": True}, None),
+        ({"fork": None}, None),
+    ],
+)
+def test_a_saved_restart_is_not_cancelled_unless_its_rerun_moves(world, capsys, saved, fallback):
+    record = item(**saved)
+    if "fork" in saved and saved["fork"] is None:
+        del record["fork"]  # saved before forks were marked
+    if fallback:
+        world.api.add("POST", "/repos/example-org/alpha/actions/variables", fallback)
+    state = monitor.State(
+        pools={"vm": monitor.PoolState(since=NOW - 300, taken=NOW)},
+        restarts={"example-org/alpha#9": record},
+    )
+    run(world, state)
+    assert state.restarts == {}
+    assert not any(call[1].endswith(("/cancel", "/rerun")) for call in writes(world.api))
+    assert "Dropped the restart of run 9 in example-org/alpha: it would not move." in (
+        capsys.readouterr().out
+    )
+
+
+def test_a_saved_restart_matches_its_repository_without_case(world):
+    world.api.add(
+        "GET",
+        "/repos/example-org/alpha/actions/runs/9",
+        {"status": "completed", "conclusion": "cancelled", "run_attempt": 2},
+    )
+    world.api.add("GET", "/repos/example-org/alpha/branches/feature", {"commit": {"sha": "a" * 40}})
+    world.api.add("POST", "/repos/example-org/alpha/actions/runs/9/rerun", None)
+    record = item(repository="Example-Org/Alpha", stage="cancelling")
+    state = monitor.State(restarts={"Example-Org/Alpha#9": record})
+    run(world, state)
+    assert state.restarts == {}
+    assert ("POST", "/repos/example-org/alpha/actions/runs/9/rerun", None) in writes(world.api)
+
+
 def test_record_marks_a_fork_run():
     assert monitor.record("example-org/alpha", run_answer(1))["fork"] is False
     own = run_answer(1, head_repository={"full_name": "Example-Org/Alpha"})
@@ -1874,9 +1915,9 @@ def test_every_failed_step_of_a_pass_is_counted(world, capsys):
     state = monitor.State(
         pools={"host": monitor.PoolState(since=NOW - 300)},
         restarts={
-            "example-org/alpha#9": item(),
-            "example-org/alpha#8": item(id=8),
-            "example-org/alpha#7": item(id=7),
+            "example-org/alpha#9": item(stage="cancelling"),
+            "example-org/alpha#8": item(id=8, stage="cancelling"),
+            "example-org/alpha#7": item(id=7, stage="cancelling"),
         },
     )
     report = run(world, state)
