@@ -3,6 +3,12 @@
 # pull request into prod, so a pull request cannot change it. The run's ref is main, so the
 # promotion environment, which holds the App's key, is limited to main. Nothing from the
 # pull request runs: the job reads GitHub's records of main's CI run.
+# It also runs when a rerun of main's push run of ci.yml starts and when any such run
+# finishes (workflow_run, which GitHub also runs from the default branch), so a later
+# rerun cannot leave an earlier result on the commit. The check belongs to the commit, so
+# it reaches every release pull request whose head is that commit. On workflow_run, a
+# success is posted only while an open pull request from main into prod has that commit
+# as its head. A failure is always posted.
 # See docs/ci-cd-engsys.md (Promotion).
 name: Release check
 
@@ -10,6 +16,11 @@ on:
   pull_request_target:
     branches: [prod]
     types: [opened, synchronize, reopened, edited]
+  workflow_run:
+    workflows: [Tests and quality]
+    branches: [main]
+    # GitHub never sends requested for a rerun, so a rerun's start is in_progress.
+    types: [in_progress, completed]
 
 permissions: {}
 
@@ -17,8 +28,25 @@ defaults:
   run:
     shell: bash
 
+# One group per commit for the events that can verify it, so the newest verification of
+# a commit cancels an older one that has not posted yet. The conditions match the verify
+# job's own. Any other event, such as a fork's pull request, another workflow with the
+# same name, or a first attempt's start, gets a group of its own, so it can never cancel
+# a verification.
 concurrency:
-  group: promotion-${{ github.event.pull_request.number }}
+  group: >-
+    promotion-${{ github.event_name == 'pull_request_target'
+    && github.event.pull_request.head.repo.full_name == github.repository
+    && github.event.pull_request.head.sha
+    || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push'
+    && (github.event.workflow_run.path == '.github/workflows/ci.yml'
+    || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@'))
+    && github.event.workflow_run.head_branch == github.event.repository.default_branch
+    && github.event.workflow_run.head_repository.full_name == github.repository
+    && (github.event.action == 'completed'
+    || github.event.action == 'in_progress' && github.event.workflow_run.run_attempt > 1)
+    && github.event.workflow_run.head_sha
+    || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -26,7 +54,9 @@ jobs:
   # secret, and fails a fork's promotion so that a maintainer sees why it has no check.
   refuse-fork:
     name: Refuse a fork's release
-    if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+    if: >-
+      ${{ github.event_name == 'pull_request_target'
+      && github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -39,15 +69,27 @@ jobs:
     name: Make sure that main's CI passed
     # Off until ci.yml runs on push to main: before then no candidate could pass.
     # Never for a fork's pull request, because this job holds the promotion App's key.
+    # On workflow_run, only for main's own push runs of ci.yml: when a rerun starts (a
+    # first attempt has no earlier result to replace) and when a run finishes.
     if: >-
       ${{ vars.ENGSYS_PROMOTION_VERIFIER == 'true'
-      && github.event.pull_request.head.repo.full_name == github.repository }}
+      && (github.event_name == 'pull_request_target'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      || github.event_name == 'workflow_run'
+      && github.event.workflow_run.event == 'push'
+      && (github.event.workflow_run.path == '.github/workflows/ci.yml'
+      || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@'))
+      && github.event.workflow_run.head_branch == github.event.repository.default_branch
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && (github.event.action == 'completed'
+      || github.event.action == 'in_progress' && github.event.workflow_run.run_attempt > 1)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: promotion
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     steps:
       - name: Check out the verifier into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,10 +102,13 @@ jobs:
       - name: Verify main's CI run for the head commit
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          ENGSYS_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          ENGSYS_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          ENGSYS_HEAD_REF: ${{ github.event.pull_request.head.ref || github.event.workflow_run.head_branch }}
+          ENGSYS_HEAD_REPOSITORY: >-
+            ${{ github.event.pull_request.head.repo.full_name
+            || github.event.workflow_run.head_repository.full_name }}
           ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_DEPLOYMENT_BRANCH: prod
         run: python3 -I trusted/ci/verify_promotion.py verify --result "$RUNNER_TEMP/promotion.json"
       - name: Get a short-lived token for the promotion App
         id: token
@@ -78,5 +123,5 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           ENGSYS_PROMOTION_TOKEN: ${{ steps.token.outputs.token }}
-          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
         run: python3 -I trusted/ci/verify_promotion.py post --result "$RUNNER_TEMP/promotion.json"
