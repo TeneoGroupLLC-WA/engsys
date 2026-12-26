@@ -79,6 +79,7 @@ def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None):
         if path == f"/repos/{REPO}/pulls":
             assert query["state"] == "open" and query["base"] == "prod"
             assert query["head"] == "example-org:main"
+            assert query["per_page"] == "100"
             page = int(query["page"])
             return open_pulls[(page - 1) * 100 : page * 100]
         raise AssertionError(path)

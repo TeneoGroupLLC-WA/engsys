@@ -167,7 +167,7 @@ Give an administrator a bypass on each ruleset for emergencies. Do not give a by
 5. Merge a pull request, and make sure that `Tests and quality` runs on the push to `main`.
 6. Open a release pull request from `main` into `prod`. Make sure that the release App posts `example / main CI verified`.
 7. Push a new commit to `main` while the release pull request is open. Make sure that the pull request cannot merge until the check passes for the new commit. The release check runs again when `main`'s CI finishes, so a check that ran before CI finished is replaced.
-8. Keep the same release pull request open, and wait for its check to pass for the new commit. Rerun all jobs of `main`'s `Tests and quality` run for that commit. Make sure that the check fails once the rerun starts, and then follows the rerun's result. Then merge the release. A rerun after the release pull request closes can turn the check red but never green again.
+8. Keep the same release pull request open, and wait for its check to pass for the new commit. Rerun all jobs of `main`'s `Tests and quality` run for that commit. Make sure that the check fails once the rerun starts, and then follows the rerun's result. Merge the release only after the check passes. A rerun after the release pull request closes can turn the check red but never green again.
 9. Run `Runner pool test` for each pool from the Actions tab.
 
 ## Add a layer on top
