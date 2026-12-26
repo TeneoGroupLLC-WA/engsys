@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -88,6 +90,24 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     assert "docker" not in builder.guest_unit()
     assert "ssh.service" in builder.MASKED and "systemd-resolved.service" in builder.MASKED
     assert args.index("--update") < args.index("--install")
+    # Crash dumps are off: the packages go, the crash kernel goes, and no core file is written.
+    purge = args.index(builder.remove_packages(builder.CRASH_PACKAGES))
+    assert (
+        args.index("--install") < purge < args.index("systemctl mask " + " ".join(builder.MASKED))
+    )
+    assert ("--run-command", builder.NO_CRASH_KERNEL) in pairs
+    sysctl = "/etc/sysctl.d/99-engsys-no-core-dumps.conf:kernel.core_pattern=|/bin/false\n"
+    assert ("--write", sysctl + "fs.suid_dumpable=0\n") in pairs
+    limit = (
+        "/etc/systemd/system.conf.d/99-engsys-no-core-dumps.conf:[Manager]\nDefaultLimitCORE=0\n"
+    )
+    assert ("--write", limit) in pairs
+    for unit in ("apport.service", "kdump-tools.service", "systemd-coredump.socket"):
+        assert unit in builder.MASKED
+    assert len(set(builder.MASKED)) == len(builder.MASKED)
+    # The report comes last, so it shows the finished image.
+    assert args[-2:] == ["--run-command", builder.report()]
+    assert builder.REPORT in builder.report()
     upload = args.index(f"{tmp_path / 'actions-runner.tar.gz'}:/tmp/actions-runner.tar.gz")
     extract = next(i for i, a in enumerate(args) if a.startswith("tar -xzf"))
     assert upload < extract
@@ -100,9 +120,10 @@ def host(monkeypatch, tmp_path):
     image.parent.mkdir()
     tools = tmp_path / "tools"
     tools.mkdir()
-    for name in ("virt-customize", "qemu-img"):
+    for name in ("virt-customize", "virt-cat", "qemu-img"):
         (tools / name).write_text("")
     monkeypatch.setattr(builder, "VIRT_CUSTOMIZE", str(tools / "virt-customize"))
+    monkeypatch.setattr(builder, "VIRT_CAT", str(tools / "virt-cat"))
     monkeypatch.setattr(builder.vm_launcher, "QEMU_IMG", str(tools / "qemu-img"))
     downloads = []
 
@@ -116,6 +137,8 @@ def host(monkeypatch, tmp_path):
             raise builder.subprocess.CalledProcessError(1, args)
         if args[:2] == (str(tools / "qemu-img"), "convert"):
             Path(args[-1]).write_bytes(b"image")
+        if args[0] == str(tools / "virt-cat"):
+            return "Enabled units:\n  engsys-vm-guest.service\n"
         return ""
 
     monkeypatch.setattr(builder, "download", download)
@@ -148,13 +171,16 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
         (qemu, "convert"),
         (qemu, "resize"),
         (builder.VIRT_CUSTOMIZE, "--format"),
+        (str(tools / "virt-cat"), "-a"),
         ("install", "-m"),
     ]
     assert calls[1][0][-1] == "16G"
-    assert calls[2][1] is True and calls[3][1] is True
-    assert calls[3][0][:6] == ("install", "-m", "0640", "-o", "root", "-g")
-    assert calls[3][0][6:][0] == "engsys-vm" and calls[3][0][-1] == str(target)
+    assert calls[2][1] is True and calls[3][1] is True and calls[4][1] is True
+    assert calls[3][0][2:] == (calls[2][0][4], builder.REPORT)
+    assert calls[4][0][:6] == ("install", "-m", "0640", "-o", "root", "-g")
+    assert calls[4][0][6:][0] == "engsys-vm" and calls[4][0][-1] == str(target)
     out = capsys.readouterr().out
+    assert "Enabled units:\n  engsys-vm-guest.service\n" in out
     assert f"ENGSYS_VM_IMAGE={target}" in out
     assert f"ENGSYS_VM_IMAGE_SHA256={builder.hashlib.sha256(b'image').hexdigest()}" in out
 
@@ -167,6 +193,9 @@ def test_build_refuses_missing_tools_or_an_existing_target(host):
         builder.build(values, apply=True, source=SOURCE, now=NOW)
     assert [call[0][0] for call in calls] == ["test"]
     calls.clear()
+    (tools / "virt-cat").unlink()
+    with pytest.raises(builder.InstallError, match="virt-cat is missing"):
+        builder.build(values, apply=True, source=SOURCE, now=NOW)
     (tools / "virt-customize").unlink()
     with pytest.raises(builder.InstallError, match="virt-customize is missing"):
         builder.build(values, apply=True, source=SOURCE, now=NOW)
@@ -194,3 +223,72 @@ def test_main_reports_failures(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(builder, "build", fail)
     assert builder.main(["--env-file", str(env)]) == 1
     assert "VM image build stopped: Set ENGSYS_VM_BUILD" in capsys.readouterr().err
+
+
+def fake_tools(folder: Path, scripts: dict[str, str]) -> dict[str, str]:
+    folder.mkdir()
+    for name, body in scripts.items():
+        (folder / name).write_text("#!/bin/sh\n" + body)
+        (folder / name).chmod(0o755)
+    return {"PATH": f"{folder}:/usr/bin:/bin"}
+
+
+def test_remove_packages_purges_only_the_installed_ones(tmp_path):
+    log = tmp_path / "purged"
+    env = fake_tools(
+        tmp_path / "bin",
+        {
+            # dpkg-query lists known packages and fails for the rest, as the real one does.
+            "dpkg-query": "echo 'apport installed'; echo 'whoopsie config-files'; exit 1\n",
+            "apt-get": f'echo "$@" > {log}\n',
+        },
+    )
+    subprocess.run(
+        ["sh", "-c", builder.remove_packages(builder.CRASH_PACKAGES)], env=env, check=True
+    )
+    assert log.read_text() == "purge -y apport\n"
+    log.unlink()
+    env = fake_tools(tmp_path / "none", {"dpkg-query": "exit 1\n", "apt-get": f"touch {log}\n"})
+    subprocess.run(
+        ["sh", "-c", builder.remove_packages(builder.CRASH_PACKAGES)], env=env, check=True
+    )
+    assert not log.exists()
+
+
+def crash_kernel_command(root: Path) -> str:
+    return builder.NO_CRASH_KERNEL.replace("/etc/default", str(root / "default")).replace(
+        "/boot/grub/grub.cfg", str(root / "grub.cfg")
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs GNU sed and find")
+@pytest.mark.parametrize("regenerated", ["clean", "still"])
+def test_no_crash_kernel_strips_the_setting_and_fails_if_it_remains(tmp_path, regenerated):
+    (tmp_path / "default" / "grub.d").mkdir(parents=True)
+    grub = tmp_path / "default" / "grub"
+    grub.write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel=2G-:512M splash"\n')
+    extra = tmp_path / "default" / "grub.d" / "kdump-tools.cfg"
+    extra.write_text('GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT crashkernel=512M"\n')
+    other = tmp_path / "default" / "keep"
+    other.write_text("crashkernel=1G\n")
+    (tmp_path / "grub.cfg").write_text("  linux /vmlinuz root=/dev/sda1 crashkernel=512M\n")
+    result = "linux /vmlinuz root=/dev/sda1\n" if regenerated == "clean" else "crashkernel=1\n"
+    env = fake_tools(
+        tmp_path / "bin", {"update-grub": f"printf '{result}' > {tmp_path / 'grub.cfg'}\n"}
+    )
+    run = subprocess.run(["sh", "-c", crash_kernel_command(tmp_path)], env=env, check=False)
+    assert grub.read_text() == 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\n'
+    assert extra.read_text() == 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT"\n'
+    assert other.read_text() == "crashkernel=1G\n"
+    assert run.returncode == (0 if regenerated == "clean" else 1)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs GNU sed and find")
+def test_no_crash_kernel_leaves_a_clean_image_alone(tmp_path):
+    (tmp_path / "default").mkdir()
+    (tmp_path / "default" / "grub").write_text('GRUB_CMDLINE_LINUX_DEFAULT=""\n')
+    (tmp_path / "grub.cfg").write_text("linux /vmlinuz root=/dev/sda1\n")
+    marker = tmp_path / "ran"
+    env = fake_tools(tmp_path / "bin", {"update-grub": f"touch {marker}\n"})
+    subprocess.run(["sh", "-c", crash_kernel_command(tmp_path)], env=env, check=True)
+    assert not marker.exists()
