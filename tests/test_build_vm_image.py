@@ -1,5 +1,4 @@
 import subprocess
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -91,6 +90,8 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     assert "ssh.service" in builder.MASKED and "systemd-resolved.service" in builder.MASKED
     assert args.index("--update") < args.index("--install")
     # Crash dumps are off: the packages go, the crash kernel goes, and no core file is written.
+    assert builder.CRASH_PACKAGES == ("kdump-tools", "linux-crashdump")
+    assert ("--run-command", builder.remove_packages(builder.CRASH_PACKAGES)) in pairs
     purge = args.index(builder.remove_packages(builder.CRASH_PACKAGES))
     assert (
         args.index("--install") < purge < args.index("systemctl mask " + " ".join(builder.MASKED))
@@ -102,15 +103,34 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
         "/etc/systemd/system.conf.d/99-engsys-no-core-dumps.conf:[Manager]\nDefaultLimitCORE=0\n"
     )
     assert ("--write", limit) in pairs
-    for unit in ("apport.service", "kdump-tools.service", "systemd-coredump.socket"):
-        assert unit in builder.MASKED
+    documented = {
+        "apport.service",
+        "kdump-tools.service",
+        "systemd-coredump.socket",
+        "whoopsie.service",
+        "cron.service",
+        "rsyslog.service",
+        "multipathd.service",
+        "iscsid.service",
+        "motd-news.timer",
+        "man-db.timer",
+        "fstrim.timer",
+    }
+    assert documented <= set(builder.MASKED)
     assert len(set(builder.MASKED)) == len(builder.MASKED)
+    for kept in ("docker.service", "containerd.service", builder.GUEST_UNIT):
+        assert kept not in builder.MASKED
     # The report comes last, so it shows the finished image.
     assert args[-2:] == ["--run-command", builder.report()]
-    assert builder.REPORT in builder.report()
     upload = args.index(f"{tmp_path / 'actions-runner.tar.gz'}:/tmp/actions-runner.tar.gz")
     extract = next(i for i, a in enumerate(args) if a.startswith("tar -xzf"))
     assert upload < extract
+
+
+REPORT_TEXT = (
+    f"{builder.REPORT_UNITS}\n  engsys-vm-guest.service\n"
+    f"{builder.REPORT_KERNEL}\n  linux /vmlinuz root=/dev/sda1\n"
+)
 
 
 @pytest.fixture
@@ -138,7 +158,7 @@ def host(monkeypatch, tmp_path):
         if args[:2] == (str(tools / "qemu-img"), "convert"):
             Path(args[-1]).write_bytes(b"image")
         if args[0] == str(tools / "virt-cat"):
-            return "Enabled units:\n  engsys-vm-guest.service\n"
+            return REPORT_TEXT
         return ""
 
     monkeypatch.setattr(builder, "download", download)
@@ -180,7 +200,7 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
     assert calls[4][0][:6] == ("install", "-m", "0640", "-o", "root", "-g")
     assert calls[4][0][6:][0] == "engsys-vm" and calls[4][0][-1] == str(target)
     out = capsys.readouterr().out
-    assert "Enabled units:\n  engsys-vm-guest.service\n" in out
+    assert REPORT_TEXT in out
     assert f"ENGSYS_VM_IMAGE={target}" in out
     assert f"ENGSYS_VM_IMAGE_SHA256={builder.hashlib.sha256(b'image').hexdigest()}" in out
 
@@ -225,6 +245,30 @@ def test_main_reports_failures(tmp_path, monkeypatch, capsys):
     assert "VM image build stopped: Set ENGSYS_VM_BUILD" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        REPORT_TEXT.replace(builder.REPORT_KERNEL, "Kernel:"),
+        REPORT_TEXT.replace(builder.REPORT_UNITS, "Units:"),
+        REPORT_TEXT.replace("engsys-vm-guest.service", "other.service"),
+    ],
+)
+def test_checked_report_refuses_an_incomplete_report(text):
+    with pytest.raises(builder.InstallError, match="incomplete"):
+        builder.checked_report(text)
+    assert builder.checked_report(REPORT_TEXT) == REPORT_TEXT
+
+
+def test_build_stops_on_an_incomplete_report(host, monkeypatch):
+    calls, _, image, _ = host
+    values = VALUES | {"ENGSYS_VM_IMAGE": str(image)}
+    monkeypatch.setattr(builder, "REPORT_KERNEL", "Missing section:")
+    with pytest.raises(builder.InstallError, match="incomplete"):
+        builder.build(values, apply=True, source=SOURCE, now=NOW)
+    assert calls[-1][0][0] != "install"
+
+
 def fake_tools(folder: Path, scripts: dict[str, str]) -> dict[str, str]:
     folder.mkdir()
     for name, body in scripts.items():
@@ -233,62 +277,139 @@ def fake_tools(folder: Path, scripts: dict[str, str]) -> dict[str, str]:
     return {"PATH": f"{folder}:/usr/bin:/bin"}
 
 
+def shell(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+
+
+# dpkg-query's last argument is the package. 1 means it is unknown, 2 a fatal error.
+QUERY = """case "$3" in
+  kdump-tools) printf installed ;;
+  linux-crashdump) printf config-files ;;
+  *) exit 1 ;;
+esac
+"""
+
+
 def test_remove_packages_purges_only_the_installed_ones(tmp_path):
     log = tmp_path / "purged"
-    env = fake_tools(
-        tmp_path / "bin",
-        {
-            # dpkg-query lists known packages and fails for the rest, as the real one does.
-            "dpkg-query": "echo 'apport installed'; echo 'whoopsie config-files'; exit 1\n",
-            "apt-get": f'echo "$@" > {log}\n',
-        },
-    )
-    subprocess.run(
-        ["sh", "-c", builder.remove_packages(builder.CRASH_PACKAGES)], env=env, check=True
-    )
-    assert log.read_text() == "purge -y apport\n"
+    env = fake_tools(tmp_path / "bin", {"dpkg-query": QUERY, "dpkg": f'echo "$@" > {log}\n'})
+    script = builder.remove_packages(("kdump-tools", "linux-crashdump", "absent"))
+    assert shell(script, env).returncode == 0
+    assert log.read_text() == "--purge kdump-tools\n"
     log.unlink()
-    env = fake_tools(tmp_path / "none", {"dpkg-query": "exit 1\n", "apt-get": f"touch {log}\n"})
-    subprocess.run(
-        ["sh", "-c", builder.remove_packages(builder.CRASH_PACKAGES)], env=env, check=True
-    )
+    assert shell(builder.remove_packages(("linux-crashdump", "absent")), env).returncode == 0
     assert not log.exists()
 
 
+def test_remove_packages_stops_on_a_failed_query_or_a_refused_purge(tmp_path):
+    log = tmp_path / "purged"
+    env = fake_tools(tmp_path / "bin", {"dpkg-query": "exit 2\n", "dpkg": f"touch {log}\n"})
+    run = shell(builder.remove_packages(builder.CRASH_PACKAGES), env)
+    assert run.returncode == 2 and "Cannot query the package kdump-tools" in run.stderr
+    assert not log.exists()
+    # dpkg refuses to remove a package that another one needs.
+    env = fake_tools(tmp_path / "refuse", {"dpkg-query": QUERY, "dpkg": "exit 1\n"})
+    assert shell(builder.remove_packages(builder.CRASH_PACKAGES), env).returncode == 1
+
+
 def crash_kernel_command(root: Path) -> str:
-    return builder.NO_CRASH_KERNEL.replace("/etc/default", str(root / "default")).replace(
-        "/boot/grub/grub.cfg", str(root / "grub.cfg")
+    return builder.NO_CRASH_KERNEL.replace(builder.GRUB_DEFAULTS, str(root / "default")).replace(
+        builder.GRUB_BOOT, str(root / "boot")
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="needs GNU sed and find")
-@pytest.mark.parametrize("regenerated", ["clean", "still"])
-def test_no_crash_kernel_strips_the_setting_and_fails_if_it_remains(tmp_path, regenerated):
-    (tmp_path / "default" / "grub.d").mkdir(parents=True)
-    grub = tmp_path / "default" / "grub"
-    grub.write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel=2G-:512M splash"\n')
+def grub_tree(root: Path, entry: str) -> tuple[Path, Path]:
+    (root / "default" / "grub.d").mkdir(parents=True)
+    (root / "boot").mkdir()
+    grub = root / "default" / "grub"
+    grub.write_text(
+        "GRUB_CMDLINE_LINUX_DEFAULT='quiet crashkernel=2G-:512M splash'\n"
+        'GRUB_CMDLINE_LINUX="crashkernel=1G\tconsole=ttyS0"\n'
+        "# crashkernel=1G is reserved on bigger hosts\n"
+    )
+    (root / "boot" / "grub.cfg").write_text(entry)
+    return grub, root / "boot" / "grub.cfg"
+
+
+@pytest.mark.parametrize(
+    ("regenerated", "code"),
+    [("  linux /vmlinuz root=/dev/sda1\n", 0), ("  linux /vmlinuz crashkernel=1\n", 1)],
+)
+def test_no_crash_kernel_strips_the_setting_and_fails_if_it_remains(tmp_path, regenerated, code):
+    grub, cfg = grub_tree(tmp_path, "  linux /vmlinuz root=/dev/sda1 crashkernel=512M\n")
     extra = tmp_path / "default" / "grub.d" / "kdump-tools.cfg"
     extra.write_text('GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT crashkernel=512M"\n')
     other = tmp_path / "default" / "keep"
-    other.write_text("crashkernel=1G\n")
-    (tmp_path / "grub.cfg").write_text("  linux /vmlinuz root=/dev/sda1 crashkernel=512M\n")
-    result = "linux /vmlinuz root=/dev/sda1\n" if regenerated == "clean" else "crashkernel=1\n"
-    env = fake_tools(
-        tmp_path / "bin", {"update-grub": f"printf '{result}' > {tmp_path / 'grub.cfg'}\n"}
+    other.write_text("GRUB_CMDLINE_LINUX=crashkernel=1G\n")
+    env = fake_tools(tmp_path / "bin", {"update-grub": f"printf '{regenerated}' > {cfg}\n"})
+    run = shell(crash_kernel_command(tmp_path), env)
+    assert grub.read_text() == (
+        "GRUB_CMDLINE_LINUX_DEFAULT='quiet splash'\n"
+        'GRUB_CMDLINE_LINUX="\tconsole=ttyS0"\n'
+        "# crashkernel=1G is reserved on bigger hosts\n"
     )
-    run = subprocess.run(["sh", "-c", crash_kernel_command(tmp_path)], env=env, check=False)
-    assert grub.read_text() == 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\n'
     assert extra.read_text() == 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT"\n'
-    assert other.read_text() == "crashkernel=1G\n"
-    assert run.returncode == (0 if regenerated == "clean" else 1)
+    assert other.read_text() == "GRUB_CMDLINE_LINUX=crashkernel=1G\n"
+    assert run.returncode == code
+    assert ("still reserves" in run.stderr) == (code == 1)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="needs GNU sed and find")
-def test_no_crash_kernel_leaves_a_clean_image_alone(tmp_path):
-    (tmp_path / "default").mkdir()
-    (tmp_path / "default" / "grub").write_text('GRUB_CMDLINE_LINUX_DEFAULT=""\n')
-    (tmp_path / "grub.cfg").write_text("linux /vmlinuz root=/dev/sda1\n")
+def test_no_crash_kernel_reads_only_kernel_lines_and_the_custom_entries(tmp_path):
     marker = tmp_path / "ran"
+    _, cfg = grub_tree(tmp_path, "# crashkernel= in a comment\n  linux /vmlinuz root=/dev/sda1\n")
     env = fake_tools(tmp_path / "bin", {"update-grub": f"touch {marker}\n"})
-    subprocess.run(["sh", "-c", crash_kernel_command(tmp_path)], env=env, check=True)
+    assert shell(crash_kernel_command(tmp_path), env).returncode == 0
     assert not marker.exists()
+    # A custom entry that GRUB sources is a boot entry too.
+    (tmp_path / "boot" / "custom.cfg").write_text("  linux /vmlinuz crashkernel=512M\n")
+    assert shell(crash_kernel_command(tmp_path), env).returncode == 1
+    assert marker.exists()
+
+
+def test_no_crash_kernel_fails_when_it_cannot_read_the_boot_entries(tmp_path):
+    _, cfg = grub_tree(tmp_path, "")
+    cfg.unlink()
+    env = fake_tools(tmp_path / "bin", {"update-grub": "exit 0\n"})
+    run = shell(crash_kernel_command(tmp_path), env)
+    assert run.returncode == 2 and "Cannot read the GRUB configuration" in run.stderr
+
+
+UNITS = "engsys-vm-guest.service enabled enabled\ncron.service enabled enabled\n"
+
+
+def report_command(root: Path) -> str:
+    return (
+        builder.report()
+        .replace(str(Path(builder.REPORT).parent), str(root / "state"))
+        .replace(builder.GRUB_BOOT, str(root / "boot"))
+    )
+
+
+def report_tree(root: Path, units: str, status: int = 0) -> dict[str, str]:
+    (root / "boot").mkdir()
+    (root / "boot" / "grub.cfg").write_text(
+        "menuentry 'Ubuntu' {\n\tlinux /vmlinuz root=/dev/sda1 quiet\n}\n"
+    )
+    return fake_tools(root / "bin", {"systemctl": f"printf '{units}'\nexit {status}\n"})
+
+
+def test_report_lists_the_enabled_unit_files_and_kernel_lines(tmp_path):
+    env = report_tree(tmp_path, UNITS)
+    assert shell(report_command(tmp_path), env).returncode == 0
+    text = (tmp_path / "state" / Path(builder.REPORT).name).read_text()
+    assert text == (
+        f"{builder.REPORT_UNITS}\n  engsys-vm-guest.service\n  cron.service\n"
+        f"{builder.REPORT_KERNEL}\n  linux /vmlinuz root=/dev/sda1 quiet\n"
+    )
+    assert builder.checked_report(text) == text
+    assert sorted(path.name for path in (tmp_path / "state").iterdir()) == ["image-report.txt"]
+
+
+@pytest.mark.parametrize("case", ["systemctl fails", "no guest unit", "no grub.cfg"])
+def test_report_stops_on_an_error(tmp_path, case):
+    units = "cron.service enabled enabled\n" if case == "no guest unit" else UNITS
+    env = report_tree(tmp_path, units, 1 if case == "systemctl fails" else 0)
+    if case == "no grub.cfg":
+        (tmp_path / "boot" / "grub.cfg").unlink()
+    assert shell(report_command(tmp_path), env).returncode != 0
+    assert not (tmp_path / "state" / Path(builder.REPORT).name).exists()
