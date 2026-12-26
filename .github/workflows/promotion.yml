@@ -1,0 +1,82 @@
+# Verify a promotion pull request into prod, and post the check that prod requires.
+# GitHub runs the default branch's copy of this file on pull_request_target, even for a
+# pull request into prod, so a pull request cannot change it. The run's ref is main, so the
+# promotion environment, which holds the App's key, is limited to main. Nothing from the
+# pull request runs: the job reads GitHub's records of main's CI run.
+# See docs/ci-cd-engsys.md (Promotion).
+name: Release check
+
+on:
+  pull_request_target:
+    branches: [prod]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: promotion-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # A job that holds a secret never runs for a fork's pull request. This one has no
+  # secret, and fails a fork's promotion so that a maintainer sees why it has no check.
+  refuse-fork:
+    name: Refuse a fork's release
+    if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: |
+          echo "A promotion must come from a branch of this repository, not a fork." >&2
+          exit 1
+
+  verify:
+    name: Make sure that main's CI passed
+    # Off until ci.yml runs on push to main: before then no candidate could pass.
+    # Never for a fork's pull request, because this job holds the promotion App's key.
+    if: >-
+      ${{ vars.ENGSYS_PROMOTION_VERIFIER == 'true'
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: promotion
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out the verifier into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: ci/verify_promotion.py
+          sparse-checkout-cone-mode: false
+      - name: Verify main's CI run for the head commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ENGSYS_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          ENGSYS_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 -I trusted/ci/verify_promotion.py verify --result "$RUNNER_TEMP/promotion.json"
+      - name: Get a short-lived token for the promotion App
+        id: token
+        if: ${{ !cancelled() }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.PROMOTION_APP_ID }}
+          private-key: ${{ secrets.PROMOTION_APP_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-checks: write
+      - name: Post the check
+        if: ${{ !cancelled() }}
+        env:
+          ENGSYS_PROMOTION_TOKEN: ${{ steps.token.outputs.token }}
+          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -I trusted/ci/verify_promotion.py post --result "$RUNNER_TEMP/promotion.json"

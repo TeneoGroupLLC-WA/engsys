@@ -22,11 +22,11 @@ def test_data_checks_run_only_on_pull_request_target():
 
 
 CHECKS = {
-    "lint": "Lint",
-    "format": "Format",
-    "static-analysis": "Static analysis",
-    "dependency-audit": "Dependency audit",
-    "secret-scan": "Secret scan",
+    "lint": "Lint (Ruff)",
+    "format": "Format (Ruff)",
+    "static-analysis": "Security lint (Bandit)",
+    "dependency-audit": "Dependency vulnerabilities (pip-audit)",
+    "secret-scan": "Secret scan (Gitleaks)",
 }
 DATA_RUNNER = "${{ fromJSON(needs.route.outputs.data-runner) }}"
 SECRETS = re.compile(r"\bsecrets\s*(\.|\[)")

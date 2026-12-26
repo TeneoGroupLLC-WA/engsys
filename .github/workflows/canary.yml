@@ -1,7 +1,7 @@
 # The fallback canary. The monitor dispatches it on the default branch to test one pool
 # before it ends a fallback. It ignores the fallback variables, so it always targets the
 # self-hosted pool it names, and it checks out nothing. See docs/ci-cd.md (The monitor).
-name: Canary
+name: Runner pool test
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   route:
-    name: Route (canary)
+    name: Choose runners
     if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -55,7 +55,7 @@ jobs:
         run: python3 -I trusted/ci/route.py >> "$GITHUB_OUTPUT"
 
   canary:
-    name: Canary (${{ inputs.pool }})
+    name: Runner pool test (${{ inputs.pool }})
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
     timeout-minutes: 10

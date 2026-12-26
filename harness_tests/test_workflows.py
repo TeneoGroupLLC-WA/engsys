@@ -12,11 +12,20 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml"]
-GATES = [("ci.yml", "CI gate", {"data", "mutation"}), ("data-checks.yml", "Data-only gate", set())]
+GATES = [
+    ("ci.yml", "Tests and quality gate", {"data", "mutation"}),
+    ("data-checks.yml", "File checks gate", set()),
+]
 
 MATRICES = {
-    ("ci.yml", "data"): ["Lint", "Format", "Static analysis", "Dependency audit", "Secret scan"],
-    ("ci.yml", "code"): ["Type check", "Config template"],
+    ("ci.yml", "data"): [
+        "Lint (Ruff)",
+        "Format (Ruff)",
+        "Security lint (Bandit)",
+        "Dependency vulnerabilities (pip-audit)",
+        "Secret scan (Gitleaks)",
+    ],
+    ("ci.yml", "code"): ["Type check (mypy)", "Example configuration check"],
 }
 
 
@@ -89,6 +98,9 @@ def test_gates_need_every_job_and_use_the_gate_script(name, check, may_skip):
     assert "python3 -I trusted/ci/gate.py" in gate and "expected" not in gate
     assert set(re.findall(r"--may-skip (\w+)", gate)) == may_skip
     assert set(needs) == gate_script().REQUIRED[check]
+    # The key the workflow passes may be an older name, which the default branch knows.
+    key = re.search(r'--name "([^"]+)"', gate).group(1)
+    assert gate_script().REQUIRED[key] == gate_script().REQUIRED[check]
 
 
 @pytest.mark.parametrize(("key", "names"), sorted(MATRICES.items()))
@@ -193,3 +205,20 @@ def test_hosted_jobs_use_the_pinned_default_branch_commit():
     for job in ("coverage", "plan", "score"):
         body = text.split(f"\n  {job}:\n", 1)[1].split("\n\n  ", 1)[0]
         assert re.search(r"needs: (\[route\b|route$)", body, re.MULTILINE), job
+
+
+def test_promotion_verifier_expects_every_ci_yml_job():
+    """Every job name in ci.yml, matrix entries included, is expected, except mutation parts.
+
+    It lives here, not in tests/, because the mutation run copies only the paths that
+    pyproject.toml lists, and .github is not one of them.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "verify_promotion", ROOT / "ci" / "verify_promotion.py"
+    )
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    text = (WORKFLOWS / "ci.yml").read_text()
+    names = set(re.findall(r"^    name: (.+)$", text, re.MULTILINE))
+    names |= set(re.findall(r"- \{ name: ([^,]+), check:", text))
+    assert {name for name in names if "${{" not in name} == verifier.EXPECTED

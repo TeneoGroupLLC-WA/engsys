@@ -1146,9 +1146,20 @@ def test_gate_requires_its_mandatory_jobs(name, jobs, capsys):
 
 
 def test_gate_names_both_gates():
-    assert gate.REQUIRED == {
-        "CI gate": {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"},
-        "Data-only gate": {
+    # "CI gate" is the old name of "Tests and quality gate", kept until the cutover.
+    assert gate.REQUIRED["CI gate"] is gate.REQUIRED["Tests and quality gate"]
+    assert {name: jobs for name, jobs in gate.REQUIRED.items() if name != "CI gate"} == {
+        "Tests and quality gate": {
+            "route",
+            "data",
+            "code",
+            "unit",
+            "coverage",
+            "plan",
+            "mutation",
+            "score",
+        },
+        "File checks gate": {
             "route",
             "lint",
             "format",

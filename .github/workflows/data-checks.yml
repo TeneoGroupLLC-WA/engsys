@@ -4,7 +4,7 @@
 # cannot change it. No job runs anything from the pull request: tools and settings come
 # from the default branch, and the pull request's files are fetched as inert Git objects.
 # See docs/ci-cd.md (Data-only lane) and docs/ci-cd-engsys.md.
-name: Data checks
+name: PR file checks
 
 on:
   pull_request_target:
@@ -28,7 +28,7 @@ env:
 
 jobs:
   route:
-    name: Route (data)
+    name: Choose runners
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -66,7 +66,7 @@ jobs:
         run: python3 -I trusted/ci/route.py >> "$GITHUB_OUTPUT"
 
   lint:
-    name: Lint
+    name: Lint (Ruff)
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
     timeout-minutes: 15
@@ -137,7 +137,7 @@ jobs:
           python3 -I trusted/ci/data_lane.py "$CHECK" "$@"
 
   format:
-    name: Format
+    name: Format (Ruff)
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
     timeout-minutes: 15
@@ -148,7 +148,7 @@ jobs:
     steps: *check-steps
 
   static-analysis:
-    name: Static analysis
+    name: Security lint (Bandit)
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
     timeout-minutes: 15
@@ -159,7 +159,7 @@ jobs:
     steps: *check-steps
 
   dependency-audit:
-    name: Dependency audit
+    name: Dependency vulnerabilities (pip-audit)
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
     timeout-minutes: 15
@@ -170,7 +170,7 @@ jobs:
     steps: *check-steps
 
   secret-scan:
-    name: Secret scan
+    name: Secret scan (Gitleaks)
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
     timeout-minutes: 15
@@ -181,7 +181,7 @@ jobs:
     steps: *check-steps
 
   thresholds:
-    name: Thresholds
+    name: Threshold changes
     needs: route
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -208,7 +208,7 @@ jobs:
           --subject "$RUNNER_TEMP/subject/ci/gates.toml" --base "$RUNNER_TEMP/base-gates.toml"
 
   gate:
-    name: Data-only gate
+    name: File checks gate
     needs: [route, lint, format, static-analysis, dependency-audit, secret-scan, thresholds]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
@@ -226,4 +226,4 @@ jobs:
           sparse-checkout-cone-mode: false
       - env:
           ENGSYS_NEEDS: ${{ toJSON(needs) }}
-        run: python3 -I trusted/ci/gate.py --name "Data-only gate"
+        run: python3 -I trusted/ci/gate.py --name "File checks gate"
