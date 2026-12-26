@@ -106,6 +106,8 @@ def install(directory: Path, fetch: Download = download, name: str = "gitleaks")
     descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(data)
+        # The umask can narrow the mode that open() set, so set it again.
+        os.fchmod(stream.fileno(), 0o755)
     return target
 
 

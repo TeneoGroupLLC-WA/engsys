@@ -1317,7 +1317,12 @@ def test_install_tool_pins_uv(tmp_path, monkeypatch, capsys):
         seen.append(url)
         return data
 
-    assert install_tool.main(["uv", "--bin", str(tmp_path / "bin")], fetch) == 0
+    # A host runner can have a strict umask. The tool must still be executable by all.
+    previous = os.umask(0o077)
+    try:
+        assert install_tool.main(["uv", "--bin", str(tmp_path / "bin")], fetch) == 0
+    finally:
+        os.umask(previous)
     assert seen == [install_tool.UV_URL]
     assert (tmp_path / "bin" / "uv").read_bytes() == b"uv-binary"
     assert (tmp_path / "bin" / "uv").stat().st_mode & 0o777 == 0o755
