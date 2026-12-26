@@ -20,9 +20,6 @@ TESTS_AND_QUALITY = frozenset(
 
 REQUIRED = {
     "Tests and quality gate": TESTS_AND_QUALITY,
-    # The old name, kept until the cutover: a pull request's ci.yml runs the default
-    # branch's copy of this script, which knows only the names merged before it.
-    "CI gate": TESTS_AND_QUALITY,
     "File checks gate": frozenset(
         {
             "route",

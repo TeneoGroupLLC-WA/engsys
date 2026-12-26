@@ -146,7 +146,7 @@ def test_no_two_workflows_on_main_share_a_job_name():
 
 
 def test_duplicate_guard_reads_triggers_past_blank_lines(tmp_path, monkeypatch):
-    for name in ("pilot-ci.yml", "ci.yml"):
+    for name in ("first.yml", "second.yml"):
         events = "  pull_request:\n\n  push:\n    branches: [main]\n"
         jobs = "  unit:\n    name: Unit tests\n"
         (tmp_path / name).write_text(f"name: x\non:\n{events}\njobs:\n{jobs}")
@@ -176,24 +176,39 @@ def test_coverage_reports_even_when_a_unit_test_fails():
     assert all("coverage-id != ''" not in str(item.get("if", "")) for item in coverage["steps"])
 
 
-def test_pr_coverage_reports_even_when_a_unit_test_fails():
-    found = jobs("pr-quality.yml")
-    assert step(found["unit"], "coverage-upload")["if"] == "${{ !cancelled() }}"
-    coverage = found["coverage"]
-    assert coverage["if"] == "${{ !cancelled() }}"
-    # Never skipped for a missing report: it fails instead.
-    first = coverage["steps"][0]
-    assert first["if"] == (
-        "${{ needs.unit.outputs.coverage-id == '' || needs.unit.outputs.coverage-attempt == '' }}"
-    )
-    assert "raise SystemExit(" in first["run"]
-    assert all("coverage-id != ''" not in str(item.get("if", "")) for item in coverage["steps"])
+def test_ci_runs_on_pull_requests_main_a_schedule_and_dispatch():
+    on = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())[True]
+    assert on == {
+        "pull_request": {"branches": ["main"]},
+        "push": {"branches": ["main"]},
+        "schedule": [{"cron": "23 7 * * 1"}],
+        "workflow_dispatch": None,
+    }
 
 
-def test_ci_runs_only_on_pull_requests_until_the_cutover():
-    text = (WORKFLOWS / "ci.yml").read_text()
-    triggers = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-    assert re.findall(r"^  (\w+):", triggers, re.MULTILINE) == ["pull_request"]
+def test_no_old_workflow_remains():
+    assert not (WORKFLOWS / "pilot-ci.yml").exists()
+    assert not (WORKFLOWS / "pr-quality.yml").exists()
+
+
+def test_ci_concurrency_keeps_push_runs_apart_from_other_events():
+    concurrency = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["concurrency"]
+    assert concurrency == {
+        "group": "ci-${{ github.event.pull_request.number"
+        " || format('{0}-{1}', github.event_name, github.ref) }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+
+
+def test_ci_gate_uses_its_own_name_and_skips_data_only_where_data_never_runs():
+    gate = jobs("ci.yml")["gate"]["steps"][1]
+    assert gate["env"]["REF"] == "${{ github.ref }}"
+    assert gate["env"]["DEFAULT_REF"] == "refs/heads/${{ github.event.repository.default_branch }}"
+    assert 'set -- --name "Tests and quality gate"\n' in gate["run"]
+    assert (
+        'if [ "$EVENT" = pull_request ] || [ "$REF" != "$DEFAULT_REF" ]; then\n'
+        '  set -- "$@" --may-skip data\n'
+    ) in gate["run"]
 
 
 def test_hosted_jobs_use_the_pinned_default_branch_commit():

@@ -125,7 +125,7 @@ The route guard fails a run if any of these is missing or invalid, so set them b
 
 The gate and tool settings are files in the repository, not variables: `ci/gates.toml` holds the coverage and mutation thresholds as whole percentages, and `ci/ruff.toml`, `ci/bandit.ini`, `ci/mypy.ini`, and `ci/coverage.toml` configure the checks. `ci/checks/uv.lock` pins the data-only tools. All of them are restricted paths. engsys reads `ci/gates.toml` from the checkout its own code comes from, so it runs from an editable install of a checkout, never from a built wheel.
 
-The pilot's mutation variables below stay in use by `pilot-ci.yml` until the cutover removes it.
+No workflow reads the pilot's variables below, or `ENGSYS_RUNNER_OPERATORS`, since the cutover removed `pilot-ci.yml`. `engsys config` still validates them, and #135 removes them.
 
 ### Override mutation shard defaults
 

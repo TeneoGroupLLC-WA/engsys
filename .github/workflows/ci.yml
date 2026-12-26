@@ -3,15 +3,18 @@
 # on the host pool with the trusted tools. Report readers and planners run on GitHub-hosted
 # runners with one pinned commit of the default branch. See docs/ci-cd.md and
 # docs/ci-cd-engsys.md.
-#
-# Until pilot-ci.yml is removed, this workflow runs on pull requests only, so no commit on
-# main carries two checks with the same name. The cutover adds push, schedule and
-# workflow_dispatch.
 name: Tests and quality
 
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+  # Weekly, to rescan dependencies and secrets against new advisories and to score
+  # mutation over the whole package.
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -19,8 +22,11 @@ defaults:
   run:
     shell: bash
 
+# A pull request's newer push cancels its older run. On a branch, each event has its own
+# group, so a scheduled or manual run never displaces a waiting push run, whose result a
+# release needs.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -383,15 +389,19 @@ jobs:
           persist-credentials: false
           sparse-checkout: ci/gate.py
           sparse-checkout-cone-mode: false
-      # Every needed job must succeed. Data checks are skipped on pull requests, and
-      # mutation jobs only when the verified plan has none.
+      # Every needed job must succeed. Data checks are skipped on pull requests and on
+      # other branches, as their job's condition says, and mutation jobs only when the
+      # verified plan has none.
       - env:
           ENGSYS_NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
           JOBS: ${{ needs.plan.outputs.jobs }}
         run: |
-          # The default branch's gate.py knows this gate as "CI gate" until the cutover.
-          set -- --name "CI gate"
-          if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi
+          set -- --name "Tests and quality gate"
+          if [ "$EVENT" = pull_request ] || [ "$REF" != "$DEFAULT_REF" ]; then
+            set -- "$@" --may-skip data
+          fi
           if [ "$JOBS" = "[]" ]; then set -- "$@" --may-skip mutation; fi
           python3 -I trusted/ci/gate.py "$@"
