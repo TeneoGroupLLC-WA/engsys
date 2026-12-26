@@ -142,6 +142,22 @@ def test_the_latest_run_decides():
         vp.verify(github(runs=[run(), same_time]), ENV)
 
 
+def test_a_rerun_turns_a_passed_check_red():
+    def body(runs, jobs=None, calls=None):
+        return vp.check_run(vp.result_for(github(runs=runs, jobs=jobs, calls=calls), ENV), HEAD)
+
+    assert body([run(run_attempt=1)])["conclusion"] == "success"
+    rerunning = body([run(status="in_progress", conclusion=None)])
+    assert rerunning["conclusion"] == "failure"
+    assert rerunning["output"]["summary"] == "ci.yml run 7 is in_progress, no result."
+    assert body([run(conclusion="failure")])["conclusion"] == "failure"
+    calls = []
+    failed_job = body([run()], all_jobs(**{"Unit tests": "failure"}), calls)
+    assert failed_job["conclusion"] == "failure"
+    assert failed_job["output"]["summary"] == "ci.yml run 7 attempt 2: Unit tests: failure"
+    assert any(path.endswith("/runs/7/attempts/2/jobs") for path, _ in calls)
+
+
 @pytest.mark.parametrize("field", ["id", "run_attempt"])
 @pytest.mark.parametrize("value", [0, None, "7", True])
 def test_run_numbers_must_be_positive_integers(field, value):

@@ -127,7 +127,7 @@ GitHub blocks `pull_request_target` in a public repository unless an Actions pol
 
 - Enforcement: Active.
 - Workflows: `.github/workflows/pr-file-checks.yml` and `.github/workflows/release-check.yml`, each by its exact path.
-- Restrict events: `pull_request_target`.
+- Restrict events: `pull_request_target` and `workflow_run`. `Release check` also runs on `workflow_run`, so that a rerun of `main`'s CI updates its check.
 
 Do not choose every workflow. The list of events is an allowlist, so the policy would block every other event for each workflow that it names.
 
@@ -166,8 +166,9 @@ Give an administrator a bypass on each ruleset for emergencies. Do not give a by
 4. Open a pull request that lowers a threshold in `ci/thresholds.json`. Make sure that `Threshold changes` fails. A maintainer approves the current commit, and then reruns `PR file checks`, because an approval does not start a new run. Make sure that `Threshold changes` and `File checks gate` then pass.
 5. Merge a pull request, and make sure that `Tests and quality` runs on the push to `main`.
 6. Open a release pull request from `main` into `prod`. Make sure that the release App posts `example / main CI verified`.
-7. Push a new commit to `main` while the release pull request is open. Make sure that the pull request cannot merge until the check passes for the new commit. The release check runs when the pull request changes, not when CI finishes, so if it ran before `main`'s CI finished, rerun the release check after CI passes.
-8. Run `Runner pool test` for each pool from the Actions tab.
+7. Push a new commit to `main` while the release pull request is open. Make sure that the pull request cannot merge until the check passes for the new commit. The release check runs again when `main`'s CI finishes, so a check that ran before CI finished is replaced.
+8. Rerun all jobs of `main`'s `Tests and quality` run for the released commit. Make sure that the check fails while the rerun runs, and then follows the rerun's result.
+9. Run `Runner pool test` for each pool from the Actions tab.
 
 ## Add a layer on top
 

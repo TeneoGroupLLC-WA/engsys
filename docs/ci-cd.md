@@ -154,7 +154,7 @@ The data-only lane runs short checks of a pull request on the persistent runners
 8. **The event is allowed for the lane's workflows only.** GitHub blocks `pull_request_target` on affected public repositories by default, unless an Actions policy allows it. Create an Actions policy at the repository or organization, under **Settings → Actions → Policies**:
    - **Enforcement:** Active.
    - **Workflows:** each workflow file that uses `pull_request_target`, by its exact path: the lane's workflows, and any other check that runs from the default branch, such as a secret-holding check or a promotion check. Never target every workflow: the event list is an allowlist, and it would block every other event for the workflows it targets.
-   - **Restrict events:** `pull_request_target`.
+   - **Restrict events:** `pull_request_target`, plus `workflow_run` when a promotion check also runs again after the default branch's CI is rerun or finishes.
 
    An organization's existing policy may already apply, so check the policy in force for each repository.
 

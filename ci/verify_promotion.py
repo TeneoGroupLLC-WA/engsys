@@ -17,6 +17,11 @@ passes only if all of these hold:
 
 It writes the result as JSON. It never fails silently: any error becomes a failing result.
 
+The workflow also runs it when a rerun of the default branch's push run of ``ci.yml``
+starts and when such a run finishes, with that run's commit as the head. It reads the
+latest attempt each time, so a rerun that is still running or that failed turns an
+earlier success on the commit into a failure.
+
 ``post`` reads that result and posts it as the check run, with the promotion App's
 short-lived token. A missing or unreadable result is posted as a failure.
 """
