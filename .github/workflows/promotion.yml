@@ -29,9 +29,10 @@ defaults:
     shell: bash
 
 # One group per commit for the events that can verify it, so the newest verification of
-# a commit cancels an older one that has not posted yet. Any other event, such as a
-# fork's pull request, a run that is not a push, or another workflow with the same name,
-# gets a group of its own, so it can never cancel a verification.
+# a commit cancels an older one that has not posted yet. The conditions match the verify
+# job's own. Any other event, such as a fork's pull request, another workflow with the
+# same name, or a first attempt's start, gets a group of its own, so it can never cancel
+# a verification.
 concurrency:
   group: >-
     promotion-${{ github.event_name == 'pull_request_target'
@@ -40,7 +41,10 @@ concurrency:
     || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push'
     && (github.event.workflow_run.path == '.github/workflows/ci.yml'
     || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@'))
+    && github.event.workflow_run.head_branch == github.event.repository.default_branch
     && github.event.workflow_run.head_repository.full_name == github.repository
+    && (github.event.action == 'completed'
+    || github.event.action == 'in_progress' && github.event.workflow_run.run_attempt > 1)
     && github.event.workflow_run.head_sha
     || github.run_id }}
   cancel-in-progress: true

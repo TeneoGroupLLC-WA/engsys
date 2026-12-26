@@ -34,7 +34,11 @@ def group(prefix, workflow):
         "&& github.event.pull_request.head.repo.full_name == github.repository "
         "&& github.event.pull_request.head.sha "
         f"|| github.event_name == 'workflow_run' && {ci_run(workflow)} "
-        f"&& {RUN}.head_repository.full_name == github.repository && {RUN}.head_sha "
+        f"&& {RUN}.head_branch == github.event.repository.default_branch "
+        f"&& {RUN}.head_repository.full_name == github.repository "
+        "&& (github.event.action == 'completed' "
+        f"|| github.event.action == 'in_progress' && {RUN}.run_attempt > 1) "
+        f"&& {RUN}.head_sha "
         "|| github.run_id }}"
     )
 
@@ -96,7 +100,11 @@ def test_engsys_rechecks_when_mains_ci_is_rerun_or_finishes():
     assert "verify_promotion.py verify" in verify["run"]
     assert token["if"] == "${{ !cancelled() }}"
     assert token["with"]["permission-checks"] == "write"
+    assert token["id"] == "token"
+    assert token["with"]["app-id"] == "${{ vars.PROMOTION_APP_ID }}"
+    assert token["with"]["private-key"] == "${{ secrets.PROMOTION_APP_KEY }}"
     assert post["if"] == "${{ !cancelled() }}"
+    assert post["env"]["ENGSYS_PROMOTION_TOKEN"] == "${{ steps.token.outputs.token }}"
     assert post["env"]["ENGSYS_HEAD_SHA"] == EITHER_SHA
     assert "verify_promotion.py post" in post["run"]
 
@@ -113,6 +121,7 @@ def test_the_starter_rechecks_the_same_way():
     assert flat(job["if"]) == "${{ " + verify_condition("tests-and-quality.yml") + " }}"
     assert job["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "read"}
     verify, token, post = job["steps"]
+    assert (verify["id"], token["id"]) == ("verify", "app")
     assert verify["env"]["HEAD"] == EITHER_SHA
     assert verify["env"]["EVENT"] == "${{ github.event_name }}"
     assert 'result("skipped"' in verify["run"]
@@ -122,5 +131,7 @@ def test_the_starter_rechecks_the_same_way():
         "${{ !cancelled() && steps.app.outcome == 'success' "
         "&& steps.verify.outputs.conclusion != 'skipped' }}"
     )
+    assert post["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
+    assert post["env"]["CONCLUSION"] == "${{ steps.verify.outputs.conclusion || 'failure' }}"
     assert post["env"]["HEAD"] == EITHER_SHA
     assert 'gh api "repos/$REPOSITORY/check-runs"' in post["run"]
