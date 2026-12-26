@@ -17,10 +17,14 @@ passes only if all of these hold:
 
 It writes the result as JSON. It never fails silently: any error becomes a failing result.
 
-The workflow also runs it when a rerun of the default branch's push run of ``ci.yml``
-starts and when such a run finishes, with that run's commit as the head. It reads the
-latest attempt each time, so a rerun that is still running or that failed turns an
-earlier success on the commit into a failure.
+The workflow also runs it on ``workflow_run``, when a rerun of the default branch's push
+run of ``ci.yml`` starts and when such a run finishes, with that run's commit as the head.
+It reads the latest attempt each time, so a rerun that is still running or that failed
+turns an earlier success on the commit into a failure. On any event but
+``pull_request_target``, a success counts only while an open pull request from the
+default branch into the deployment branch has that commit as its head. Without one, the
+result is ``skipped`` and nothing is posted, so a commit that no release names never gets
+a success. A failure is always posted.
 
 ``post`` reads that result and posts it as the check run, with the promotion App's
 short-lived token. A missing or unreadable result is posted as a failure.
@@ -113,6 +117,42 @@ def pages(fetch: Fetch, path: str, key: str, query: Mapping[str, str]) -> list[d
         page += 1
 
 
+def pulls(fetch: Fetch, path: str, query: Mapping[str, str]) -> list[dict[str, object]]:
+    """Every pull request of a paginated list, which GitHub returns as a bare array."""
+    items: list[dict[str, object]] = []
+    page = 1
+    while True:
+        batch = fetch(path, {**query, "per_page": str(PAGE), "page": str(page)})
+        if not isinstance(batch, list):
+            raise VerifyError("GitHub returned an unexpected pull request list.")
+        items.extend(mapping(item, "pull request") for item in batch)
+        if len(batch) < PAGE:
+            return items
+        page += 1
+
+
+def released(fetch: Fetch, repository: str, head: str, default: str, target: str) -> bool:
+    """Whether an open pull request from this repository's default branch into the
+    deployment branch has this commit as its head."""
+    owner = repository.split("/", 1)[0]
+    for pull in pulls(
+        fetch,
+        f"/repos/{repository}/pulls",
+        {"state": "open", "base": target, "head": f"{owner}:{default}"},
+    ):
+        source = mapping(pull.get("head"), "pull request")
+        base = mapping(pull.get("base"), "pull request")
+        repo = mapping(source.get("repo"), "pull request")
+        if (
+            source.get("sha") == head
+            and source.get("ref") == default
+            and str(repo.get("full_name", "")).lower() == repository.lower()
+            and base.get("ref") == target
+        ):
+            return True
+    return False
+
+
 def candidate(environ: Mapping[str, str]) -> tuple[str, str, str]:
     """Return (repository, head SHA, default branch) after checking the pull request's head."""
     repository = environ.get("GITHUB_REPOSITORY", "")
@@ -194,6 +234,18 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     problems = job_problems(jobs)
     if problems:
         raise VerifyError(f"ci.yml run {run_id} attempt {attempt}: " + "; ".join(problems))
+    if environ.get("GITHUB_EVENT_NAME", "") != "pull_request_target":
+        target = environ.get("ENGSYS_DEPLOYMENT_BRANCH", "")
+        if not BRANCH.fullmatch(target):
+            raise VerifyError("Missing or invalid ENGSYS_DEPLOYMENT_BRANCH.")
+        if not released(fetch, repository, head, default, target):
+            return {
+                "conclusion": "skipped",
+                "head_sha": head,
+                "title": "No release names this commit",
+                "summary": f"No open pull request from {default} into {target} has "
+                f"{head[:12]} as its head, so no success is posted.",
+            }
     return {
         "conclusion": "success",
         "head_sha": head,
@@ -289,6 +341,13 @@ def main(
         stored: object = json.loads(args.result.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         stored = None
+    if (
+        isinstance(stored, dict)
+        and stored.get("conclusion") == "skipped"
+        and stored.get("head_sha") == head
+    ):
+        print(f"Not posting {CHECK}: {stored.get('summary')}")
+        return 0
     body = check_run(stored, head)
     try:
         send(body, repository, token)
