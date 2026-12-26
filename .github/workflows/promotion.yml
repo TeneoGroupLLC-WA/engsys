@@ -30,14 +30,16 @@ defaults:
 
 # One group per commit for the events that can verify it, so the newest verification of
 # a commit cancels an older one that has not posted yet. Any other event, such as a
-# fork's pull request or a run of ci.yml that is not main's push run, gets a group of its
-# own, so it can never cancel a verification.
+# fork's pull request, a run that is not a push, or another workflow with the same name,
+# gets a group of its own, so it can never cancel a verification.
 concurrency:
   group: >-
     promotion-${{ github.event_name == 'pull_request_target'
     && github.event.pull_request.head.repo.full_name == github.repository
     && github.event.pull_request.head.sha
     || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push'
+    && (github.event.workflow_run.path == '.github/workflows/ci.yml'
+    || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@'))
     && github.event.workflow_run.head_repository.full_name == github.repository
     && github.event.workflow_run.head_sha
     || github.run_id }}

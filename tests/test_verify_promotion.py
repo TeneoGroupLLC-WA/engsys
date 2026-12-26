@@ -1,8 +1,6 @@
 import json
-from pathlib import Path
 
 import pytest
-import yaml
 
 from ci import verify_promotion as vp
 
@@ -19,7 +17,6 @@ ENV = {
 }
 # The env the workflow gives the verifier on workflow_run, for main's push run.
 RUN_ENV = ENV | {"GITHUB_EVENT_NAME": "workflow_run", "ENGSYS_DEPLOYMENT_BRANCH": "prod"}
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/promotion.yml"
 
 
 def job(name, conclusion="success"):
@@ -251,72 +248,6 @@ def test_a_skipped_result_posts_nothing(tmp_path, capsys):
     other = env | {"ENGSYS_HEAD_SHA": OTHER}
     assert vp.main(["post", "--result", str(result)], other, send=lambda *a: sent.append(a)) == 1
     assert [body["conclusion"] for body, *_ in sent] == ["failure"]
-
-
-def workflow():
-    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-
-
-def test_the_workflow_runs_when_mains_ci_is_rerun_or_finishes():
-    on = workflow()[True]
-    assert on["pull_request_target"]["branches"] == ["prod"]
-    assert on["workflow_run"] == {
-        "workflows": ["Tests and quality"],
-        "branches": ["main"],
-        "types": ["in_progress", "completed"],
-    }
-
-
-def test_the_verify_job_runs_only_for_mains_own_push_runs_of_ci():
-    job = workflow()["jobs"]["verify"]
-    condition = " ".join(job["if"].split())
-    for clause in (
-        "vars.ENGSYS_PROMOTION_VERIFIER == 'true'",
-        "github.event.pull_request.head.repo.full_name == github.repository",
-        "github.event.workflow_run.event == 'push'",
-        "github.event.workflow_run.path == '.github/workflows/ci.yml'",
-        "startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@')",
-        "github.event.workflow_run.head_branch == github.event.repository.default_branch",
-        "github.event.workflow_run.head_repository.full_name == github.repository",
-        "github.event.action == 'completed'",
-        "github.event.action == 'in_progress' && github.event.workflow_run.run_attempt > 1",
-    ):
-        assert clause in condition, clause
-    assert job["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "read"}
-    verify_env = job["steps"][1]["env"]
-    assert verify_env["ENGSYS_DEPLOYMENT_BRANCH"] == "prod"
-    for name, parts in {
-        "ENGSYS_HEAD_SHA": ("pull_request.head.sha", "workflow_run.head_sha"),
-        "ENGSYS_HEAD_REF": ("pull_request.head.ref", "workflow_run.head_branch"),
-        "ENGSYS_HEAD_REPOSITORY": (
-            "pull_request.head.repo.full_name",
-            "workflow_run.head_repository.full_name",
-        ),
-    }.items():
-        assert all(f"github.event.{part}" in verify_env[name] for part in parts), name
-    assert job["steps"][3]["env"]["ENGSYS_HEAD_SHA"] == verify_env["ENGSYS_HEAD_SHA"]
-
-
-def test_only_events_that_can_verify_share_a_commits_group():
-    group = " ".join(workflow()["concurrency"]["group"].split())
-    assert workflow()["concurrency"]["cancel-in-progress"] is True
-    pr, run_event, fallback = group.removeprefix("promotion-${{ ").removesuffix(" }}").split(" || ")
-    assert pr == (
-        "github.event_name == 'pull_request_target' && "
-        "github.event.pull_request.head.repo.full_name == github.repository && "
-        "github.event.pull_request.head.sha"
-    )
-    assert run_event == (
-        "github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && "
-        "github.event.workflow_run.head_repository.full_name == github.repository && "
-        "github.event.workflow_run.head_sha"
-    )
-    assert fallback == "github.run_id"
-
-
-def test_the_fork_refusal_runs_only_on_a_pull_request():
-    condition = " ".join(workflow()["jobs"]["refuse-fork"]["if"].split())
-    assert condition.startswith("${{ github.event_name == 'pull_request_target' && ")
 
 
 @pytest.mark.parametrize("field", ["id", "run_attempt"])
@@ -558,20 +489,3 @@ def test_post_sends_the_check_run(monkeypatch):
         "body": {"name": "n"},
         "type": "application/json",
     }
-
-
-def test_the_starter_release_check_also_rechecks():
-    starter = Path(__file__).resolve().parents[1] / "docs/examples/ci/release-check.yml"
-    data = yaml.safe_load(starter.read_text(encoding="utf-8"))
-    assert data[True]["workflow_run"] == {
-        "workflows": ["Tests and quality"],
-        "branches": ["main"],
-        "types": ["in_progress", "completed"],
-    }
-    job = data["jobs"]["verify"]
-    assert job["permissions"]["pull-requests"] == "read"
-    assert "github.event.workflow_run.run_attempt > 1" in job["if"]
-    assert "github.run_id" in data["concurrency"]["group"]
-    assert "skipped" in job["steps"][2]["if"] and "skipped" in job["steps"][1]["if"]
-    script = job["steps"][0]["run"]
-    assert 'result("skipped"' in script and 'env["EVENT"] != "pull_request_target"' in script

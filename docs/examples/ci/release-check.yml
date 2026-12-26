@@ -39,6 +39,8 @@ concurrency:
     && github.event.pull_request.head.repo.full_name == github.repository
     && github.event.pull_request.head.sha
     || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push'
+    && (github.event.workflow_run.path == '.github/workflows/tests-and-quality.yml'
+    || startsWith(github.event.workflow_run.path, '.github/workflows/tests-and-quality.yml@'))
     && github.event.workflow_run.head_repository.full_name == github.repository
     && github.event.workflow_run.head_sha
     || github.run_id }}
