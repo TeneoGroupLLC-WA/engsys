@@ -79,7 +79,8 @@ def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None):
         if path == f"/repos/{REPO}/pulls":
             assert query["state"] == "open" and query["base"] == "prod"
             assert query["head"] == "example-org:main"
-            return open_pulls if query["page"] == "1" else []
+            page = int(query["page"])
+            return open_pulls[(page - 1) * 100 : page * 100]
         raise AssertionError(path)
 
     return fetch
@@ -198,8 +199,10 @@ def test_a_pull_request_event_needs_no_lookup():
 def test_any_other_event_passes_only_a_commit_that_a_release_names(event):
     env = RUN_ENV | {"GITHUB_EVENT_NAME": event}
     assert vp.verify(github(), env)["conclusion"] == "success"
+    calls = []
     later = [release(head__sha=OTHER)] * 100 + [release()]
-    assert vp.verify(github(open_pulls=later), env)["conclusion"] == "success"
+    assert vp.verify(github(open_pulls=later, calls=calls), env)["conclusion"] == "success"
+    assert [q["page"] for path, q in calls if path.endswith("/pulls")] == ["1", "2"]
     for pulls in (
         [],
         [release(head__sha=OTHER)],
