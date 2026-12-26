@@ -2,9 +2,7 @@
 expressions inside scripts, gates that need every job, and no duplicate check names."""
 
 import importlib.util
-import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -214,30 +212,6 @@ def test_ci_runs_data_checks_on_every_main_event_and_the_gate_requires_them():
     # Only a pull request may skip the data checks.
     assert gate["run"].count("--may-skip data") == 1
     assert 'if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi\n' in gate["run"]
-
-
-def refusal(event: str, ref: str, default: str = "main") -> int:
-    """Run the refusal step's script as the workflow would, and return its exit status."""
-    script = jobs("ci.yml")["route"]["steps"][0]["run"]
-    env = {"PATH": os.environ["PATH"], "EVENT": event, "REF": ref, "DEFAULT": default}
-    return subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
-
-
-def test_ci_refuses_a_manual_run_from_another_branch():
-    first = jobs("ci.yml")["route"]["steps"][0]
-    assert first["name"] == "Refuse a manual run from another branch"
-    assert "if" not in first
-    assert first["env"] == {
-        "EVENT": "${{ github.event_name }}",
-        "REF": "${{ github.ref }}",
-        "DEFAULT": "${{ github.event.repository.default_branch }}",
-    }
-    assert refusal("workflow_dispatch", "refs/heads/feature") == 1
-    # A branch named like the default branch in other letters is another branch.
-    assert refusal("workflow_dispatch", "refs/heads/Main") == 1
-    assert refusal("workflow_dispatch", "refs/heads/main") == 0
-    for event in ("push", "schedule", "pull_request"):
-        assert refusal(event, "refs/pull/1/merge") == 0
 
 
 def test_hosted_jobs_use_the_pinned_default_branch_commit():

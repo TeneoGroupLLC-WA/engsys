@@ -140,6 +140,12 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
     event = values.get("GITHUB_EVENT_NAME", "")
     if event not in allowed_events(values):
         raise RouteError(f"Event {event or '(none)'} is not allowed for this workflow.")
+    # A manual run from another branch would pin the default branch's moving tip, so a
+    # rerun could judge the same commit with other code. The comparison is exact.
+    if event == "workflow_dispatch" and values.get("GITHUB_REF", "") != (
+        f"refs/heads/{default_branch(values)}"
+    ):
+        raise RouteError("Start a manual run from the default branch.")
     visibility = values.get("ENGSYS_REPOSITORY_VISIBILITY", "")
     if visibility not in {"public", "private", "internal"}:
         raise RouteError("Missing or invalid ENGSYS_REPOSITORY_VISIBILITY.")

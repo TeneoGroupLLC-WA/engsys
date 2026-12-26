@@ -47,22 +47,9 @@ jobs:
       min-mutants-per-shard: ${{ steps.route.outputs.min-mutants-per-shard }}
       trusted-sha: ${{ steps.pin.outputs.trusted-sha }}
     steps:
-      # Only a pull request runs from another branch. A manual run from one would pin the
-      # default branch's moving tip, so a rerun could judge the same commit differently.
-      # The shell compares exactly: an expression's == ignores case, so it would let a
-      # branch named like the default branch in other letters through.
-      - name: Refuse a manual run from another branch
-        env:
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          DEFAULT: ${{ github.event.repository.default_branch }}
-        run: |
-          if [ "$EVENT" = workflow_dispatch ] && [ "$REF" != "refs/heads/$DEFAULT" ]; then
-            echo "Run this workflow from the default branch." >&2
-            exit 1
-          fi
       # A pull request's base commit, or a default-branch event's own commit, is fixed for
-      # the run, so a full rerun pins the same trusted commit.
+      # the run, so a full rerun pins the same trusted commit. Route refuses a manual run
+      # from another branch, which would fall back to the default branch's moving tip.
       - name: Check out the default branch into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -706,3 +706,32 @@ def test_private_repositories_need_the_host_pool() -> None:
         ENGSYS_GITHUB_RUNNER_GROUP=None,
     )
     assert failure(values) == "This run needs ENGSYS_RUNNER_LABEL and ENGSYS_GITHUB_RUNNER_GROUP."
+
+
+@pytest.mark.parametrize(
+    "ref", ["refs/heads/feature", "refs/heads/Main", "refs/heads/main/x", "", None]
+)
+def test_a_manual_run_must_start_from_the_default_branch(ref: str | None) -> None:
+    values = reviewed(GITHUB_EVENT_NAME="workflow_dispatch")
+    if ref is None:
+        values.pop("GITHUB_REF")
+    else:
+        values["GITHUB_REF"] = ref
+    assert failure(values) == "Start a manual run from the default branch."
+
+
+def test_a_manual_run_follows_the_configured_default_branch() -> None:
+    values = reviewed(
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        ENGSYS_DEFAULT_BRANCH="release/v2",
+        GITHUB_REF="refs/heads/release/v2",
+    )
+    assert route.route(values)["data-runner"] == HOST
+    values["GITHUB_REF"] = "refs/heads/main"
+    assert failure(values) == "Start a manual run from the default branch."
+
+
+@pytest.mark.parametrize("event", ["push", "schedule"])
+def test_other_events_off_the_default_branch_are_not_refused(event: str) -> None:
+    values = reviewed(GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/feature")
+    assert route.route(values)["data-runner"] == VM
