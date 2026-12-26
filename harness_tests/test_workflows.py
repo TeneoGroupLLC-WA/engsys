@@ -2,7 +2,9 @@
 expressions inside scripts, gates that need every job, and no duplicate check names."""
 
 import importlib.util
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -212,6 +214,41 @@ def test_ci_runs_data_checks_on_every_main_event_and_the_gate_requires_them():
     # Only a pull request may skip the data checks.
     assert gate["run"].count("--may-skip data") == 1
     assert 'if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi\n' in gate["run"]
+
+
+def refusal(event: str, ref: str, default: str = "main") -> int:
+    """Run the refusal step's script as the workflow would, and return its exit status."""
+    script = jobs("ci.yml")["route"]["steps"][0]["run"]
+    env = {"PATH": os.environ["PATH"], "EVENT": event, "REF": ref, "DEFAULT": default}
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
+
+
+def test_ci_refuses_a_run_from_another_branch_before_any_checkout():
+    route = jobs("ci.yml")["route"]
+    first = route["steps"][0]
+    assert first["name"] == "Refuse a run from another branch"
+    assert "if" not in first
+    assert "uses" not in first
+    assert first["env"] == {
+        "EVENT": "${{ github.event_name }}",
+        "REF": "${{ github.ref }}",
+        "DEFAULT": "${{ github.event.repository.default_branch }}",
+    }
+    for event in ("workflow_dispatch", "push", "schedule"):
+        for ref in ("refs/heads/feature", "refs/heads/Main", "refs/tags/main", ""):
+            assert refusal(event, ref) == 1, (event, ref)
+        assert refusal(event, "refs/heads/main") == 0, event
+    assert refusal("workflow_dispatch", "refs/heads/release/v2", "release/v2") == 0
+    assert refusal("workflow_dispatch", "refs/heads/main", "release/v2") == 1
+    assert refusal("pull_request", "refs/pull/1/merge") == 0
+
+
+def test_no_ci_job_or_step_continues_on_error():
+    """A refused or failed step must fail its job, so nothing runs on missing outputs."""
+    for name, job in jobs("ci.yml").items():
+        assert "continue-on-error" not in job, name
+        for item in job.get("steps", []):
+            assert "continue-on-error" not in item, (name, item.get("name"))
 
 
 def test_hosted_jobs_use_the_pinned_default_branch_commit():

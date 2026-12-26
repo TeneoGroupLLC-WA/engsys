@@ -47,9 +47,24 @@ jobs:
       min-mutants-per-shard: ${{ steps.route.outputs.min-mutants-per-shard }}
       trusted-sha: ${{ steps.pin.outputs.trusted-sha }}
     steps:
+      # Before any checkout: an event other than a pull request must run on the default
+      # branch, compared exactly. The checkout below compares with an expression, whose ==
+      # ignores case, so a branch named like the default branch in other letters would
+      # otherwise supply trusted/ and with it the guard. It needs no repository code.
+      - name: Refuse a run from another branch
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+
+          if os.environ["EVENT"] != "pull_request" and os.environ["REF"] != "refs/heads/" + os.environ["DEFAULT"]:
+              raise SystemExit("Start this run from the default branch.")
+          PYTHON
       # A pull request's base commit, or a default-branch event's own commit, is fixed for
-      # the run, so a full rerun pins the same trusted commit. Route refuses a manual run
-      # from another branch, which would fall back to the default branch's moving tip.
+      # the run, so a full rerun pins the same trusted commit.
       - name: Check out the default branch into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

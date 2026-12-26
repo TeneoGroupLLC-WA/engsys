@@ -709,7 +709,8 @@ def test_private_repositories_need_the_host_pool() -> None:
 
 
 @pytest.mark.parametrize(
-    "ref", ["refs/heads/feature", "refs/heads/Main", "refs/heads/main/x", "", None]
+    "ref",
+    ["refs/heads/feature", "refs/heads/Main", "refs/heads/main/x", "refs/tags/main", "", None],
 )
 def test_a_manual_run_must_start_from_the_default_branch(ref: str | None) -> None:
     values = reviewed(GITHUB_EVENT_NAME="workflow_dispatch")
