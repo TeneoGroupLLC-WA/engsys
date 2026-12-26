@@ -250,7 +250,7 @@ PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env
 PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env --apply
 ```
 
-The builder checks both downloads against their digests and writes `base-<UTC time>.qcow2` next to `ENGSYS_VM_IMAGE`, readable by `ENGSYS_VM_GROUP`. It prints the new `ENGSYS_VM_IMAGE` and `ENGSYS_VM_IMAGE_SHA256`. Put them in `.env` and rerun the VM installer with `--apply --restart`, which waits for running VM jobs to finish. Keep the previous image until the new one has run jobs, so you can roll back by restoring its two settings. Never replace or edit an image file in place: running VMs read it as their backing file, and the controller verifies a file only before it boots it.
+The builder checks both downloads against their digests and writes `base-<UTC time>.qcow2` next to `ENGSYS_VM_IMAGE`, readable by `ENGSYS_VM_GROUP`. It prints the unit files that the image enables, and each boot entry in `grub.cfg` with its kernel line. It stops if it cannot read them. Read them before you use the image: a unit that a job does not need takes memory from every job. It then prints the new `ENGSYS_VM_IMAGE` and `ENGSYS_VM_IMAGE_SHA256`. Put them in `.env` and rerun the VM installer with `--apply --restart`, which waits for running VM jobs to finish. Keep the previous image until the new one has run jobs, so you can roll back by restoring its two settings. Never replace or edit an image file in place: running VMs read it as their backing file, and the controller verifies a file only before it boots it.
 
 Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/engsys-vm.pyz network check`.
 
