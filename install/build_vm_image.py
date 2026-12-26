@@ -95,33 +95,26 @@ MASKED = (
 # The crash reporter stays installed, because the server metapackage depends on it: its
 # services are masked and the core pattern below replaces its own.
 CRASH_PACKAGES = ("kdump-tools", "linux-crashdump")
-GRUB_DEFAULTS = "/etc/default"
 GRUB_BOOT = "/boot/grub"
-# On a GRUB_CMDLINE_LINUX line, remove crashkernel= up to the next space or quote. The quote
-# trick puts a single quote inside the single-quoted script.
-NO_CRASH_KERNEL_SED = (
-    "/^[[:space:]]*(export[[:space:]]+)?GRUB_CMDLINE_LINUX(_DEFAULT)?=/ "
-    "s/[[:space:]]*crashkernel=[^[:space:]\"'\"'\"']*//g"
-)
-# Remove a crash kernel's memory reservation from the kernel command line. Only the
-# GRUB_CMDLINE_LINUX settings change, and the build fails if a boot entry still has it.
+# Make sure that no boot entry reserves memory for a crash kernel. The crash-kernel packages
+# add the reservation through their own GRUB file, which purging them removes, so a
+# regeneration drops it. The check reads every line of grub.cfg that is not a comment,
+# continued lines included. It does not read custom.cfg or files that grub.cfg sources, which
+# a cloud image does not have. If the reservation remains, the build stops: the GRUB settings
+# need a manual edit.
 NO_CRASH_KERNEL = f"""set -e
-for file in {GRUB_DEFAULTS}/grub {GRUB_DEFAULTS}/grub.d/*.cfg; do
-  [ -f "$file" ] || continue
-  sed -E '{NO_CRASH_KERNEL_SED}' "$file" > "$file.engsys"
-  cat "$file.engsys" > "$file"
-  rm "$file.engsys"
-done
 reserved() {{
-  files={GRUB_BOOT}/grub.cfg
-  if [ -e {GRUB_BOOT}/custom.cfg ]; then files="$files {GRUB_BOOT}/custom.cfg"; fi
+  if [ ! -r {GRUB_BOOT}/grub.cfg ]; then echo "Cannot read the GRUB configuration." >&2; exit 2; fi
   status=0
-  grep -E -q '^[[:space:]]*linux[[:space:]].*crashkernel=' $files || status=$?
-  if [ "$status" -gt 1 ]; then echo "Cannot read the GRUB configuration." >&2; exit 2; fi
+  grep -v -E '^[[:space:]]*#' {GRUB_BOOT}/grub.cfg | grep -q 'crashkernel=' || status=$?
   [ "$status" -eq 0 ]
 }}
 if reserved; then update-grub; fi
-if reserved; then echo "A boot entry still reserves memory for a crash kernel." >&2; exit 1; fi
+if reserved; then
+  echo "A boot entry still reserves memory for a crash kernel." >&2
+  echo "Remove crashkernel= from the GRUB settings in the cloud image." >&2
+  exit 1
+fi
 """
 # No process writes a core file, including the container engine, whose unit raises its limit.
 NO_CORE_SYSCTL = "kernel.core_pattern=|/bin/false\nfs.suid_dumpable=0\n"
@@ -261,7 +254,7 @@ if [ -n "$installed" ]; then dpkg --purge $installed; fi
 
 
 REPORT_UNITS = "Enabled unit files:"
-REPORT_KERNEL = "Kernel lines in grub.cfg, one for each boot entry:"
+REPORT_KERNEL = "Boot entries in grub.cfg and their kernel lines:"
 
 
 def report() -> str:
@@ -272,22 +265,25 @@ def report() -> str:
     folder = Path(REPORT).parent
     return f"""set -e
 mkdir -p {folder}
-systemctl list-unit-files --state=enabled --no-legend --no-pager > {folder}/units
-grep -q '^{GUEST_UNIT.replace(".", "[.]")}[[:space:]]' {folder}/units
-grep -E '^[[:space:]]*linux[[:space:]]' {GRUB_BOOT}/grub.cfg > {folder}/kernel
+scratch=$(mktemp -d)
+systemctl list-unit-files --state=enabled --no-legend --no-pager > "$scratch/units"
+grep -q '^{GUEST_UNIT.replace(".", "[.]")}[[:space:]]' "$scratch/units"
+grep -E '^[[:space:]]*(menuentry|submenu|linux)[[:space:]]' {GRUB_BOOT}/grub.cfg > "$scratch/kernel"
 {{
   echo '{REPORT_UNITS}'
-  awk '{{print "  " $1}}' {folder}/units
+  awk '{{print "  " $1}}' "$scratch/units"
   echo '{REPORT_KERNEL}'
-  sed 's/^[[:space:]]*/  /' {folder}/kernel
+  sed 's/^[[:space:]]*/  /' "$scratch/kernel"
 }} > {REPORT}
-rm {folder}/units {folder}/kernel
+rm -r "$scratch"
 """
 
 
 def checked_report(text: str) -> str:
     """The report as virt-cat read it, if it has both sections and lists the guest's unit."""
-    if REPORT_UNITS not in text or REPORT_KERNEL not in text or f"  {GUEST_UNIT}\n" not in text:
+    units, _, kernel = text.partition(f"{REPORT_KERNEL}\n")
+    complete = units.startswith(f"{REPORT_UNITS}\n") and f"  {GUEST_UNIT}\n" in units
+    if not complete or not any(line.lstrip().startswith("linux ") for line in kernel.splitlines()):
         raise InstallError(f"The image report in {REPORT} is incomplete.")
     return text
 
