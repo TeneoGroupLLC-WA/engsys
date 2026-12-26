@@ -241,6 +241,8 @@ def test_ci_refuses_a_run_from_another_branch_before_any_checkout():
     assert refusal("workflow_dispatch", "refs/heads/release/v2", "release/v2") == 0
     assert refusal("workflow_dispatch", "refs/heads/main", "release/v2") == 1
     assert refusal("pull_request", "refs/pull/1/merge") == 0
+    # No step overrides the implicit success() condition, so a refusal stops the job.
+    assert all("if" not in item for item in route["steps"])
 
 
 def test_no_ci_job_or_step_continues_on_error():
