@@ -13,7 +13,10 @@ ENV = {
     "ENGSYS_HEAD_REF": "main",
     "ENGSYS_HEAD_REPOSITORY": "Example-Org/Example",
     "ENGSYS_DEFAULT_BRANCH": "main",
+    "GITHUB_EVENT_NAME": "pull_request_target",
 }
+# The env the workflow gives the verifier on workflow_run, for main's push run.
+RUN_ENV = ENV | {"GITHUB_EVENT_NAME": "workflow_run", "ENGSYS_DEPLOYMENT_BRANCH": "prod"}
 
 
 def job(name, conclusion="success"):
@@ -43,9 +46,22 @@ def run(**changes):
     return base
 
 
-def github(runs=None, jobs=None, tip=HEAD, calls=None):
+def release(**changes):
+    pull = {
+        "head": {"sha": HEAD, "ref": "main", "repo": {"full_name": "Example-Org/Example"}},
+        "base": {"ref": "prod"},
+    }
+    for key, value in changes.items():
+        part, field = key.split("__")
+        pull[part][field] = value
+    return pull
+
+
+def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None):
+    """A fake GitHub. jobs is one attempt's list, or a mapping of attempt to list."""
     runs = [run()] if runs is None else runs
     jobs = all_jobs() if jobs is None else jobs
+    open_pulls = [release()] if open_pulls is None else open_pulls
 
     def fetch(path, query):
         if calls is not None:
@@ -57,7 +73,15 @@ def github(runs=None, jobs=None, tip=HEAD, calls=None):
             assert query["head_sha"] == HEAD
             return {"workflow_runs": runs if query["page"] == "1" else []}
         if path.startswith(f"/repos/{REPO}/actions/runs/"):
-            return {"jobs": jobs if query["page"] == "1" else []}
+            attempt = int(path.split("/attempts/")[1].split("/")[0])
+            listed = jobs.get(attempt, []) if isinstance(jobs, dict) else jobs
+            return {"jobs": listed if query["page"] == "1" else []}
+        if path == f"/repos/{REPO}/pulls":
+            assert query["state"] == "open" and query["base"] == "prod"
+            assert query["head"] == "example-org:main"
+            assert query["per_page"] == "100"
+            page = int(query["page"])
+            return open_pulls[(page - 1) * 100 : page * 100]
         raise AssertionError(path)
 
     return fetch
@@ -140,6 +164,94 @@ def test_the_latest_run_decides():
     same_time = run(id=11, created_at="2026-12-25T10:00:00Z", conclusion="failure")
     with pytest.raises(vp.VerifyError, match="run 11"):
         vp.verify(github(runs=[run(), same_time]), ENV)
+
+
+@pytest.mark.parametrize("env", [ENV, RUN_ENV])
+def test_a_rerun_turns_a_passed_check_red(env):
+    attempts = {1: all_jobs(), 2: all_jobs(**{"Unit tests": "failure"})}
+
+    def body(runs):
+        return vp.check_run(vp.result_for(github(runs=runs, jobs=attempts), env), HEAD)
+
+    assert body([run(run_attempt=1)])["conclusion"] == "success"
+    rerunning = body([run(status="in_progress", conclusion=None)])
+    assert rerunning["conclusion"] == "failure"
+    assert rerunning["output"]["summary"] == "ci.yml run 7 is in_progress, no result."
+    assert body([run(conclusion="failure")])["conclusion"] == "failure"
+    failed_job = body([run()])
+    assert failed_job["conclusion"] == "failure"
+    assert failed_job["output"]["summary"] == "ci.yml run 7 attempt 2: Unit tests: failure"
+
+
+def test_each_attempt_is_judged_by_its_own_jobs():
+    attempts = {1: all_jobs(**{"Unit tests": "failure"}), 2: all_jobs()}
+    assert vp.verify(github(runs=[run()], jobs=attempts), ENV)["conclusion"] == "success"
+    with pytest.raises(vp.VerifyError, match="attempt 1: Unit tests: failure"):
+        vp.verify(github(runs=[run(run_attempt=1)], jobs=attempts), ENV)
+
+
+def test_a_pull_request_event_needs_no_lookup():
+    calls = []
+    assert vp.verify(github(calls=calls, open_pulls=[]), ENV)["conclusion"] == "success"
+    assert not any(path.endswith("/pulls") for path, _ in calls)
+
+
+@pytest.mark.parametrize("event", ["workflow_run", "", "push"])
+def test_any_other_event_passes_only_a_commit_that_a_release_names(event):
+    env = RUN_ENV | {"GITHUB_EVENT_NAME": event}
+    assert vp.verify(github(), env)["conclusion"] == "success"
+    calls = []
+    later = [release(head__sha=OTHER)] * 100 + [release()]
+    assert vp.verify(github(open_pulls=later, calls=calls), env)["conclusion"] == "success"
+    assert [q["page"] for path, q in calls if path.endswith("/pulls")] == ["1", "2"]
+    for pulls in (
+        [],
+        [release(head__sha=OTHER)],
+        [release(head__ref="feature")],
+        [release(head__repo={"full_name": "someone/example"})],
+        [release(base__ref="main")],
+    ):
+        result = vp.verify(github(open_pulls=pulls), env)
+        assert result == {
+            "conclusion": "skipped",
+            "head_sha": HEAD,
+            "title": "No release names this commit",
+            "summary": f"No open pull request from main into prod has {HEAD[:12]} as its head, "
+            "so no success is posted.",
+        }
+
+
+def test_a_failure_needs_no_release(tmp_path):
+    result = vp.result_for(github(tip=OTHER, open_pulls=[]), RUN_ENV)
+    assert result["conclusion"] == "failure"
+
+
+@pytest.mark.parametrize("target", ["", "bad branch"])
+def test_the_deployment_branch_is_required_off_a_pull_request(target):
+    with pytest.raises(vp.VerifyError, match="ENGSYS_DEPLOYMENT_BRANCH"):
+        vp.verify(github(), RUN_ENV | {"ENGSYS_DEPLOYMENT_BRANCH": target})
+
+
+@pytest.mark.parametrize("reply", [{"pulls": []}, [None], [{"head": None, "base": {}}]])
+def test_an_unexpected_pull_request_list_fails(reply):
+    def fetch(path, query):
+        return reply if path.endswith("/pulls") else github()(path, query)
+
+    with pytest.raises(vp.VerifyError, match="unexpected pull request"):
+        vp.verify(fetch, RUN_ENV)
+
+
+def test_a_skipped_result_posts_nothing(tmp_path, capsys):
+    result = tmp_path / "r.json"
+    assert vp.main(["verify", "--result", str(result)], RUN_ENV, github(open_pulls=[])) == 0
+    sent = []
+    env = RUN_ENV | {"ENGSYS_PROMOTION_TOKEN": "tok"}
+    assert vp.main(["post", "--result", str(result)], env, send=lambda *a: sent.append(a)) == 0
+    assert sent == []
+    assert "Not posting engsys / main CI verified: No open pull request" in capsys.readouterr().out
+    other = env | {"ENGSYS_HEAD_SHA": OTHER}
+    assert vp.main(["post", "--result", str(result)], other, send=lambda *a: sent.append(a)) == 1
+    assert [body["conclusion"] for body, *_ in sent] == ["failure"]
 
 
 @pytest.mark.parametrize("field", ["id", "run_attempt"])
