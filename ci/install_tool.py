@@ -107,7 +107,7 @@ def install(directory: Path, fetch: Download = download, name: str = "gitleaks")
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(data)
         # The umask can narrow the mode that open() set, so set it again.
-        os.fchmod(stream.fileno(), 0o755)
+        os.fchmod(stream.fileno(), 0o755)  # nosec B103 - an installed tool must be executable
     return target
 
 
