@@ -1,0 +1,245 @@
+# Starter workflow: PR file checks.
+# Copy to .github/workflows/pr-file-checks.yml. See docs/ci-setup-guide.md.
+#
+# GitHub runs the default branch's copy of this file on pull_request_target, so a pull
+# request cannot change these checks. The jobs never run anything from the pull request:
+# the tools and their settings come from the default branch, and the pull request's files
+# are only read.
+name: PR file checks
+
+on:
+  pull_request_target:
+    branches: [main]
+    # "edited" covers a pull request that is moved to main without a new commit.
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: pr-file-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  route:
+    name: Choose runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      runner: ${{ steps.route.outputs.runner }}
+    steps:
+      - name: Choose the runner for the checks
+        id: route
+        env:
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+          # A JSON runs-on value, for example
+          # {"group": "example-host-group", "labels": ["self-hosted", "example-host-pool"]}
+          HOST_RUNNER: ${{ vars.CI_HOST_RUNNER }}
+          HOSTED_RUNNER: '"ubuntu-24.04"'
+          FALLBACK: ${{ vars.CI_FALLBACK }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os
+          own = os.environ["HEAD_REPOSITORY"] == os.environ["REPOSITORY"]
+          # An outsider's pull request, from a fork, always uses GitHub's runners.
+          use_host = own and not os.environ["FALLBACK"] and os.environ["HOST_RUNNER"]
+          runner = os.environ["HOST_RUNNER"] if use_host else os.environ["HOSTED_RUNNER"]
+          json.loads(runner)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"runner={runner}", file=out)
+          PYTHON
+
+  # Each check is its own job, not a matrix leg: a matrix reports one combined result,
+  # which can hide a leg that was cancelled before it started.
+  lint:
+    name: Lint (Ruff)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: lint
+    steps: &check-steps
+      - name: Check out the default branch into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Install the tools from the default branch's hash-pinned list
+        run: |
+          python3 -I -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --no-deps --require-hashes \
+            -r trusted/ci/tools-requirements.txt
+      - name: Install Gitleaks, checked against its published SHA-256
+        if: ${{ env.CHECK == 'secrets' }}
+        env:
+          VERSION: "8.30.1"
+          SHA256: "<the SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz>"
+        run: |
+          url="https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/gitleaks.tgz" "$url"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tgz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP/tools/bin" gitleaks
+      - name: Fetch the pull request's files as data
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          TOKEN: ${{ github.token }}
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git init --quiet --bare "$RUNNER_TEMP/subject.git"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git --git-dir "$RUNNER_TEMP/subject.git" -c "http.extraHeader=$auth" \
+            fetch --quiet --no-tags "$SERVER/$REPOSITORY" "$HEAD" "$BASE"
+          # Refuse symbolic links and submodules, so no tool follows a link out of subject/.
+          if git --git-dir "$RUNNER_TEMP/subject.git" ls-tree -r --full-tree "$HEAD" \
+              | awk '$1 == "120000" || $1 == "160000" { found = 1 } END { exit !found }'; then
+            echo "The pull request holds a symbolic link or a submodule." >&2
+            exit 1
+          fi
+          # Write every file. The fresh repository defines no filter, so no attribute in the
+          # pull request can run a command, and nothing is left out.
+          mkdir "$RUNNER_TEMP/subject"
+          git --git-dir "$RUNNER_TEMP/subject.git" --work-tree "$RUNNER_TEMP/subject" read-tree "$HEAD"
+          git --git-dir "$RUNNER_TEMP/subject.git" --work-tree "$RUNNER_TEMP/subject" checkout-index --all --force
+      - name: Run the check with the default branch's settings
+        env:
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          tools="$RUNNER_TEMP/tools/bin"
+          cd "$RUNNER_TEMP/subject"
+          case "$CHECK" in
+            lint) "$tools/ruff" check --no-cache --no-respect-gitignore --config "$GITHUB_WORKSPACE/trusted/ci/ruff.toml" . ;;
+            format) "$tools/ruff" format --check --no-cache --no-respect-gitignore --config "$GITHUB_WORKSPACE/trusted/ci/ruff.toml" . ;;
+            security) "$tools/bandit" --quiet --recursive --ignore-nosec -c "$GITHUB_WORKSPACE/trusted/ci/bandit.yml" . ;;
+            # pip-audit reads the lockfile as data and installs nothing from it. Point it at
+            # the hash-pinned requirements that your tests install, such as an export of uv.lock.
+            dependencies) "$tools/pip-audit" --strict --require-hashes --disable-pip --no-deps -r requirements.txt ;;
+            # Scan the files first, then each commit's changes.
+            secrets) "$tools/gitleaks" dir --redact --no-banner \
+                --config "$GITHUB_WORKSPACE/trusted/ci/gitleaks.toml" . && \
+              "$tools/gitleaks" git --redact --no-banner \
+                --config "$GITHUB_WORKSPACE/trusted/ci/gitleaks.toml" \
+                --log-opts "-m $BASE..$HEAD" "$RUNNER_TEMP/subject.git" ;;
+            *) echo "Unknown check: $CHECK" >&2; exit 1 ;;
+          esac
+
+  format:
+    name: Format (Ruff)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: format
+    steps: *check-steps
+
+  security:
+    name: Security lint (Bandit)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: security
+    steps: *check-steps
+
+  dependencies:
+    name: Dependency vulnerabilities (pip-audit)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: dependencies
+    steps: *check-steps
+
+  secrets:
+    name: Secret scan (Gitleaks)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CHECK: secrets
+    steps: *check-steps
+
+  thresholds:
+    name: Threshold changes
+    needs: route
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Fail if the pull request lowers a threshold without a maintainer's approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PULL: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          # Comma-separated logins, for example example-maintainer
+          APPROVERS: ${{ vars.CI_THRESHOLD_APPROVERS }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os, subprocess
+          env = os.environ
+          def api(path):
+              return json.loads(subprocess.run(["gh", "api", path], check=True,
+                                               capture_output=True, text=True).stdout)
+          def thresholds(ref):
+              import base64
+              item = api(f"repos/{env['REPOSITORY']}/contents/ci/thresholds.json?ref={ref}")
+              return json.loads(base64.b64decode(item["content"]))
+          old, new = thresholds(env["BASE"]), thresholds(env["HEAD"])
+          def number(value):
+              return isinstance(value, (int, float)) and not isinstance(value, bool)
+          lowered = sorted(k for k, v in old.items()
+                           if k not in new or not number(new[k]) or new[k] < v)
+          if not lowered:
+              raise SystemExit(0)
+          approvers = {a.strip() for a in env["APPROVERS"].split(",") if a.strip()}
+          reviews = api(f"repos/{env['REPOSITORY']}/pulls/{env['PULL']}/reviews?per_page=100")
+          latest = {}
+          for review in reviews:
+              if review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                  latest[review["user"]["login"]] = review
+          approved = any(r["state"] == "APPROVED" and r["commit_id"] == env["HEAD"]
+                         for login, r in latest.items() if login in approvers)
+          if not approved:
+              raise SystemExit(f"Thresholds lowered or removed: {', '.join(lowered)}. "
+                               "A maintainer must approve the current commit.")
+          PYTHON
+
+  gate:
+    name: File checks gate
+    needs: [route, lint, format, security, dependencies, secrets, thresholds]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Pass only if every job ran and passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os
+          results = {job: value["result"] for job, value in json.loads(os.environ["NEEDS"]).items()}
+          failed = sorted(f"{job}: {result}" for job, result in results.items() if result != "success")
+          if failed:
+              raise SystemExit("Not passed: " + ", ".join(failed))
+          PYTHON

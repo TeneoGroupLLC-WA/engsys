@@ -1,0 +1,117 @@
+# Starter workflow: Release check.
+# Copy to .github/workflows/release-check.yml. See docs/ci-setup-guide.md.
+#
+# A release is a pull request from main into prod. This workflow runs no tests. It makes
+# sure that the pull request's head is main's current tip, and that the "Tests and quality"
+# run for that exact commit on main passed. Then it posts the check
+# "example / main CI verified" as the release App. The prod ruleset requires that check,
+# from that App only, so nothing else can post it.
+#
+# GitHub runs the default branch's copy of this file on pull_request_target, even for a
+# pull request into prod, so a pull request cannot change it. The run's ref is main.
+name: Release check
+
+on:
+  pull_request_target:
+    branches: [prod]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: release-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # The job that holds the App's key never runs for a fork. This job fails a fork's
+  # release, so a maintainer sees why it has no check.
+  refuse-fork:
+    name: Refuse a fork's release
+    if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: |
+          echo "A release must come from a branch of this repository, not a fork." >&2
+          exit 1
+
+  verify:
+    name: Make sure that main's CI passed
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The environment holds the App's key. Limit it to main, because a pull_request_target
+    # run's ref is the default branch, even for a pull request into prod.
+    environment: release
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Find main's CI run for the head commit
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW: tests-and-quality.yml
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os, subprocess
+          env = os.environ
+          def api(path):
+              return json.loads(subprocess.run(["gh", "api", path], check=True,
+                                               capture_output=True, text=True).stdout)
+          def result(conclusion, summary):
+              with open(env["GITHUB_OUTPUT"], "a") as out:
+                  print(f"conclusion={conclusion}", file=out)
+                  print(f"summary={summary}", file=out)
+              raise SystemExit(0)
+          repo, head = env["REPOSITORY"], env["HEAD"]
+          if env["HEAD_REF"] != "main":
+              result("failure", "The head branch is not main.")
+          if api(f"repos/{repo}/branches/main")["commit"]["sha"] != head:
+              result("failure", "The head is not main's current tip.")
+          runs = api(f"repos/{repo}/actions/workflows/{env['WORKFLOW']}/runs"
+                     f"?branch=main&event=push&head_sha={head}&per_page=100")["workflow_runs"]
+          if not runs:
+              result("failure", "No push run on main for this commit.")
+          run = max(runs, key=lambda r: (r["created_at"], r["id"]))
+          if run["status"] != "completed" or run["conclusion"] != "success":
+              result("failure", f"Run {run['id']} is {run['status']}, {run['conclusion']}.")
+          jobs = api(f"repos/{repo}/actions/runs/{run['id']}/attempts/"
+                     f"{run['run_attempt']}/jobs?per_page=100")["jobs"]
+          failed = [j["name"] for j in jobs if j["conclusion"] != "success"]
+          if not jobs or failed:
+              result("failure", "Jobs not passed: " + (", ".join(failed) or "none ran"))
+          # The gate comes from main's own workflow and covers every required job, so a
+          # run that lost jobs still fails here.
+          if not any(j["name"] == "Tests and quality gate" for j in jobs):
+              result("failure", "The run has no Tests and quality gate.")
+          result("success", f"Run {run['id']}, attempt {run['run_attempt']}, passed.")
+          PYTHON
+      - name: Get a token for the release App, limited to writing checks
+        id: app
+        if: ${{ !cancelled() }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-checks: write
+      # Post a result even if the verify step crashed, so that a success from an earlier
+      # run on the same commit cannot stay.
+      - name: Post the check as the release App
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          CONCLUSION: ${{ steps.verify.outputs.conclusion || 'failure' }}
+          SUMMARY: ${{ steps.verify.outputs.summary || 'The verify step failed. Read the job log.' }}
+        run: |
+          gh api "repos/$REPOSITORY/check-runs" \
+            -f name="example / main CI verified" -f head_sha="$HEAD" \
+            -f status=completed -f conclusion="$CONCLUSION" \
+            -f "output[title]=$CONCLUSION" -f "output[summary]=$SUMMARY"

@@ -1,0 +1,223 @@
+# Starter workflow: Tests and quality.
+# Copy to .github/workflows/tests-and-quality.yml. See docs/ci-setup-guide.md.
+#
+# This workflow runs the pull request's code, so GitHub uses the pull request's own copy
+# of this file. Two things keep that safe:
+#   - CODEOWNERS covers .github/ and ci/, so a code owner reviews every change to them.
+#   - The gate reads its list of required jobs from the default branch, so a pull request
+#     that skips or removes a job fails the gate.
+# The release check needs a run on every push to main. The file checks ran on the pull
+# request. engsys also runs them here on main, for the exact commit it releases.
+name: Tests and quality
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: tests-and-quality-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  route:
+    name: Choose runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      runner: ${{ steps.route.outputs.runner }}
+      trusted-sha: ${{ steps.route.outputs.trusted-sha }}
+    steps:
+      - name: Choose the runner for the code jobs
+        id: route
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+          # A JSON runs-on value for runners that start fresh for each job, for example
+          # {"group": "example-vm-group", "labels": ["self-hosted", "example-vm-pool"]}
+          VM_RUNNER: ${{ vars.CI_VM_RUNNER }}
+          HOSTED_RUNNER: '"ubuntu-24.04"'
+          FALLBACK: ${{ vars.CI_FALLBACK }}
+          # The default branch's commit that the gate reads its list from.
+          TRUSTED_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os
+          env = os.environ
+          outsider = env["EVENT"] == "pull_request" and env["HEAD_REPOSITORY"] != env["REPOSITORY"]
+          # An outsider's pull request, from a fork, always uses GitHub's runners.
+          use_vm = not outsider and not env["FALLBACK"] and env["VM_RUNNER"]
+          runner = env["VM_RUNNER"] if use_vm else env["HOSTED_RUNNER"]
+          json.loads(runner)
+          with open(env["GITHUB_OUTPUT"], "a") as out:
+              print(f"runner={runner}", file=out)
+              print(f"trusted-sha={env['TRUSTED_SHA']}", file=out)
+          PYTHON
+
+  types:
+    name: Type check (mypy)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --locked mypy .
+
+  unit:
+    name: Unit tests
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # The tests record which lines they ran. This job does not check the threshold, so a
+      # coverage shortfall shows as its own failed check.
+      - run: uv run --locked pytest --cov --cov-report=json:coverage.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          # One name per run, so a reader rerun on its own finds the report.
+          name: coverage
+          path: coverage.json
+          if-no-files-found: error
+          overwrite: true
+
+  coverage:
+    name: Coverage threshold
+    needs: [route, unit]
+    if: ${{ !cancelled() && needs.route.result == 'success' }}
+    # A report reader runs on GitHub's runners, never where the pull request's code ran.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - &trusted-thresholds
+        name: Check out the default branch's thresholds into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.trusted-sha }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: ci/thresholds.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage
+          path: ${{ runner.temp }}/report
+      - name: Fail below the default branch's coverage threshold
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os
+          minimum = json.load(open("trusted/ci/thresholds.json"))["line_coverage"]
+          report = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "report", "coverage.json")))
+          covered = report["totals"]["percent_covered"]
+          if not isinstance(covered, (int, float)) or not 0 <= covered <= 100:
+              raise SystemExit("The coverage report is malformed.")
+          print(f"Line coverage {covered:.2f}%, threshold {minimum}%")
+          if covered < minimum:
+              raise SystemExit("Coverage is below the threshold.")
+          PYTHON
+
+  mutation:
+    name: Mutation tests
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # Replace this with your mutation tool. It must write mutation.json with the
+      # counts {"killed": <n>, "total": <n>}.
+      - run: ./ci/run-mutation-tests --report mutation.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation
+          path: mutation.json
+          if-no-files-found: error
+          overwrite: true
+
+  score:
+    name: Mutation score threshold
+    needs: [route, mutation]
+    if: ${{ !cancelled() && needs.route.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - *trusted-thresholds
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutation
+          path: ${{ runner.temp }}/report
+      - name: Fail below the default branch's mutation score threshold
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os
+          minimum = json.load(open("trusted/ci/thresholds.json"))["mutation_score"]
+          report = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "report", "mutation.json")))
+          killed, total = report["killed"], report["total"]
+          if not all(isinstance(n, int) and not isinstance(n, bool) for n in (killed, total)):
+              raise SystemExit("The mutation report is malformed.")
+          if total <= 0 or not 0 <= killed <= total:
+              raise SystemExit("The mutation report holds no mutants, or more killed than total.")
+          score = 100 * killed / total
+          print(f"Mutation score {score:.2f}%, threshold {minimum}%")
+          if score < minimum:
+              raise SystemExit("The mutation score is below the threshold.")
+          PYTHON
+
+  gate:
+    name: Tests and quality gate
+    needs: [route, types, unit, coverage, mutation, score]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the default branch's list of required jobs into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.trusted-sha || github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: ci/required-jobs.json
+          sparse-checkout-cone-mode: false
+      - name: Pass only if every required job ran and passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os
+          required = json.load(open("trusted/ci/required-jobs.json"))["Tests and quality gate"]
+          results = {job: value["result"] for job, value in json.loads(os.environ["NEEDS"]).items()}
+          # Every required job and every other needed job must have passed. A job that
+          # the list does not name yet may pass too, so one pull request can add a job.
+          names = sorted(set(required) | set(results))
+          problems = [f"{job}: {results.get(job, 'missing')}" for job in names
+                      if results.get(job) != "success"]
+          if problems:
+              raise SystemExit("Not passed: " + ", ".join(problems))
+          PYTHON
