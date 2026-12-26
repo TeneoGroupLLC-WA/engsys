@@ -47,9 +47,15 @@ jobs:
       min-mutants-per-shard: ${{ steps.route.outputs.min-mutants-per-shard }}
       trusted-sha: ${{ steps.pin.outputs.trusted-sha }}
     steps:
+      # Only a pull request runs from another branch. A manual run from one would pin the
+      # default branch's moving tip, so a rerun could judge the same commit differently.
+      - name: Refuse a manual run from another branch
+        if: >-
+          ${{ github.event_name == 'workflow_dispatch'
+          && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+        run: python3 -c 'raise SystemExit("Run this workflow from the default branch.")'
       # A pull request's base commit, or a default-branch event's own commit, is fixed for
-      # the run, so a full rerun pins the same trusted commit. Only an event on another
-      # branch falls back to the default branch's current tip.
+      # the run, so a full rerun pins the same trusted commit.
       - name: Check out the default branch into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -389,19 +395,14 @@ jobs:
           persist-credentials: false
           sparse-checkout: ci/gate.py
           sparse-checkout-cone-mode: false
-      # Every needed job must succeed. Data checks are skipped on pull requests and on
-      # other branches, as their job's condition says, and mutation jobs only when the
-      # verified plan has none.
+      # Every needed job must succeed. Data checks are skipped on pull requests, and
+      # mutation jobs only when the verified plan has none.
       - env:
           ENGSYS_NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
           JOBS: ${{ needs.plan.outputs.jobs }}
         run: |
           set -- --name "Tests and quality gate"
-          if [ "$EVENT" = pull_request ] || [ "$REF" != "$DEFAULT_REF" ]; then
-            set -- "$@" --may-skip data
-          fi
+          if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi
           if [ "$JOBS" = "[]" ]; then set -- "$@" --may-skip mutation; fi
           python3 -I trusted/ci/gate.py "$@"

@@ -200,15 +200,27 @@ def test_ci_concurrency_keeps_push_runs_apart_from_other_events():
     }
 
 
-def test_ci_gate_uses_its_own_name_and_skips_data_only_where_data_never_runs():
-    gate = jobs("ci.yml")["gate"]["steps"][1]
-    assert gate["env"]["REF"] == "${{ github.ref }}"
-    assert gate["env"]["DEFAULT_REF"] == "refs/heads/${{ github.event.repository.default_branch }}"
+def test_ci_runs_data_checks_on_every_main_event_and_the_gate_requires_them():
+    found = jobs("ci.yml")
+    assert found["data"]["if"] == (
+        "${{ github.event_name != 'pull_request'"
+        " && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
+    )
+    gate = found["gate"]["steps"][1]
     assert 'set -- --name "Tests and quality gate"\n' in gate["run"]
-    assert (
-        'if [ "$EVENT" = pull_request ] || [ "$REF" != "$DEFAULT_REF" ]; then\n'
-        '  set -- "$@" --may-skip data\n'
-    ) in gate["run"]
+    # Only a pull request may skip the data checks.
+    assert gate["run"].count("--may-skip data") == 1
+    assert 'if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi\n' in gate["run"]
+
+
+def test_ci_refuses_a_manual_run_from_another_branch():
+    first = jobs("ci.yml")["route"]["steps"][0]
+    assert first["name"] == "Refuse a manual run from another branch"
+    assert first["if"] == (
+        "${{ github.event_name == 'workflow_dispatch'"
+        " && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}"
+    )
+    assert "raise SystemExit(" in first["run"]
 
 
 def test_hosted_jobs_use_the_pinned_default_branch_commit():
