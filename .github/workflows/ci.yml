@@ -3,15 +3,18 @@
 # on the host pool with the trusted tools. Report readers and planners run on GitHub-hosted
 # runners with one pinned commit of the default branch. See docs/ci-cd.md and
 # docs/ci-cd-engsys.md.
-#
-# Until pilot-ci.yml is removed, this workflow runs on pull requests only, so no commit on
-# main carries two checks with the same name. The cutover adds push, schedule and
-# workflow_dispatch.
 name: Tests and quality
 
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+  # Weekly, to rescan dependencies and secrets against new advisories and to score
+  # mutation over the whole package.
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -19,8 +22,11 @@ defaults:
   run:
     shell: bash
 
+# A pull request's newer push cancels its older run. On a branch, each event has its own
+# group, so a scheduled or manual run never displaces a waiting push run, whose result a
+# release needs.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -41,9 +47,24 @@ jobs:
       min-mutants-per-shard: ${{ steps.route.outputs.min-mutants-per-shard }}
       trusted-sha: ${{ steps.pin.outputs.trusted-sha }}
     steps:
+      # Before any checkout: an event other than a pull request must run on the default
+      # branch, compared exactly. The checkout below compares with an expression, whose ==
+      # ignores case, so a branch named like the default branch in other letters would
+      # otherwise supply trusted/ and with it the guard. It needs no repository code.
+      - name: Refuse a run from another branch
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+
+          if os.environ["EVENT"] != "pull_request" and os.environ["REF"] != "refs/heads/" + os.environ["DEFAULT"]:
+              raise SystemExit("Start this run from the default branch.")
+          PYTHON
       # A pull request's base commit, or a default-branch event's own commit, is fixed for
-      # the run, so a full rerun pins the same trusted commit. Only an event on another
-      # branch falls back to the default branch's current tip.
+      # the run, so a full rerun pins the same trusted commit.
       - name: Check out the default branch into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -390,8 +411,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           JOBS: ${{ needs.plan.outputs.jobs }}
         run: |
-          # The default branch's gate.py knows this gate as "CI gate" until the cutover.
-          set -- --name "CI gate"
+          set -- --name "Tests and quality gate"
           if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi
           if [ "$JOBS" = "[]" ]; then set -- "$@" --may-skip mutation; fi
           python3 -I trusted/ci/gate.py "$@"

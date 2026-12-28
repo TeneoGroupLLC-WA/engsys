@@ -2,7 +2,9 @@
 expressions inside scripts, gates that need every job, and no duplicate check names."""
 
 import importlib.util
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -146,7 +148,7 @@ def test_no_two_workflows_on_main_share_a_job_name():
 
 
 def test_duplicate_guard_reads_triggers_past_blank_lines(tmp_path, monkeypatch):
-    for name in ("pilot-ci.yml", "ci.yml"):
+    for name in ("first.yml", "second.yml"):
         events = "  pull_request:\n\n  push:\n    branches: [main]\n"
         jobs = "  unit:\n    name: Unit tests\n"
         (tmp_path / name).write_text(f"name: x\non:\n{events}\njobs:\n{jobs}")
@@ -176,24 +178,79 @@ def test_coverage_reports_even_when_a_unit_test_fails():
     assert all("coverage-id != ''" not in str(item.get("if", "")) for item in coverage["steps"])
 
 
-def test_pr_coverage_reports_even_when_a_unit_test_fails():
-    found = jobs("pr-quality.yml")
-    assert step(found["unit"], "coverage-upload")["if"] == "${{ !cancelled() }}"
-    coverage = found["coverage"]
-    assert coverage["if"] == "${{ !cancelled() }}"
-    # Never skipped for a missing report: it fails instead.
-    first = coverage["steps"][0]
-    assert first["if"] == (
-        "${{ needs.unit.outputs.coverage-id == '' || needs.unit.outputs.coverage-attempt == '' }}"
+def test_ci_runs_on_pull_requests_main_a_schedule_and_dispatch():
+    on = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())[True]
+    assert on == {
+        "pull_request": {"branches": ["main"]},
+        "push": {"branches": ["main"]},
+        "schedule": [{"cron": "23 7 * * 1"}],
+        "workflow_dispatch": None,
+    }
+
+
+def test_no_old_workflow_remains():
+    assert not (WORKFLOWS / "pilot-ci.yml").exists()
+    assert not (WORKFLOWS / "pr-quality.yml").exists()
+
+
+def test_ci_concurrency_keeps_push_runs_apart_from_other_events():
+    concurrency = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["concurrency"]
+    assert concurrency == {
+        "group": "ci-${{ github.event.pull_request.number"
+        " || format('{0}-{1}', github.event_name, github.ref) }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+
+
+def test_ci_runs_data_checks_on_every_main_event_and_the_gate_requires_them():
+    found = jobs("ci.yml")
+    assert found["data"]["if"] == (
+        "${{ github.event_name != 'pull_request'"
+        " && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
     )
-    assert "raise SystemExit(" in first["run"]
-    assert all("coverage-id != ''" not in str(item.get("if", "")) for item in coverage["steps"])
+    gate = found["gate"]["steps"][1]
+    assert gate["env"]["EVENT"] == "${{ github.event_name }}"
+    assert 'set -- --name "Tests and quality gate"\n' in gate["run"]
+    # Only a pull request may skip the data checks.
+    assert gate["run"].count("--may-skip data") == 1
+    assert 'if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi\n' in gate["run"]
 
 
-def test_ci_runs_only_on_pull_requests_until_the_cutover():
-    text = (WORKFLOWS / "ci.yml").read_text()
-    triggers = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-    assert re.findall(r"^  (\w+):", triggers, re.MULTILINE) == ["pull_request"]
+def refusal(event: str, ref: str, default: str = "main") -> int:
+    """Run the refusal step's script as the workflow would, and return its exit status."""
+    script = jobs("ci.yml")["route"]["steps"][0]["run"]
+    env = {"PATH": os.environ["PATH"], "EVENT": event, "REF": ref, "DEFAULT": default}
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
+
+
+def test_ci_refuses_a_run_from_another_branch_before_any_checkout():
+    route = jobs("ci.yml")["route"]
+    first = route["steps"][0]
+    assert first["name"] == "Refuse a run from another branch"
+    assert "if" not in first
+    assert "uses" not in first
+    assert first["env"] == {
+        "EVENT": "${{ github.event_name }}",
+        "REF": "${{ github.ref }}",
+        "DEFAULT": "${{ github.event.repository.default_branch }}",
+    }
+    for event in ("workflow_dispatch", "push", "schedule"):
+        for ref in ("refs/heads/feature", "refs/heads/Main", "refs/tags/main", ""):
+            assert refusal(event, ref) == 1, (event, ref)
+        assert refusal(event, "refs/heads/main") == 0, event
+    assert refusal("workflow_dispatch", "refs/heads/release/v2", "release/v2") == 0
+    assert refusal("workflow_dispatch", "refs/heads/main", "release/v2") == 1
+    assert refusal("pull_request", "refs/pull/1/merge") == 0
+    # No step overrides the implicit success() condition, so a refusal stops the job.
+    assert all("if" not in item for item in route["steps"])
+
+
+def test_no_ci_job_or_step_continues_on_error():
+    """A refused or failed step must fail its job, so nothing runs on missing outputs."""
+    for name, job in jobs("ci.yml").items():
+        assert "continue-on-error" not in job, name
+        for item in job.get("steps", []):
+            assert "continue-on-error" not in item, (name, item.get("name"))
 
 
 def test_hosted_jobs_use_the_pinned_default_branch_commit():

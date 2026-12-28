@@ -11,7 +11,7 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | `ENGSYS_RUNNER_NAME`, `ENGSYS_RUNNER_WORKSPACE` | Deployment-assigned GitHub runner name and working directory when supplied. |
 | `ENGSYS_RUNNER_INSTANCE` | Stable host name for each listener in a repository or organization pool. Use 1–31 lowercase ASCII letters, digits, and interior hyphens. Keep this empty for an existing owner-named installation. |
 | `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` | GitHub scheduler label and organization runner group. Set the group in the host settings and repository Actions variables for organization registration. |
-| `ENGSYS_RUNNER_OPERATORS` | Comma-separated GitHub logins allowed to trigger or rerun public runner jobs. Include the accounts authorized to merge changes to the default branch. Set this as a repository Actions variable. |
+| `ENGSYS_RUNNER_OPERATORS` | Retired with the pilot workflow: no workflow reads it, and #135 removes it. It listed the GitHub logins allowed to trigger or rerun the pilot's public runner jobs. |
 | `ENGSYS_GITHUB_REPOSITORY` | Target repository for a repo-scoped registration. Keep the full enrollment inventory in the private deployment workspace. |
 | `ENGSYS_GITHUB_APP_ID`, `ENGSYS_GITHUB_APP_KEY_FILE` | Optional registrar App identity and a path to its protected credential, used only by the registrar. For manual registration, submit a short-lived token through a protected operator prompt or credential channel. |
 | `ENGSYS_REVIEW_ENABLED`, `ENGSYS_MODEL_GATEWAY_URL`, `ENGSYS_MODEL_GATEWAY_KEY_FILE` | Later review-service settings. When enabled, keep model selections and review authorization in private configuration. |
@@ -24,9 +24,9 @@ Use a strict Python parser for plain `NAME=value` assignments. Reject interpolat
 | `ENGSYS_RUNNER_QUIET_SEC` | Seconds an upgrade keeps the listener paused before its last checks. It must exceed GitHub's job poll, so a job that GitHub was handing over shows as busy. Default `90`, range 60–9999. |
 | `ENGSYS_RUNNER_STATUS_APP_ID`, `ENGSYS_RUNNER_STATUS_APP_KEY_FILE` | The runner status App, which an upgrade asks whether GitHub has given the listener a job before it stops a running listener. The App has one permission: read self-hosted runners on the organization, for a listener in a runner group, or administration read on the repository otherwise. The key file is under `/etc`, owned by root with mode `0600`. Without them, an upgrade still updates a stopped listener but refuses to stop a running one. |
 | `ENGSYS_RUNNER_SLOTS` | Host-wide limit on jobs executing across all engsys listeners. Default `1` when host admission is installed. Set it in the operator's private `.env`. |
-| `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Concurrent shard workers requested by one mutation job. Default `1`. |
-| `ENGSYS_MUTATION_SHARDS` | Total shard count for one mutation job. Defaults to the requested concurrency and must be at least that large. |
-| `ENGSYS_MUTATION_MAX_PARALLEL_SHARDS` | Ceiling on concurrent shard workers for one mutation job. Default `8`. Set the ceiling and requested concurrency to the runner's measured capacity. |
+| `ENGSYS_MUTATION_SHARDS_PER_RUNNER` | Retired with the pilot workflow, like the next two: no workflow reads it, and #135 removes it. It set the concurrent shard workers of the pilot's mutation job. Default `1`. |
+| `ENGSYS_MUTATION_SHARDS` | Retired. The pilot's total shard count for its mutation job. Defaults to the requested concurrency and must be at least that large. |
+| `ENGSYS_MUTATION_MAX_PARALLEL_SHARDS` | Retired. The pilot's ceiling on concurrent shard workers for its mutation job. Default `8`. |
 | `ENGSYS_METRICS_TEXTFILE_DIR` | Root-owned, canonical textfile directory read by the existing node exporter. Required by the optional [metrics installer](operations.md#install-local-runner-telemetry). |
 | `ENGSYS_LOG_RETENTION_DAYS`, `ENGSYS_LOG_MAX_BYTES`, `ENGSYS_LOG_BACKUP_COUNT` | Deployment retention preferences for applicable logs. Apply equivalent limits to runtime-owned logs and hosted artifacts using their native settings. |
 
@@ -103,9 +103,9 @@ For planned maintenance, an operator forces a fallback in every covered reposito
 
 ### Workflow routing
 
-Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access only on that group and, when VM runners are enabled, on the separate [VM runner group](vm-runners.md#routing-for-a-public-repository). Set the same group and label on the host and in the repository's Actions variables. The hosted gate verifies the event is a push or manual dispatch, the branch is protected, and both the original and current actor are approved before publishing a routing target for a public job. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
+Register a private pilot directly to an approved repository, or use a dedicated organization runner group with selected repositories. A public pilot requires a dedicated group that allows exactly the intended repository and reviewed workflow on its protected default branch. Enable public access only on that group and, when VM runners are enabled, on the separate [VM runner group](vm-runners.md#routing-for-a-public-repository). Set the same group and label on the host and in the repository's Actions variables. `Choose runners` sends a public repository's code jobs to the VM pool on every event. It sends its data checks to the host pool only for a push, schedule, or manual run on the protected default branch, and for `data-checks.yml`'s pull request jobs, which read files as data. A fork's pull request, and every run during a [fallback](ci-cd.md#fallback), uses GitHub-hosted runners instead. The canary is the exception: it ignores the fallback, because it tests the pool itself. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
-Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Deployed configuration` job checks the exact default ref, dedicated label, and shard limits before routing any work. Set the mutation values as Actions variables for the pilot workflow. Every runner handles one job at a time, and concurrent jobs on different runners each get their own shard allocation. `Config template` separately checks the example. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+Set `ENGSYS_RUNNER_LABEL` as a repository or organization Actions variable before enabling a consumer workflow. Verify that it matches the registered runner label at enrollment. A runner's `.env` loads after scheduling and cannot control this choice. Use a dedicated `engsys-` pool label and keep hostnames, user names, and credentials out of routing variables. The hosted `Choose runners` job checks the event, the ref, the labels and groups, and the mutation settings before routing any work. Every runner handles one job at a time, and concurrent jobs on different runners each get their own shard allocation. `Example configuration check` separately checks the example. [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idruns-on) · [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 
 ### CI lane settings
 
@@ -121,35 +121,11 @@ The lanes in [How engsys follows the CI/CD guidance](ci-cd-engsys.md) read these
 | `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard of their own. A positive whole number. |
 | `ENGSYS_THRESHOLD_APPROVERS` | Comma-separated maintainer logins whose approval of a pull request's head clears a lowered threshold. |
 
-The route guard fails a run if any of these is missing or invalid, so set them before enabling `ci.yml`. Size the shard and job values from measured runner capacity; nothing in the code assumes a pool size.
+The route guard fails a run if a setting it needs is missing or invalid, so set them before enabling `ci.yml`. The fallback flags may be unset, which means off. The threshold check reads `ENGSYS_THRESHOLD_APPROVERS` only when a pull request lowers or removes a threshold. Size the shard and job values from measured runner capacity; nothing in the code assumes a pool size.
 
 The gate and tool settings are files in the repository, not variables: `ci/gates.toml` holds the coverage and mutation thresholds as whole percentages, and `ci/ruff.toml`, `ci/bandit.ini`, `ci/mypy.ini`, and `ci/coverage.toml` configure the checks. `ci/checks/uv.lock` pins the data-only tools. All of them are restricted paths. engsys reads `ci/gates.toml` from the checkout its own code comes from, so it runs from an editable install of a checkout, never from a built wheel.
 
-The pilot's mutation variables below stay in use by `pilot-ci.yml` until the cutover removes it.
-
-### Override mutation shard defaults
-
-For the pilot workflow, set these under the repository's Actions variables. For local configuration validation, put the same keys and values in the private `.env` file. The workflow defaults to one requested worker and a ceiling of eight. The total defaults to the requested worker count.
-
-For eight shards in parallel with the default ceiling, use this setting.
-
-```dotenv
-ENGSYS_MUTATION_SHARDS_PER_RUNNER=8
-```
-
-These values divide a run into 12 shards and limit concurrency to four.
-
-```dotenv
-ENGSYS_MUTATION_MAX_PARALLEL_SHARDS=4
-ENGSYS_MUTATION_SHARDS_PER_RUNNER=4
-ENGSYS_MUTATION_SHARDS=12
-```
-
-Set `ENGSYS_MUTATION_MAX_PARALLEL_SHARDS` to override the ceiling in either direction. The requested workers must fit both the configured ceiling and the total shard count. Changes to Actions variables apply to new runs.
-
-```yaml
-runs-on: ${{ fromJSON(needs.guard.outputs.runner-target) }}
-```
+The pilot's variables `ENGSYS_RUNNER_OPERATORS`, `ENGSYS_MUTATION_SHARDS_PER_RUNNER`, `ENGSYS_MUTATION_SHARDS`, and `ENGSYS_MUTATION_MAX_PARALLEL_SHARDS` are retired. No workflow reads them since the cutover removed `pilot-ci.yml`, so setting them changes nothing. `engsys config` still validates the three shard variables, and #135 removes all four. Size mutation with the per-job variables above.
 
 ### Private inputs
 
