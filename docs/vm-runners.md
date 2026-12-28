@@ -90,7 +90,7 @@ A VM start needs all of the following:
 
 1. the `vm` pool's running count is below its current limit;
 2. `MemAvailable` covers the new VM's memory and overhead, plus the not-yet-used memory and overhead of running VMs, plus `ENGSYS_VM_HOST_RESERVE_MIB`;
-3. free space on the data mount covers the new VM's maximum disk, plus the growth still possible in running VMs' overlays, plus `ENGSYS_FREE_BYTES`.
+3. free space on the filesystem of the overlays (the `slots` folder next to the image, or the image's folder before the first start) covers the new VM's maximum disk, plus the growth still possible in running VMs' overlays, plus `ENGSYS_FREE_BYTES`.
 
 A VM's not-yet-used memory is its configured size minus the resident memory of its QEMU process.
 
@@ -127,7 +127,7 @@ All limits, thresholds, windows, and hold times come from [deployment configurat
 
 The controller warns, without rejecting the settings, when the VM total plus `ENGSYS_RUNNER_SLOTS` × `ENGSYS_MEMORY_MAX_BYTES` exceeds total memory. The installer refuses to enable VMs when `/dev/kvm` is missing.
 
-The controller refuses settings whose VMs at full memory, plus the host reserve, do not fit in the host's total memory, and settings whose VMs at their largest overlay, plus `ENGSYS_FREE_BYTES`, do not fit in the filesystem that holds the image. Admission counts every VM at those sizes, so such a pool could never start its last VMs. A reload with invalid settings keeps the last valid settings and reports the error. A valid reload applies to the next start decision and leaves running VMs alone: each VM keeps the memory, disk, idle time, and lifetime it started with. A reload that changes `ENGSYS_VM_HOST_ID` is refused while the controller has any VM record, including one still being registered or torn down, because the controller could no longer find those registrations. A reload that drops an organization is refused while a VM record or a registration that GitHub refused to remove still belongs to it. Adding an organization takes effect on reload. If a reload lowers a pool's maximum below its current limit, the limit drops to the new maximum. Raising the maximum lets the ladder climb with its normal holds.
+The controller refuses settings whose VMs at full memory, plus the host reserve, do not fit in the host's total memory, and settings whose VMs at their largest overlay, plus `ENGSYS_FREE_BYTES`, do not fit in the filesystem that holds the overlays, the `slots` folder next to the image. Admission counts every VM at those sizes, so such a pool could never start its last VMs. A reload with invalid settings keeps the last valid settings and reports the error. A valid reload applies to the next start decision and leaves running VMs alone: each VM keeps the memory, disk, idle time, and lifetime it started with. A reload that changes `ENGSYS_VM_HOST_ID` is refused while the controller has any VM record, including one still being registered or torn down, because the controller could no longer find those registrations. A reload that drops an organization is refused while a VM record or a registration that GitHub refused to remove still belongs to it. Adding an organization takes effect on reload. If a reload lowers a pool's maximum below its current limit, the limit drops to the new maximum. Raising the maximum lets the ladder climb with its normal holds.
 
 ## Routing for a public repository
 

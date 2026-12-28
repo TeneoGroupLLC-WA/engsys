@@ -283,7 +283,7 @@ def parse(values: dict[str, str]) -> Settings:
 
 def check_host(settings: Settings, total: int, disk: int) -> None:
     """Require the full VM pool plus its reserves to fit in the host's memory and in the
-    filesystem that holds the image and the overlays."""
+    filesystem that holds the overlays."""
     needed = (settings.maximum * settings.footprint_mib + settings.reserve_mib) << 20
     if needed > total:
         raise SettingsError(
@@ -295,7 +295,7 @@ def check_host(settings: Settings, total: int, disk: int) -> None:
     if (settings.maximum * settings.disk_gib << 30) + settings.free_bytes > disk:
         raise SettingsError(
             "ENGSYS_VM_MAX x ENGSYS_VM_DISK_GIB + ENGSYS_FREE_BYTES exceeds the size of the "
-            "image's filesystem."
+            "VM overlays' filesystem."
         )
 
 
@@ -1009,7 +1009,8 @@ class Controller:
             max(0, (slot.disk_gib << 30) - self.launcher.disk_bytes(index))
             for index, slot in live.items()
         )
-        if self.free_disk(self.settings.image.parent) < disk + growth + self.settings.free_bytes:
+        folder = overlay_folder(self.settings.image)
+        if self.free_disk(folder) < disk + growth + self.settings.free_bytes:
             return "disk"
         return None
 
@@ -1307,6 +1308,14 @@ class Controller:
         return "\n".join(lines) + "\n"
 
 
+def overlay_folder(image: Path) -> Path:
+    """The folder whose filesystem holds the VMs' overlays: the launcher's slots folder once
+    it exists, which may be a mount of its own, and before that the image's folder, where the
+    launcher creates it."""
+    slots = image.parent / "slots"
+    return slots if slots.is_dir() else image.parent
+
+
 def disk_size(path: Path) -> int:
     return shutil.disk_usage(path).total
 
@@ -1315,7 +1324,7 @@ def load_settings(
     path: Path, total: Callable[[], int], disk: Callable[[Path], int] = disk_size
 ) -> Settings:
     settings = parse(read_env(path))
-    check_host(settings, total(), disk(settings.image.parent))
+    check_host(settings, total(), disk(overlay_folder(settings.image)))
     return settings
 
 

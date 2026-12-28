@@ -95,7 +95,7 @@ def test_check_host_requires_every_largest_overlay_and_the_reserve_to_fit_on_dis
     vm.check_host(settings, ENOUGH, need)
     message = (
         "ENGSYS_VM_MAX x ENGSYS_VM_DISK_GIB + ENGSYS_FREE_BYTES exceeds the size of the "
-        "image's filesystem."
+        "VM overlays' filesystem."
     )
     with pytest.raises(vm.SettingsError) as refused:
         vm.check_host(settings, ENOUGH, need - 1)
@@ -105,6 +105,24 @@ def test_check_host_requires_every_largest_overlay_and_the_reserve_to_fit_on_dis
         vm.check_host(settings, 0, need - 1)
     smaller = vm.parse(VALUES | {"ENGSYS_VM_MAX": "4", "ENGSYS_VM_DISK_GIB": "20"})
     vm.check_host(smaller, ENOUGH, need)
+
+
+def test_overlay_folder_is_the_slots_folder_once_it_exists(tmp_path):
+    image = tmp_path / "base.qcow2"
+    assert vm.overlay_folder(image) == tmp_path
+    (tmp_path / "slots").write_text("")
+    assert vm.overlay_folder(image) == tmp_path
+    (tmp_path / "slots").unlink()
+    (tmp_path / "slots").mkdir()
+    assert vm.overlay_folder(image) == tmp_path / "slots"
+
+
+def test_admission_measures_the_slots_folder(make, settings, monkeypatch):
+    seen = []
+    controller, _, _, _ = make(free_disk=lambda path: seen.append(path) or 1000 * GIB)
+    monkeypatch.setattr(vm, "overlay_folder", lambda image: Path("/srv/example-ci/vm/slots"))
+    assert controller.admit(START) is None
+    assert seen == [Path("/srv/example-ci/vm/slots")]
 
 
 def test_disk_size_reads_the_filesystem_total(tmp_path):
@@ -1584,7 +1602,7 @@ def test_reload_measures_the_real_filesystem_by_default(tmp_path, monkeypatch, s
     assert controller.settings is settings
     assert logs == [
         "Kept the previous settings: ENGSYS_VM_MAX x ENGSYS_VM_DISK_GIB + ENGSYS_FREE_BYTES "
-        "exceeds the size of the image's filesystem."
+        "exceeds the size of the VM overlays' filesystem."
     ]
 
 

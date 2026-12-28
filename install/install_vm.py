@@ -149,12 +149,20 @@ def require_slots_stopped() -> None:
         raise InstallError(f"VMs are still running: {', '.join(units)}. Rerun once they stop.")
 
 
-def filesystem_size(path: Path) -> int:
-    """Return the size of the filesystem that holds a directory only root may search."""
-    blocks, size = command(
-        "stat", "-f", "-c", "%b %S", "--", str(path), sudo=True, capture=True
-    ).split()
-    return int(blocks) * int(size)
+def filesystem_size(image: Path) -> int:
+    """Return the size of the filesystem that will hold the VM overlays, as root, because
+    the image folder is closed to other accounts. On a new host the folders do not exist
+    yet, so the nearest folder that exists stands for the filesystem they will be made on."""
+    for folder in (image.parent / "slots", image.parent, *image.parent.parents):
+        try:
+            found = command(
+                "stat", "-f", "-c", "%b %S", "--", str(folder), sudo=True, capture=True, quiet=True
+            )
+        except subprocess.CalledProcessError:
+            continue
+        blocks, size = found.split()
+        return int(blocks) * int(size)
+    raise InstallError(f"Cannot measure the filesystem for {image}.")
 
 
 def check_host(chosen: dict[str, str]) -> None:
@@ -163,7 +171,7 @@ def check_host(chosen: dict[str, str]) -> None:
     try:
         settings = vm_controller.parse(chosen)
         vm_controller.check_host(
-            settings, vm_controller.meminfo("MemTotal"), filesystem_size(settings.image.parent)
+            settings, vm_controller.meminfo("MemTotal"), filesystem_size(settings.image)
         )
     except ValueError as error:
         raise InstallError(str(error)) from error

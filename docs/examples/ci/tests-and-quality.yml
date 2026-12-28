@@ -161,7 +161,9 @@ jobs:
   score:
     name: Mutation score threshold
     needs: [route, mutation]
-    if: ${{ !cancelled() && needs.route.result == 'success' }}
+    # Mutation is skipped only when the unit tests or the coverage threshold failed, which
+    # already fails the gate.
+    if: ${{ !cancelled() && needs.route.result == 'success' && needs.mutation.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
