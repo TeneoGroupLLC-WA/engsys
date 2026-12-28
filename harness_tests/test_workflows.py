@@ -183,7 +183,7 @@ def test_ci_runs_on_pull_requests_main_a_schedule_and_dispatch():
     assert on == {
         "pull_request": {"branches": ["main"]},
         "push": {"branches": ["main"]},
-        "schedule": [{"cron": "23 7 * * 1"}],
+        "schedule": [{"cron": "7 8 * * 1"}],
         "workflow_dispatch": None,
     }
 
