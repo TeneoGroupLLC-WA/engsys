@@ -178,6 +178,20 @@ def test_coverage_reports_even_when_a_unit_test_fails():
     assert all("coverage-id != ''" not in str(item.get("if", "")) for item in coverage["steps"])
 
 
+def test_mutation_waits_for_unit_tests_and_coverage():
+    """A run that fails its tests or its coverage threshold cannot pass, so its mutation
+    parts would only hold VMs that other jobs need. Skipped parts still fail the gate,
+    which skips mutation only when the plan has no jobs."""
+    found = jobs("ci.yml")
+    assert found["mutation"]["needs"] == ["route", "plan", "unit", "coverage"]
+    assert "always()" not in found["mutation"]["if"]
+    assert "!cancelled()" not in found["mutation"]["if"]
+    starter = yaml.safe_load((ROOT / "docs/examples/ci/tests-and-quality.yml").read_text())
+    mutation = starter["jobs"]["mutation"]
+    assert mutation["needs"] == ["route", "unit", "coverage"]
+    assert "if" not in mutation
+
+
 def test_ci_runs_on_pull_requests_main_a_schedule_and_dispatch():
     on = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())[True]
     assert on == {

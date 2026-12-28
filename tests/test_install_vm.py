@@ -948,18 +948,45 @@ def test_installed_rules_reads_the_persistent_copy(monkeypatch):
     assert installer.installed_rules() == ""
 
 
-def test_check_host_runs_memory_and_route_checks(monkeypatch):
+def test_check_host_runs_memory_disk_and_route_checks(monkeypatch):
     monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 64 << 30)
+    disk = [1 << 40]
+    folders = []
+    monkeypatch.setattr(
+        installer, "filesystem_size", lambda folder: folders.append(folder) or disk[0]
+    )
     routes = []
     monkeypatch.setattr(installer.vm_network, "routes_overlap", lambda network, run: routes)
     installer.check_host(installer.vm_settings(VALUES))
+    assert folders == [installer.vm_controller.parse(installer.vm_settings(VALUES)).image.parent]
     monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 4 << 30)
     with pytest.raises(installer.InstallError, match="exceeds memory"):
         installer.check_host(installer.vm_settings(VALUES))
     monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 64 << 30)
+    disk[0] = 1 << 30
+    with pytest.raises(installer.InstallError, match="exceeds the size"):
+        installer.check_host(installer.vm_settings(VALUES))
+    disk[0] = 1 << 40
     routes.append("10.231.0.0/16 dev wg0")
     with pytest.raises(installer.InstallError, match="overlaps host routes: 10.231.0.0/16"):
         installer.check_host(installer.vm_settings(VALUES))
+
+
+def test_filesystem_size_reads_blocks_and_block_size_as_root(monkeypatch):
+    seen = []
+
+    def command(*args, **kwargs):
+        seen.append((args, kwargs))
+        return "1000 4096\n"
+
+    monkeypatch.setattr(installer, "command", command)
+    assert installer.filesystem_size(Path("/srv/example-ci/vm")) == 1000 * 4096
+    assert seen == [
+        (
+            ("stat", "-f", "-c", "%b %S", "--", "/srv/example-ci/vm"),
+            {"sudo": True, "capture": True},
+        )
+    ]
 
 
 def test_check_key_resolves_the_path_as_root(monkeypatch):

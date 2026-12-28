@@ -166,6 +166,40 @@ To expand an organization pool, use the same `ENGSYS_GITHUB_RUNNER_GROUP` and `E
 
 With four host slots and at least four idle listeners matching one repository, four of its six independent jobs can run and two wait. If a second repository also submits three jobs, four jobs can execute across the two pools when enough matching listeners are available. The other five wait in GitHub or at the host admission hook. The host limit controls how many jobs start, and each completed job releases a slot for the next eligible job. Check the running count and queued jobs with a burst of smoke jobs before moving required workflows to the pool.
 
+## Retire a listener
+
+Retire a listener when a repository needs fewer of them, for example to go from two listeners to one. Retire one only while it runs no job: GitHub's list of runners shows it as idle. Run each command on its own, and use the listener's own names in place of the examples.
+
+1. Stop every unit of the listener. The pattern matches only this listener's units, so other listeners keep running.
+
+   ```bash
+   sudo systemctl stop 'engsys-example-person--second-project-02-runner*'
+   ```
+
+2. Turn off the listener's units at boot.
+
+   ```bash
+   sudo systemctl disable engsys-example-person--second-project-02-runner.service
+   sudo systemctl disable engsys-example-person--second-project-02-runner-metrics.timer
+   ```
+
+3. In the repository's or organization's runner settings, open the runner, which now shows as offline, and remove it. GitHub removes an offline runner without a token.
+4. Remove the listener's firewall fragment, so that the host firewall no longer loads it.
+
+   ```bash
+   sudo rm /etc/engsys/runners/example-person--second-project-02-runner/egress.nft
+   ```
+
+5. Find the listener's own firewall table with `sudo nft list tables`, then delete only that table.
+
+   ```bash
+   sudo nft delete table inet engsys_example_table
+   ```
+
+6. Reduce `ENGSYS_RUNNER_SLOTS` if it was sized for more listeners, as in [Limit concurrent jobs across the host](#limit-concurrent-jobs-across-the-host).
+
+Keep the listener's Linux account until no process and no file on the runner mount belong to it, so that its UID is not reused while anything still uses it. The order follows the rule in [Prepare the host firewall](#prepare-the-host-firewall): remove the registration and stop the units before removing the fragment, and remove the table before releasing the UID.
+
 ## Enable private loopback for tests
 
 Set `ENGSYS_PRIVATE_LOOPBACK=true` in the listener's private `.env`. For a new listener, follow the standard prepare and registration steps. For a registered listener, wait for its job to finish, stop the exact service printed by the installer preview, and apply the option from the updated engsys checkout.

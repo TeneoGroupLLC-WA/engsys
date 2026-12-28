@@ -322,7 +322,7 @@ jobs:
 
   mutation:
     name: Mutation tests (part ${{ matrix.job }})
-    needs: [route, plan]
+    needs: [route, plan, unit, coverage]
     if: ${{ needs.plan.outputs.jobs != '[]' }}
     runs-on: ${{ fromJSON(needs.route.outputs.code-runner) }}
     timeout-minutes: 45

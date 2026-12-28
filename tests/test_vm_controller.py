@@ -29,6 +29,8 @@ VALUES = {
 }
 GIB = 1 << 30
 MIB = 1 << 20
+ENOUGH = 64 * GIB
+ENOUGH_DISK = 1024 * GIB
 
 
 @pytest.fixture
@@ -78,9 +80,31 @@ def test_host_id_defaults_to_the_short_host_name(monkeypatch):
 
 def test_check_host_requires_the_pool_to_fit_in_memory(settings):
     need = (2 * (8192 + 1024) + 6144) * MIB
-    vm.check_host(settings, need)
+    vm.check_host(settings, need, ENOUGH_DISK)
     with pytest.raises(vm.SettingsError, match="exceeds memory"):
-        vm.check_host(settings, need - 1)
+        vm.check_host(settings, need - 1, ENOUGH_DISK)
+
+
+def test_check_host_requires_every_largest_overlay_and_the_reserve_to_fit_on_disk(settings):
+    # Two 40 GiB overlays and the 8 GiB reserve.
+    need = 2 * 40 * GIB + 8 * GIB
+    vm.check_host(settings, ENOUGH, need)
+    with pytest.raises(vm.SettingsError, match="ENGSYS_VM_DISK_GIB .* exceeds the size"):
+        vm.check_host(settings, ENOUGH, need - 1)
+    smaller = vm.parse(VALUES | {"ENGSYS_VM_MAX": "4", "ENGSYS_VM_DISK_GIB": "20"})
+    vm.check_host(smaller, ENOUGH, need)
+
+
+def test_disk_size_reads_the_filesystem_total(tmp_path):
+    assert vm.disk_size(tmp_path) == vm.shutil.disk_usage(tmp_path).total
+
+
+def test_load_settings_measures_the_image_folder(tmp_path):
+    path = tmp_path / "settings.env"
+    write_settings(path, VALUES)
+    seen = []
+    vm.load_settings(path, lambda: ENOUGH, lambda folder: seen.append(folder) or ENOUGH_DISK)
+    assert seen == [Path("/srv/example-ci/vm")]
 
 
 def test_parse_accepts_launcher_keys_and_ignores_other_settings():
@@ -1394,7 +1418,6 @@ def write_settings(path, values=VALUES):
     path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
 
 
-ENOUGH = 64 * GIB
 
 
 @pytest.fixture
@@ -1418,7 +1441,7 @@ def loop(tmp_path, monkeypatch):
 
     launcher = FakeLauncher(tmp_path / "state.json")
 
-    def go(sleep, passes=None, total=ENOUGH, output=None):
+    def go(sleep, passes=None, total=ENOUGH, output=None, disk=ENOUGH_DISK):
         vm.run(
             path,
             output or tmp_path / "out.prom",
@@ -1428,6 +1451,7 @@ def loop(tmp_path, monkeypatch):
             passes=passes,
             client=client,
             total=lambda: total,
+            disk=lambda folder: disk,
         )
 
     return SimpleNamespace(
@@ -1520,6 +1544,20 @@ def test_reload_accepts_a_new_owner_when_no_vm_runs(loop):
 def test_run_refuses_a_pool_larger_than_memory(loop):
     with pytest.raises(vm.SettingsError, match="exceeds memory"):
         loop.go(lambda s: None, passes=1, total=GIB)
+
+
+def test_run_refuses_a_pool_larger_than_its_disk(loop):
+    with pytest.raises(vm.SettingsError, match="exceeds the size"):
+        loop.go(lambda s: None, passes=1, disk=80 * GIB)
+
+
+def test_reload_keeps_the_previous_settings_when_the_pool_outgrows_its_disk(loop):
+    def sleep(seconds):
+        write_settings(loop.path, VALUES | {"ENGSYS_VM_DISK_GIB": "60"})
+        loop.handlers[signal.SIGHUP]()
+
+    loop.go(sleep, passes=2, disk=100 * GIB)
+    assert len(loop.clients) == 1
 
 
 def test_reload_rejects_a_pool_larger_than_memory(loop):

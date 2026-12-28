@@ -137,7 +137,8 @@ jobs:
 
   mutation:
     name: Mutation tests
-    needs: route
+    # A run that fails its tests or coverage cannot pass, so it frees the runner instead.
+    needs: [route, unit, coverage]
     runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
     timeout-minutes: 60
     permissions:

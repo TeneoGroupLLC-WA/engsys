@@ -149,10 +149,22 @@ def require_slots_stopped() -> None:
         raise InstallError(f"VMs are still running: {', '.join(units)}. Rerun once they stop.")
 
 
+def filesystem_size(path: Path) -> int:
+    """Return the size of the filesystem that holds a directory only root may search."""
+    blocks, size = command(
+        "stat", "-f", "-c", "%b %S", "--", str(path), sudo=True, capture=True
+    ).split()
+    return int(blocks) * int(size)
+
+
 def check_host(chosen: dict[str, str]) -> None:
-    """Run the controller's memory check and the network's route check before any change."""
+    """Run the controller's memory and disk checks and the network's route check before any
+    change."""
     try:
-        vm_controller.check_host(vm_controller.parse(chosen), vm_controller.meminfo("MemTotal"))
+        settings = vm_controller.parse(chosen)
+        vm_controller.check_host(
+            settings, vm_controller.meminfo("MemTotal"), filesystem_size(settings.image.parent)
+        )
     except ValueError as error:
         raise InstallError(str(error)) from error
     overlapping = vm_network.routes_overlap(vm_network.parse(chosen), vm_network.execute)
