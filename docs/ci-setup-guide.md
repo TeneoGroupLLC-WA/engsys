@@ -248,7 +248,7 @@ Give an administrator a bypass on each ruleset for emergencies. Do not give a by
 
 ## Move from an existing CI
 
-If the repository already has CI, move to this pipeline in two pull requests, so that the old checks protect `main` until the new ones are proven:
+If the repository already has CI, move to this pipeline in two main pull requests, with one more for each new check that step 3 needs, so that the old checks protect `main` until the new ones are proven:
 
 1. In the first pull request, add the new workflows and the files in `ci/`, but leave out the `push` trigger of `Tests and quality`, so that the old CI alone still tests `main`. Keep every trigger of `release-check.yml`, including `workflow_run`. Its new gates cannot pass, because `PR file checks` runs the default branch's copy of its workflow, and the `Tests and quality` gate reads its list of jobs from the default branch, and neither exists there yet. Merge it under the old required checks.
 2. On the next pull request, make sure that both gates pass. Then add `File checks gate` and `Tests and quality gate` to the `main` ruleset, next to the old required checks.
@@ -257,7 +257,7 @@ If the repository already has CI, move to this pipeline in two pull requests, so
 5. Before it merges, make sure that the host pool's runner group allows the new workflow files at `refs/heads/main`, and that the Actions policy allows `workflow_run` for `release-check.yml`. Without the policy, the release check fails to start when `main`'s CI finishes, with the result `startup_failure`.
 6. When both gates pass on the second pull request, and it has every approval and code owner review that the ruleset requires, an administrator merges it with the ruleset bypass, because its old required checks can no longer run. Then remove the old checks from the `main` ruleset at once. Until then, every pull request waits for checks that never come, which blocks merges but lets nothing through.
 7. Make sure that the first push run on `main` passes, and that the release check then runs without `startup_failure`.
-8. Open a release pull request from `main` into `prod` as a draft, which GitHub cannot merge, and make sure that the release App's check passes on it. The release check posts no passing check while no release pull request is open, so this is the first proof that the App, its key, and the environment work. Mark it ready for review only after the next step.
+8. Open a release pull request from `main` into `prod` as a draft, which GitHub cannot merge, and make sure that the release App's check passes on it. The release check posts its passing check for a commit that an open release pull request names, so this is the first proof that the App, its key, and the environment work. Mark it ready for review only after the next step.
 9. Switch each `prod` ruleset to require only the release App's check. Do not release anything between the merge and this switch.
 10. Remove the old workflow files from the host pool's runner group, and add the weekly workflow to the monitor.
 
