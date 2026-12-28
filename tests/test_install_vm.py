@@ -949,7 +949,9 @@ def test_installed_rules_reads_the_persistent_copy(monkeypatch):
 
 
 def test_check_host_runs_memory_disk_and_route_checks(monkeypatch):
-    monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 64 << 30)
+    monkeypatch.setattr(
+        installer.vm_controller, "meminfo", lambda name: 64 << 30 if name == "MemTotal" else 0
+    )
     disk = [1 << 40]
     folders = []
     monkeypatch.setattr(
@@ -959,13 +961,21 @@ def test_check_host_runs_memory_disk_and_route_checks(monkeypatch):
     monkeypatch.setattr(installer.vm_network, "routes_overlap", lambda network, run: routes)
     installer.check_host(installer.vm_settings(VALUES))
     assert folders == [installer.vm_controller.parse(installer.vm_settings(VALUES)).image.parent]
-    monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 4 << 30)
+    monkeypatch.setattr(
+        installer.vm_controller, "meminfo", lambda name: 4 << 30 if name == "MemTotal" else 0
+    )
     with pytest.raises(installer.InstallError, match="exceeds memory"):
         installer.check_host(installer.vm_settings(VALUES))
-    monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 64 << 30)
+    monkeypatch.setattr(
+        installer.vm_controller, "meminfo", lambda name: 64 << 30 if name == "MemTotal" else 0
+    )
     disk[0] = 1 << 30
-    with pytest.raises(installer.InstallError, match="exceeds the size"):
+    with pytest.raises(installer.InstallError) as refused:
         installer.check_host(installer.vm_settings(VALUES))
+    assert str(refused.value) == (
+        "ENGSYS_VM_MAX x ENGSYS_VM_DISK_GIB + ENGSYS_FREE_BYTES exceeds the size of the "
+        "image's filesystem."
+    )
     disk[0] = 1 << 40
     routes.append("10.231.0.0/16 dev wg0")
     with pytest.raises(installer.InstallError, match="overlaps host routes: 10.231.0.0/16"):

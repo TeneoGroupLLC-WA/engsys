@@ -184,19 +184,25 @@ Retire a listener when a repository needs fewer of them, for example to go from 
    ```
 
 3. In the repository's or organization's runner settings, open the runner, which now shows as offline, and remove it. GitHub removes an offline runner without a token.
-4. Remove the listener's firewall fragment, so that the host firewall no longer loads it.
+4. Read the name of the listener's own firewall table from the first line of its fragment, which is `destroy table inet engsys_<hash>`. The name is `engsys_` and the first 24 hex digits of the SHA-256 of the listener's control directory name, so the listeners' tables look alike.
+
+   ```bash
+   sudo head -n 1 /etc/engsys/runners/example-person--second-project-02-runner/egress.nft
+   ```
+
+5. Remove the fragment, so that the host firewall no longer loads it.
 
    ```bash
    sudo rm /etc/engsys/runners/example-person--second-project-02-runner/egress.nft
    ```
 
-5. Find the listener's own firewall table with `sudo nft list tables`, then delete only that table.
+6. Delete only that table, then make sure that `sudo nft list tables` no longer lists it.
 
    ```bash
-   sudo nft delete table inet engsys_example_table
+   sudo nft delete table inet engsys_0123456789abcdef01234567
    ```
 
-6. Reduce `ENGSYS_RUNNER_SLOTS` if it was sized for more listeners, as in [Limit concurrent jobs across the host](#limit-concurrent-jobs-across-the-host).
+7. Reduce `ENGSYS_RUNNER_SLOTS` if it was sized for more listeners, as in [Limit concurrent jobs across the host](#limit-concurrent-jobs-across-the-host).
 
 Keep the listener's Linux account until no process and no file on the runner mount belong to it, so that its UID is not reused while anything still uses it. The order follows the rule in [Prepare the host firewall](#prepare-the-host-firewall): remove the registration and stop the units before removing the fragment, and remove the table before releasing the UID.
 

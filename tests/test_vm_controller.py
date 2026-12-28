@@ -81,16 +81,28 @@ def test_host_id_defaults_to_the_short_host_name(monkeypatch):
 def test_check_host_requires_the_pool_to_fit_in_memory(settings):
     need = (2 * (8192 + 1024) + 6144) * MIB
     vm.check_host(settings, need, ENOUGH_DISK)
-    with pytest.raises(vm.SettingsError, match="exceeds memory"):
+    with pytest.raises(vm.SettingsError) as refused:
         vm.check_host(settings, need - 1, ENOUGH_DISK)
+    assert str(refused.value) == (
+        "ENGSYS_VM_MAX x (ENGSYS_VM_MEMORY_MIB + ENGSYS_VM_MEMORY_OVERHEAD_MIB) + "
+        "ENGSYS_VM_HOST_RESERVE_MIB exceeds memory."
+    )
 
 
 def test_check_host_requires_every_largest_overlay_and_the_reserve_to_fit_on_disk(settings):
     # Two 40 GiB overlays and the 8 GiB reserve.
     need = 2 * 40 * GIB + 8 * GIB
     vm.check_host(settings, ENOUGH, need)
-    with pytest.raises(vm.SettingsError, match="ENGSYS_VM_DISK_GIB .* exceeds the size"):
+    message = (
+        "ENGSYS_VM_MAX x ENGSYS_VM_DISK_GIB + ENGSYS_FREE_BYTES exceeds the size of the "
+        "image's filesystem."
+    )
+    with pytest.raises(vm.SettingsError) as refused:
         vm.check_host(settings, ENOUGH, need - 1)
+    assert str(refused.value) == message
+    # Memory is checked first, and either check alone refuses.
+    with pytest.raises(vm.SettingsError, match="exceeds memory"):
+        vm.check_host(settings, 0, need - 1)
     smaller = vm.parse(VALUES | {"ENGSYS_VM_MAX": "4", "ENGSYS_VM_DISK_GIB": "20"})
     vm.check_host(smaller, ENOUGH, need)
 
@@ -1418,8 +1430,6 @@ def write_settings(path, values=VALUES):
     path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
 
 
-
-
 @pytest.fixture
 def loop(tmp_path, monkeypatch):
     path = tmp_path / "settings.env"
@@ -1558,6 +1568,24 @@ def test_reload_keeps_the_previous_settings_when_the_pool_outgrows_its_disk(loop
 
     loop.go(sleep, passes=2, disk=100 * GIB)
     assert len(loop.clients) == 1
+
+
+def test_reload_measures_the_real_filesystem_by_default(tmp_path, monkeypatch, settings):
+    path = tmp_path / "settings.env"
+    write_settings(path, VALUES | {"ENGSYS_VM_DISK_GIB": "60"})
+    seen = []
+    monkeypatch.setattr(
+        vm.shutil, "disk_usage", lambda folder: seen.append(folder) or SimpleNamespace(total=GIB)
+    )
+    logs = []
+    controller = SimpleNamespace(settings=settings, slots={}, orphans={}, log=logs.append)
+    vm.reload_settings(controller, path, lambda: ENOUGH, lambda fresh: None)
+    assert seen == [Path("/srv/example-ci/vm")]
+    assert controller.settings is settings
+    assert logs == [
+        "Kept the previous settings: ENGSYS_VM_MAX x ENGSYS_VM_DISK_GIB + ENGSYS_FREE_BYTES "
+        "exceeds the size of the image's filesystem."
+    ]
 
 
 def test_reload_rejects_a_pool_larger_than_memory(loop):
