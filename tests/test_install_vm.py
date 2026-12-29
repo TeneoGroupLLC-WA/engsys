@@ -1228,3 +1228,25 @@ def test_installed_text_and_digest_read_quietly_as_root(monkeypatch):
     assert installer.installed_digest(Path("/missing")) == ""
     assert seen[0] == (("cat", "--", "/x"), {"sudo": True, "capture": True, "quiet": True})
     assert seen[1] == (("sha256sum", "--", "/x"), {"sudo": True, "capture": True, "quiet": True})
+
+
+def test_vm_settings_keep_both_uplink_settings():
+    uplink = {"ENGSYS_VM_UPLINK": "uplink0", "ENGSYS_VM_UPLINK_GATEWAY": "172.16.3.1"}
+    chosen = installer.vm_settings(VALUES | uplink)
+    assert {key: chosen[key] for key in uplink} == uplink
+
+
+def test_install_checks_the_uplink_before_it_drains_a_running_pool(host, monkeypatch):
+    host.active = True
+    host.previous = installer.vm_settings(host.values) | {"ENGSYS_VM_SUBNET": "10.9.0.0/24"}
+    monkeypatch.setattr(installer, "slot_lifetimes", lambda: [])
+    monkeypatch.setattr(installer, "drain", lambda *args: host.commands.append(("drain",)))
+
+    def broken(chosen):
+        raise installer.InstallError("The uplink uplink0 is missing.")
+
+    monkeypatch.setattr(installer, "check_host", broken)
+    with pytest.raises(installer.InstallError, match="uplink0 is missing"):
+        installer.install(host.values, apply=True, source=SOURCE, restart=True)
+    assert ("drain",) not in host.commands
+    assert not any(call[:2] == ("systemctl", "stop") for call in host.commands)

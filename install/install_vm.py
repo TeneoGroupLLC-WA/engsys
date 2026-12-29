@@ -182,10 +182,9 @@ def check_host(chosen: dict[str, str]) -> None:
     if overlapping:
         raise InstallError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
     # Refuse a broken uplink here, before a drain stops a working pool.
-    if network.uplink is not None:
-        problems = vm_network.interface_problems(network.uplink, vm_network.execute)
-        if problems:
-            raise InstallError(" ".join(problems))
+    problems = vm_network.uplink_conflicts(network, vm_network.execute)
+    if problems:
+        raise InstallError(" ".join(problems))
 
 
 def check_key(path: str) -> None:

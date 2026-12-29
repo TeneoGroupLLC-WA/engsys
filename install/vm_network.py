@@ -205,7 +205,8 @@ def rules(network: Network) -> str:
                 "    chain output {",
                 "        type filter hook output priority -10; policy accept;",
                 # Let ICMP errors about guest flows out, such as Fragmentation Needed.
-                f"        oifname {uplink} meta l4proto icmp ct state related accept",
+                f"        oifname {uplink} meta l4proto icmp ct state related"
+                f" ct original ip saddr {network.subnet} accept",
                 f"        oifname {uplink} drop",
                 "    }",
             ]
@@ -299,17 +300,34 @@ def routes_overlap(network: Network, run: Runner) -> list[str]:
     return found
 
 
-def uplink_rules(run: Runner) -> list[dict[str, object]]:
-    """The routing rules that engsys made, with tables as numbers."""
+def all_rules(run: Runner) -> list[dict[str, object]]:
+    """Every IPv4 routing rule, with tables as numbers."""
     result = run((IP, "-N", "-j", "-4", "rule", "show"))
     if result.returncode:
         raise NetworkError("The routing rules could not be read.")
-    found = []
-    for rule in json.loads(result.stdout or "[]"):
-        if rule.get("protocol") == UPLINK_PROTOCOL:
-            # `ip` reports a rule without a source selector as `src all`.
-            found.append({k: v for k, v in rule.items() if (k, v) != ("src", "all")})
-    return found
+    # `ip` reports a rule without a source selector as `src all`.
+    return [
+        {k: v for k, v in rule.items() if (k, v) != ("src", "all")}
+        for rule in json.loads(result.stdout or "[]")
+    ]
+
+
+def ours(rule: dict[str, object]) -> bool:
+    """Whether engsys made a rule: it carries the engsys tag and matches the VM bridge."""
+    return rule.get("protocol") == UPLINK_PROTOCOL and rule.get("iif") == BRIDGE
+
+
+def uplink_rules(run: Runner) -> list[dict[str, object]]:
+    """The routing rules that engsys made."""
+    return [rule for rule in all_rules(run) if ours(rule)]
+
+
+def foreign_table_rules(run: Runner) -> list[dict[str, object]]:
+    """Rules from another service that look up the uplink's table, which a default route
+    there would capture."""
+    return [
+        rule for rule in all_rules(run) if not ours(rule) and rule.get("table") == str(UPLINK_TABLE)
+    ]
 
 
 def expected_rule() -> dict[str, object]:
@@ -357,7 +375,7 @@ def uplink_problems(network: Network, run: Runner) -> list[str]:
         if rules_found or own_routes(run):
             return ["Uplink routing remains, but ENGSYS_VM_UPLINK is not set."]
         return []
-    problems = interface_problems(network.uplink, run)
+    problems = uplink_conflicts(network, run)
     if rules_found != [expected_rule()]:
         problems.append("The routing rule that sends guest traffic to the uplink is wrong.")
     if uplink_routes(run) != expected_routes(network):
@@ -389,27 +407,46 @@ def guest_path(network: Network, run: Runner) -> tuple[object, object]:
     return (found[0].get("dev"), found[0].get("gateway")) if found else (None, None)
 
 
-def interface_problems(uplink: str, run: Runner) -> list[str]:
-    """What is wrong with the uplink interface itself: these are the operator's to fix."""
-    problems = []
+def uplink_conflicts(network: Network, run: Runner) -> list[str]:
+    """What stops the uplink from carrying guest traffic safely: these are the operator's to
+    fix, and the installer checks them before it drains the pool."""
+    if network.uplink is None:
+        return []
+    problems = interface_problems(network.uplink, network.uplink_gateway, run)
+    if foreign_table_rules(run):
+        problems.append(
+            f"Another routing rule uses table {UPLINK_TABLE}, which the uplink's route would"
+            " capture."
+        )
+    return problems
+
+
+def interface_problems(
+    uplink: str, gateway: ipaddress.IPv4Address | None, run: Runner
+) -> list[str]:
+    """What is wrong with the uplink interface itself."""
     shown = run((IP, "-j", "-4", "address", "show", "dev", uplink))
     links = json.loads(shown.stdout or "[]") if not shown.returncode else []
     flags = links[0].get("flags", []) if links else []
     if not links or "LOWER_UP" not in flags or not links[0].get("addr_info"):
-        problems.append(
-            f"The uplink {uplink} is missing, down, without carrier, or has no IPv4 address."
-        )
-    elif links[0].get("master"):
+        return [f"The uplink {uplink} is missing, down, without carrier, or has no IPv4 address."]
+    if links[0].get("master"):
         # A bridge port would carry guest frames past the inet table.
-        problems.append(f"The uplink {uplink} must not be a port of a bridge.")
-    return problems
+        return [f"The uplink {uplink} must not be a port of a bridge."]
+    subnets = [
+        ipaddress.IPv4Interface(f"{item.get('local')}/{item.get('prefixlen')}").network
+        for item in links[0]["addr_info"]
+    ]
+    if not any(gateway in subnet for subnet in subnets):
+        return [f"ENGSYS_VM_UPLINK_GATEWAY is not on a subnet of {uplink}."]
+    return []
 
 
 def route_uplink(network: Network, run: Runner) -> None:
     """Make engsys's routing rule and route match the settings, removing them without an
     uplink. Leaves both alone when they already match, so running guests keep their route."""
     if network.uplink is not None:
-        problems = interface_problems(network.uplink, run)
+        problems = uplink_conflicts(network, run)
         if problems:
             raise NetworkError(" ".join(problems))
         if uplink_routes(run) != expected_routes(network):
@@ -462,12 +499,8 @@ def flush_own_routes(run: Runner) -> None:
 
 
 def clear_rules(run: Runner) -> None:
-    """Remove every rule engsys made, with a bound in case deletion fails."""
-    for _ in range(16):
-        found = uplink_rules(run)
-        if not found:
-            return
-        rule = found[0]
+    """Remove every rule engsys made, then make sure that none remains."""
+    for rule in uplink_rules(run):
         require(
             run,
             IP,
@@ -476,6 +509,8 @@ def clear_rules(run: Runner) -> None:
             "delete",
             "priority",
             str(rule.get("priority")),
+            "iif",
+            BRIDGE,
             "protocol",
             UPLINK_PROTOCOL,
         )
