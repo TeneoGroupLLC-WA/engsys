@@ -87,12 +87,12 @@ The [fallback monitor](ci-cd.md#the-monitor) runs on the monitoring host. `insta
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `ENGSYS_MONITOR_APP_ID`, `ENGSYS_MONITOR_APP_KEY_FILE` | none | The monitor App's ID and the path of its private key, under `/etc`, root's, mode `0600`, in folders only root can change. Each pass checks the key and never logs its path. |
-| `ENGSYS_MONITOR_REPOSITORIES` | none | `all` for every public repository the App is installed on, or `owner/name` entries that narrow them. The monitor ignores private repositories. |
+| `ENGSYS_MONITOR_REPOSITORIES` | none | `all` for every repository the App is installed on, or `owner/name` entries that narrow them. Public, private, and internal repositories are all covered. Each pass reads every listed repository and changes nothing if one cannot be read. A private or internal repository's fallback uses the account's GitHub-hosted minutes. |
 | `ENGSYS_MONITOR_RESTART` | none | The check workflows whose waiting runs the monitor may restart. Never list release, deployment, or promotion workflows. |
 | `ENGSYS_MONITOR_SCHEDULED` | none | Workflows whose last successful `schedule` run must be newer than `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC`. |
 | `ENGSYS_MONITOR_VM_METRICS`, `ENGSYS_MONITOR_HOST_METRICS` | none | Each pool's metrics endpoints, comma-separated `http` or `https` URLs. A pool without endpoints is not monitored. |
 | `ENGSYS_MONITOR_VM_LABEL`, `ENGSYS_MONITOR_HOST_LABEL` | none | Each monitored pool's runner label. |
-| `ENGSYS_MONITOR_VM_CANARY`, `ENGSYS_MONITOR_HOST_CANARY` | none | Each monitored pool's canary workflow. The monitor dispatches it on the repository's default branch with the input `pool` set to `vm` or `host`. |
+| `ENGSYS_MONITOR_VM_CANARY`, `ENGSYS_MONITOR_HOST_CANARY` | none | Each monitored pool's canary workflow, in a public, private, or internal repository. The monitor dispatches it on the repository's default branch with the input `pool` set to `vm` or `host`. |
 | `ENGSYS_MONITOR_ACT` | `false` | `false` only reports: the monitor changes no variable, restarts no run, and starts no canary. Set `true` to act. |
 | `ENGSYS_MONITOR_POLL_SEC` | `60` | Seconds between the end of one pass and the start of the next. |
 | `ENGSYS_MONITOR_FALLBACK_AFTER_SEC`, `ENGSYS_MONITOR_STALE_SEC`, `ENGSYS_MONITOR_QUEUE_SEC`, `ENGSYS_MONITOR_RECOVER_SEC` | `300`, `120`, `600`, `900` | The [down conditions'](ci-cd.md#when-a-pool-is-down) thresholds. |
@@ -114,8 +114,8 @@ The lanes in [How engsys follows the CI/CD guidance](ci-cd-engsys.md) read these
 | Variable | Purpose |
 | --- | --- |
 | `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | The VM pool's label and runner group. They must differ from the host pool's. |
-| `ENGSYS_HOSTED_LABEL` | The exact GitHub-hosted image for fallback and report jobs, the same release as the VM image. |
-| `ENGSYS_FALLBACK`, `ENGSYS_FALLBACK_FORCE` | Absent, empty, or `true`. The monitor sets and deletes the first; an operator sets the second to force a fallback. |
+| `ENGSYS_HOSTED_LABEL` | The exact GitHub-hosted image for fallback and report jobs, the same release as the VM image. Required in a public repository. In a private or internal repository, the guard requires it when a fallback variable is `true`, and fails the run if it is missing. |
+| `ENGSYS_FALLBACK`, `ENGSYS_FALLBACK_FORCE` | Absent, empty, or `true`. The monitor sets and deletes the first; an operator sets the second to force a fallback. Either sends every job to GitHub-hosted runners, in a public, private, or internal repository. |
 | `ENGSYS_MUTATION_SHARDS_PER_JOB`, `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` | Shards one mutation job runs at once on a self-hosted runner, and on a GitHub-hosted runner. Positive whole numbers. |
 | `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run starts. A positive whole number, at most 256. |
 | `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard of their own. A positive whole number. |

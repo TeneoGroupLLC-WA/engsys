@@ -612,7 +612,7 @@ def test_pages_stops_after_the_last_allowed_page(monkeypatch):
     assert client(api).pages("/orgs/example-org/x", "r") == [1, 2]
 
 
-def test_owners_and_public_list_the_installed_public_repositories(monkeypatch):
+def test_owners_and_installed_list_every_installed_repository(monkeypatch):
     api = Api(owners=("example-org", "other-org"))
     api.add(
         "GET",
@@ -624,8 +624,9 @@ def test_owners_and_public_list_the_installed_public_repositories(monkeypatch):
         "/installation/repositories?per_page=100&page=1",
         {
             "repositories": [
-                {"full_name": "example-org/alpha", "private": False},
-                {"full_name": "example-org/secret", "private": True},
+                {"full_name": "example-org/alpha", "private": False, "visibility": "public"},
+                {"full_name": "example-org/secret", "private": True, "visibility": "private"},
+                {"full_name": "example-org/inside", "private": True, "visibility": "internal"},
                 {"full_name": "example-org/unknown"},
             ]
         },
@@ -634,13 +635,18 @@ def test_owners_and_public_list_the_installed_public_repositories(monkeypatch):
     assert github.owners() == ["example-org", "other-org"]
     jwt = github.jwt()
     assert api.headers[0] == f"Bearer {jwt}"
-    assert github.public("example-org") == ["example-org/alpha"]
+    assert github.installed("example-org") == [
+        "example-org/alpha",
+        "example-org/secret",
+        "example-org/inside",
+        "example-org/unknown",
+    ]
     assert api.calls[0][1] == "/app/installations?per_page=100"
     assert api.calls[-1][1] == "/installation/repositories?per_page=100&page=1"
     assert api.headers[-1] == f"Bearer {TOKEN}"
 
 
-def test_public_reads_every_page(monkeypatch):
+def test_installed_reads_every_page(monkeypatch):
     monkeypatch.setattr(monitor, "PAGE", 1)
     monkeypatch.setattr(monitor, "MAX_PAGES", 3)
     api = Api()
@@ -650,7 +656,8 @@ def test_public_reads_every_page(monkeypatch):
             f"/installation/repositories?per_page=1&page={page}",
             {"repositories": [{"full_name": f"example-org/{name}", "private": False}]},
         )
-    assert client(api).public("example-org") == ["example-org/a", "example-org/b", "example-org/c"]
+    names = ["example-org/a", "example-org/b", "example-org/c"]
+    assert client(api).installed("example-org") == names
 
 
 def test_variable_reads_the_fallback_variable_or_none():
@@ -667,26 +674,47 @@ def test_variable_reads_the_fallback_variable_or_none():
 # Coverage and jobs
 
 
-def test_covered_keeps_listed_public_repositories(capsys):
+def test_covered_keeps_listed_repositories_of_any_visibility(capsys):
     api = Api()
-    api.add("GET", "/repos/example-org/alpha", {"private": False})
-    api.add("GET", "/repos/example-org/beta", {"private": True})
-    assert monitor.covered(client(api), SETTINGS) == ["example-org/alpha"]
-    assert capsys.readouterr().out == (
-        "engsys monitor: example-org/beta is not public; the monitor ignores it.\n"
-    )
+    api.add("GET", "/repos/example-org/alpha", {"private": False, "visibility": "public"})
+    api.add("GET", "/repos/example-org/beta", {"private": True, "visibility": "private"})
+    assert monitor.covered(client(api), SETTINGS) == ["example-org/alpha", "example-org/beta"]
+    assert [call[1] for call in api.calls if call[0] == "GET"][-2:] == [
+        "/repos/example-org/alpha",
+        "/repos/example-org/beta",
+    ]
+    assert capsys.readouterr().out == ""
 
 
-def test_covered_finds_every_installed_public_repository():
+@pytest.mark.parametrize("status", [404, 500])
+def test_covered_fails_closed_on_a_listed_repository_it_cannot_read(status):
+    api = Api()
+    api.add("GET", "/repos/example-org/alpha", {"private": True})
+    api.add("GET", "/repos/example-org/beta", status)
+    with pytest.raises(monitor.ApiError, match=str(status)):
+        monitor.covered(client(api), SETTINGS)
+
+
+def test_covered_finds_every_installed_repository():
     api = Api()
     api.add("GET", "/app/installations?per_page=100", [{"account": {"login": "example-org"}}])
     api.add(
         "GET",
         "/installation/repositories?per_page=100&page=1",
-        {"repositories": [{"full_name": "example-org/alpha", "private": False}]},
+        {
+            "repositories": [
+                {"full_name": "example-org/alpha", "private": False},
+                {"full_name": "example-org/beta", "private": True, "visibility": "private"},
+                {"full_name": "example-org/gamma", "private": True, "visibility": "internal"},
+            ]
+        },
     )
     chosen = settings(ENGSYS_MONITOR_REPOSITORIES="all")
-    assert monitor.covered(client(api, chosen), chosen) == ["example-org/alpha"]
+    assert monitor.covered(client(api, chosen), chosen) == [
+        "example-org/alpha",
+        "example-org/beta",
+        "example-org/gamma",
+    ]
 
 
 def run_answer(identifier, *, attempt=1, path=".github/workflows/ci.yml", pulls=(), **extra):
@@ -1092,26 +1120,28 @@ def canary_api(**runs):
 @pytest.mark.parametrize(
     "answer",
     [
-        {"default_branch": "main", "private": True, "visibility": "private"},
-        {"default_branch": "main", "private": False, "visibility": "internal"},
-        {"default_branch": "main"},
-        {"default_branch": "main", "private": None},
+        {"default_branch": "trunk", "private": False, "visibility": "public"},
+        {"default_branch": "trunk", "private": True, "visibility": "private"},
+        {"default_branch": "trunk", "private": True, "visibility": "internal"},
+        {"default_branch": "trunk"},
     ],
 )
-def test_canary_never_dispatches_outside_a_public_repository(answer):
-    api = Api()
-    api.add("GET", "/repos/example-org/alpha", answer)
-    with pytest.raises(monitor.ApiError, match="is not public"):
-        monitor.run_canary(client(api), VM, monitor.PoolState(), SETTINGS, NOW)
-    assert [call for call in api.actions() if call[0] == "POST"] == []
-
-
-def test_canary_accepts_a_public_repository_without_visibility():
+def test_canary_dispatches_in_a_repository_of_any_visibility(answer):
     api = canary_api()
-    api.add("GET", "/repos/example-org/alpha", {"default_branch": "main", "private": False})
+    api.add("GET", "/repos/example-org/alpha", answer)
     state = monitor.PoolState(down=True)
     monitor.run_canary(client(api), VM, state, SETTINGS, NOW)
     assert state.canary_run == 41
+    dispatched = [call for call in api.actions() if call[0] == "POST"]
+    assert [call[2]["ref"] for call in dispatched] == ["trunk"]
+
+
+def test_canary_fails_closed_when_its_repository_cannot_be_read():
+    api = Api()
+    api.add("GET", "/repos/example-org/alpha", 404)
+    with pytest.raises(monitor.ApiError, match="404"):
+        monitor.run_canary(client(api), VM, monitor.PoolState(down=True), SETTINGS, NOW)
+    assert [call[0] for call in api.actions()] == ["GET"]
 
 
 def test_a_passing_canary_is_kept_until_recovery_reads_it():
@@ -1378,14 +1408,14 @@ def test_check_schedules_counts_api_errors():
 
 @pytest.fixture
 def world():
-    """Two public repositories, healthy metrics, and no jobs."""
+    """A public and a private repository, healthy metrics, and no jobs."""
     api = Api()
     api.add(
         "GET",
         "/repos/example-org/alpha",
         {"private": False, "default_branch": "main", "visibility": "public"},
     )
-    api.add("GET", "/repos/example-org/beta", {"private": False})
+    api.add("GET", "/repos/example-org/beta", {"private": True, "visibility": "private"})
     for name in ("alpha", "beta"):
         add_runs(api, f"example-org/{name}")
     api.add(
@@ -1587,6 +1617,58 @@ def test_recovery_deletes_the_fallback_after_the_canary(world, capsys):
     assert state.fallback is False
 
 
+def test_a_private_repository_gets_the_same_fallback(world):
+    """A private repository waits on the same pools, so it falls back the same way."""
+    world.pages[VM.endpoints[0]] = None
+    chosen = settings(
+        ENGSYS_MONITOR_RESTART="example-org/beta:ci.yml",
+        ENGSYS_MONITOR_SCHEDULED="example-org/beta:ci.yml",
+        ENGSYS_MONITOR_VM_CANARY="example-org/beta:canary.yml",
+    )
+    world.api.add(
+        "GET",
+        "/repos/example-org/beta",
+        {"private": True, "visibility": "private", "default_branch": "main"},
+    )
+    add_runs(
+        world.api,
+        "example-org/beta",
+        queued=[run_answer(6)],
+        jobs={6: [job("queued", ["engsys-vm"], created=NOW - 900)]},
+    )
+    world.api.add(
+        "GET", "/repos/example-org/beta/actions/runs/6", {"status": "queued", "run_attempt": 1}
+    )
+    world.api.add(
+        "GET",
+        "/repos/example-org/beta/actions/workflows/ci.yml/runs"
+        "?event=schedule&status=success&per_page=1",
+        {"workflow_runs": [{"created_at": iso(NOW - 7200)}]},
+    )
+    world.api.add(
+        "POST",
+        "/repos/example-org/beta/actions/workflows/canary.yml/dispatches",
+        {"workflow_run_id": 43},
+    )
+    state = monitor.State(pools={"vm": monitor.PoolState(since=NOW - 300, taken=NOW)})
+    report = run(world, state, chosen)
+    assert report.down["vm"] is True
+    assert report.schedules == {("example-org/beta", "ci.yml"): NOW - 7200}
+    assert set(state.restarts) == {"example-org/beta#6"}
+    assert state.pools["vm"].canary_run == 43
+    body = {"name": "ENGSYS_FALLBACK", "value": "true"}
+    assert writes(world.api) == [
+        ("POST", "/repos/example-org/alpha/actions/variables", body),
+        ("POST", "/repos/example-org/beta/actions/variables", body),
+        ("POST", "/repos/example-org/beta/actions/runs/6/cancel", None),
+        (
+            "POST",
+            "/repos/example-org/beta/actions/workflows/canary.yml/dispatches",
+            {"ref": "main", "inputs": {"pool": "vm"}, "return_run_details": True},
+        ),
+    ]
+
+
 def test_a_down_pool_restarts_only_covered_runs_where_fallback_is_set(world, capsys):
     fork = {"full_name": "someone/alpha"}
     add_runs(
@@ -1759,6 +1841,7 @@ def test_metrics_report_the_pass():
         "engsys_monitor_generated_timestamp_seconds 1800000000",
         "engsys_monitor_errors 2",
         "engsys_monitor_act 1",
+        "# HELP engsys_monitor_repositories Repositories the monitor covers.",
         "engsys_monitor_repositories 3",
         "engsys_monitor_fallback_repositories 2",
         "engsys_monitor_restarts_pending 1",
@@ -2060,7 +2143,7 @@ FORCE_PATH = "/repos/example-org/{}/actions/variables/ENGSYS_FALLBACK_FORCE"
 def force_api(alpha=None, beta=None):
     api = Api()
     api.add("GET", "/repos/example-org/alpha", {"private": False})
-    api.add("GET", "/repos/example-org/beta", {"private": False})
+    api.add("GET", "/repos/example-org/beta", {"private": True, "visibility": "internal"})
     for name, value in (("alpha", alpha), ("beta", beta)):
         if value is not None:
             api.add("GET", FORCE_PATH.format(name), {"value": value})

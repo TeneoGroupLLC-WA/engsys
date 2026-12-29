@@ -1,6 +1,8 @@
 # The fallback canary. The monitor dispatches it on the default branch to test one pool
 # before it ends a fallback. It ignores the fallback variables, so it always targets the
-# self-hosted pool it names, and it checks out nothing. See docs/ci-cd.md (The monitor).
+# self-hosted pool it names, and it checks out nothing. The VM pool's runner is the
+# privileged route, which is the VM pool in a public, private or internal repository.
+# See docs/ci-cd.md (The monitor).
 name: Runner pool test
 
 on:
@@ -27,7 +29,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      runner: ${{ inputs.pool == 'host' && steps.route.outputs.data-runner || steps.route.outputs.code-runner }}
+      runner: ${{ inputs.pool == 'host' && steps.route.outputs.data-runner || steps.route.outputs.privileged-runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

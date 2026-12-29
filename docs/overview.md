@@ -42,7 +42,7 @@ An outsider's pull request, from a fork, always runs on GitHub's runners. Anyone
 
 ## What keeps it running
 
-A monitor, on a machine apart from the runners, reads the pools' metrics and the GitHub API. If a pool is down, it sets a variable in each public repository, and new runs go to GitHub's runners. This is the fallback. The job names stay the same, so the required checks do not change. When the pool works again, the monitor runs a trivial job on it, the runner pool test, and then ends the fallback. A private repository has no fallback: its jobs wait for the pool.
+A monitor, on a machine apart from the runners, reads the pools' metrics and the GitHub API. If a pool is down, it sets a variable in each repository it covers, public or private, and new runs go to GitHub's runners. This is the fallback. The job names stay the same, so the required checks do not change. When the pool works again, the monitor runs a trivial job on it, the runner pool test, and then ends the fallback. In a private repository, those runs use the account's GitHub-hosted minutes.
 
 ## Layers on top
 

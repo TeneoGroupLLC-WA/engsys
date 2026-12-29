@@ -160,7 +160,11 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
     hosted_shards = count(values, "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB")
     max_jobs = count(values, "ENGSYS_MUTATION_MAX_JOBS", limit=MATRIX_LIMIT)
     min_mutants = count(values, "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD")
-    github = hosted(values, required=owner == "User" or visibility == "public")
+    # A fallback sends every job to GitHub-hosted runners, whatever the visibility, so it
+    # needs the hosted label. Without it the run fails rather than wait for a down pool.
+    github = hosted(
+        values, required=owner == "User" or visibility == "public" or fallback or forced
+    )
     host = pool(values, HOST)
     vm = pool(values, VM)
     if host and vm and (host[0] == vm[0] or host[1] == vm[1]):
@@ -177,9 +181,7 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
         # fork workflows should be off there. Refuse rather than use the host pool.
         raise RouteError("A fork's pull request needs ENGSYS_HOSTED_LABEL.")
     outputs: dict[str, str] = {}
-    if github is not None and (
-        owner == "User" or outsider or (visibility == "public" and (fallback or forced))
-    ):
+    if github is not None and (owner == "User" or outsider or fallback or forced):
         outputs["data-runner"] = github
         if event != "pull_request_target":
             outputs["code-runner"] = github

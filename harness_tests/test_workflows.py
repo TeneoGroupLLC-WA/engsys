@@ -302,3 +302,49 @@ def test_promotion_verifier_expects_every_ci_yml_job():
     names = set(re.findall(r"^    name: (.+)$", text, re.MULTILINE))
     names |= set(re.findall(r"- \{ name: ([^,]+), check:", text))
     assert {name for name in names if "${{" not in name} == verifier.EXPECTED
+
+
+def route_script():
+    spec = importlib.util.spec_from_file_location("route", ROOT / "ci" / "route.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("visibility", ["public", "private", "internal"])
+@pytest.mark.parametrize("pool", ["host", "vm"])
+def test_the_canary_targets_the_named_pool_in_any_repository(visibility, pool):
+    """The monitor may dispatch the canary in a public, private or internal repository."""
+    route = yaml.safe_load((WORKFLOWS / "canary.yml").read_text())["jobs"]["route"]
+    step = next(step for step in route["steps"] if step.get("id") == "route")
+    chosen = re.search(
+        r"inputs\.pool == 'host' && steps\.route\.outputs\.([\w-]+) \|\| "
+        r"steps\.route\.outputs\.([\w-]+)",
+        route["outputs"]["runner"],
+    )
+    assert chosen is not None
+    env = {key: value for key, value in step["env"].items() if "${{" not in str(value)}
+    env.update(
+        {
+            "ENGSYS_REPOSITORY_VISIBILITY": visibility,
+            "ENGSYS_OWNER_TYPE": "Organization",
+            "ENGSYS_DEFAULT_BRANCH": "main",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_REPOSITORY": "example-org/example",
+            "ENGSYS_RUNNER_LABEL": "engsys-host",
+            "ENGSYS_GITHUB_RUNNER_GROUP": "host-group",
+            "ENGSYS_VM_LABEL": "engsys-vm",
+            "ENGSYS_VM_RUNNER_GROUP": "vm-group",
+            "ENGSYS_HOSTED_LABEL": "ubuntu-26.04",
+            "ENGSYS_MUTATION_SHARDS_PER_JOB": "4",
+            "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB": "2",
+            "ENGSYS_MUTATION_MAX_JOBS": "3",
+            "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD": "150",
+        }
+    )
+    routed = route_script().route(env)
+    runner = routed[chosen.group(1) if pool == "host" else chosen.group(2)]
+    assert runner == f'{{"group": "{pool}-group", "labels": "engsys-{pool}"}}'
