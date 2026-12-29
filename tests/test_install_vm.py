@@ -1236,17 +1236,31 @@ def test_vm_settings_keep_both_uplink_settings():
     assert {key: chosen[key] for key in uplink} == uplink
 
 
+real_check_host = installer.check_host
+
+
 def test_install_checks_the_uplink_before_it_drains_a_running_pool(host, monkeypatch):
     host.active = True
     host.previous = installer.vm_settings(host.values) | {"ENGSYS_VM_SUBNET": "10.9.0.0/24"}
     monkeypatch.setattr(installer, "slot_lifetimes", lambda: [])
     monkeypatch.setattr(installer, "drain", lambda *args: host.commands.append(("drain",)))
 
-    def broken(chosen):
-        raise installer.InstallError("The uplink uplink0 is missing.")
+    # Run the real check_host, so the uplink settings must reach the uplink check.
+    monkeypatch.setattr(installer, "check_host", real_check_host)
+    monkeypatch.setattr(installer.vm_controller, "check_host", lambda *args: None)
+    monkeypatch.setattr(installer.vm_controller, "meminfo", lambda key: 0)
+    monkeypatch.setattr(installer, "filesystem_size", lambda image: 0)
+    monkeypatch.setattr(vm_network, "routes_overlap", lambda network, run: [])
+    seen = []
 
-    monkeypatch.setattr(installer, "check_host", broken)
+    def conflicts(network, run):
+        seen.append((network.uplink, str(network.uplink_gateway)))
+        return ["The uplink uplink0 is missing."] if network.uplink else []
+
+    monkeypatch.setattr(vm_network, "uplink_conflicts", conflicts)
+    uplink = {"ENGSYS_VM_UPLINK": "uplink0", "ENGSYS_VM_UPLINK_GATEWAY": "172.16.3.1"}
     with pytest.raises(installer.InstallError, match="uplink0 is missing"):
-        installer.install(host.values, apply=True, source=SOURCE, restart=True)
+        installer.install(host.values | uplink, apply=True, source=SOURCE, restart=True)
+    assert seen == [("uplink0", "172.16.3.1")]
     assert ("drain",) not in host.commands
     assert not any(call[:2] == ("systemctl", "stop") for call in host.commands)

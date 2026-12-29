@@ -357,8 +357,13 @@ def uplink_routes(run: Runner) -> list[dict[str, object]]:
     ]
 
 
+def own(route: dict[str, object]) -> bool:
+    """Whether engsys made a route in the uplink's table: a default route with its tag."""
+    return route.get("protocol") == UPLINK_PROTOCOL and route.get("dst") == "default"
+
+
 def own_routes(run: Runner) -> list[dict[str, object]]:
-    return [r for r in uplink_routes(run) if r.get("protocol") == UPLINK_PROTOCOL]
+    return [route for route in uplink_routes(run) if own(route)]
 
 
 def expected_routes(network: Network) -> list[dict[str, object]]:
@@ -423,7 +428,7 @@ def uplink_conflicts(network: Network, run: Runner) -> list[str]:
     problems = interface_problems(network.uplink, network.uplink_gateway, run)
     problems += default_route_problems(network.uplink, run)
     problems += networkd_problems(run)
-    if any(route.get("protocol") != UPLINK_PROTOCOL for route in uplink_routes(run)):
+    if not all(own(route) for route in uplink_routes(run)):
         problems.append(
             f"Another service has routes in table {UPLINK_TABLE}, which the uplink needs alone."
         )
@@ -436,30 +441,45 @@ def uplink_conflicts(network: Network, run: Runner) -> list[str]:
 
 
 def default_route_problems(uplink: str, run: Runner) -> list[str]:
-    """The uplink must not carry the host's own default route: the inet table drops the
-    host's traffic on it, so the host would lose its network."""
+    """The uplink must not carry a default route of the host itself, in any table and on
+    any path of a multipath route: the inet table drops the host's traffic on it, so the
+    host would lose its network."""
     for family in ("-4", "-6"):
-        result = run((IP, "-j", family, "route", "show", "default"))
+        result = run((IP, "-N", "-j", family, "route", "show", "table", "all", "default"))
         if result.returncode:
             return ["The host's default routes could not be read."]
-        if any(route.get("dev") == uplink for route in json.loads(result.stdout or "[]")):
-            return [f"The uplink {uplink} carries a default route of the host itself."]
+        for route in json.loads(result.stdout or "[]"):
+            if family == "-4" and own(route) and route.get("table") == str(UPLINK_TABLE):
+                continue
+            hops = [route, *route.get("nexthops", [])]
+            if any(hop.get("dev") == uplink for hop in hops):
+                return [f"The uplink {uplink} carries a default route of the host itself."]
     return []
 
 
 def networkd_problems(run: Runner) -> list[str]:
     """When systemd-networkd runs, it must keep routing it did not make, or a restart of it
     removes the uplink's rule and route."""
-    if run((SYSTEMCTL, "is-active", "--quiet", "systemd-networkd.service")).returncode:
+    state = run((SYSTEMCTL, "is-active", "systemd-networkd.service")).stdout.strip()
+    if state in ("inactive", "failed"):
         return []
+    if state not in ("active", "activating", "reloading", "refreshing"):
+        return ["The state of systemd-networkd could not be read."]
     shown = run((SYSTEMD_ANALYZE, "cat-config", "systemd/networkd.conf"))
     if shown.returncode:
         return ["The systemd-networkd settings could not be read."]
     values: dict[str, str] = {}
     section = ""
-    for line in shown.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("[") and line.endswith("]"):
+    lines = iter(shown.stdout.splitlines())
+    for raw in lines:
+        line = raw.strip()
+        # Join continued lines, as systemd does.
+        while line.endswith("\\"):
+            line = line[:-1] + " " + next(lines, "").strip()
+        if line.startswith("# /"):
+            # cat-config starts each file with its path: sections do not carry over.
+            section = ""
+        elif line.startswith("[") and line.endswith("]"):
             section = line[1:-1]
         elif section == "Network" and "=" in line and not line.startswith(("#", ";")):
             key, _, value = line.partition("=")
@@ -490,6 +510,11 @@ def interface_problems(
     ]
     if not any(gateway in subnet for subnet in subnets):
         return [f"ENGSYS_VM_UPLINK_GATEWAY is not on a subnet of {uplink}."]
+    # The kernel must reach the gateway directly on the uplink, or the route add fails.
+    found = run((IP, "-j", "-4", "route", "get", str(gateway), "oif", uplink))
+    hops = json.loads(found.stdout or "[]") if not found.returncode else []
+    if not hops or hops[0].get("dev") != uplink or hops[0].get("gateway"):
+        return [f"ENGSYS_VM_UPLINK_GATEWAY is not reachable directly on {uplink}."]
     return []
 
 
@@ -543,9 +568,18 @@ def route_uplink(network: Network, run: Runner) -> None:
 
 def flush_own_routes(run: Runner) -> None:
     """Remove engsys's routes from the uplink's table, and only those."""
-    if own_routes(run):
+    for _ in own_routes(run):
         require(
-            run, IP, "-4", "route", "flush", "table", str(UPLINK_TABLE), "proto", UPLINK_PROTOCOL
+            run,
+            IP,
+            "-4",
+            "route",
+            "delete",
+            "default",
+            "table",
+            str(UPLINK_TABLE),
+            "proto",
+            UPLINK_PROTOCOL,
         )
 
 

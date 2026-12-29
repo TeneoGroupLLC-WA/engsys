@@ -56,6 +56,9 @@ class Host:
         self.path = None
         # The text `systemd-analyze cat-config` prints; None means networkd is not running.
         self.networkd = None
+        self.networkd_state = "active"
+        # How the kernel reaches the uplink's gateway.
+        self.gateway_hop = {"dst": "172.16.3.1", "dev": "uplink0", "prefsrc": "172.16.3.12"}
         # The host's own default routes, by family.
         self.defaults = {"-4": [{"dst": "default", "gateway": "192.0.2.254", "dev": "eth0"}]}
         self.calls = []
@@ -72,11 +75,25 @@ class Host:
         return subprocess.CompletedProcess(args, code, out, err)
 
     def answer(self, args):
-        if args[:4] == (net.IP, "-j", "-4", "route") or args[:4] == (net.IP, "-j", "-6", "route"):
-            if args[4:] == ("show", "default"):
-                return 0, json.dumps(self.defaults.get(args[2], [])), ""
+        if args[:3] == (net.IP, "-N", "-j") and args[4:] == (
+            "route",
+            "show",
+            "table",
+            "all",
+            "default",
+        ):
+            mine = [
+                dict(r, table=TABLE)
+                for r in self.routes or []
+                if args[3] == "-4" and r["dst"] == "default"
+            ]
+            return 0, json.dumps(self.defaults.get(args[3], []) + mine), ""
+        if args[:4] == (net.IP, "-j", "-4", "route") and args[4:6] == ("get", "172.16.3.1"):
+            return 0, json.dumps([self.gateway_hop]), ""
         if args[:2] == (net.SYSTEMCTL, "is-active"):
-            return (3 if self.networkd is None else 0), "", ""
+            if self.networkd is None:
+                return 3, "inactive\n", ""
+            return 0, self.networkd_state + "\n", ""
         if args[:2] == (net.SYSTEMD_ANALYZE, "cat-config"):
             return 0, self.networkd or "", ""
         if args == (net.IP, "-N", "-j", "-4", "rule", "show"):
@@ -91,10 +108,11 @@ class Host:
             if self.links is None:
                 return 1, "", 'Device "uplink0" does not exist.'
             return 0, json.dumps(self.links), ""
-        if args == (net.IP, "-4", "route", "flush", "table", TABLE, "proto", OURS):
-            if self.routes is None:
-                return 2, "", "Error: ipv4: FIB table does not exist."
-            self.routes = [r for r in self.routes if r.get("protocol") != OURS]
+        if args == (net.IP, "-4", "route", "delete", "default", "table", TABLE, "proto", OURS):
+            match = next(
+                r for r in self.routes or [] if r["dst"] == "default" and r.get("protocol") == OURS
+            )
+            self.routes.remove(match)
             return 0, "", ""
         if args[:5] == (net.IP, "-4", "route", "add", "default"):
             route = {"dst": "default", "gateway": args[6], "dev": args[8], "protocol": args[12]}
@@ -243,7 +261,7 @@ def test_uplink_routes_read_an_unused_table_as_empty_and_report_other_errors():
 def test_uplink_problems_pass_a_matching_uplink(network):
     host = Host([FOREIGN_RULE, RULE], [ROUTE])
     assert net.uplink_problems(network, host) == []
-    probe = next(call for call in host.calls if "get" in call)
+    probe = next(call for call in host.calls if net.PROBE in call)
     assert probe == (
         net.IP, "-N", "-j", "-4", "route", "get", net.PROBE, "from", "10.231.0.2",
         "iif", net.BRIDGE,
@@ -275,7 +293,7 @@ def test_uplink_problems_without_an_uplink_report_only_our_leftovers():
         (Host([RULE], [dict(ROUTE, gateway="172.16.3.9")]), "does not hold exactly its"),
         (Host([RULE], [dict(ROUTE, dev="eth9")]), "does not hold exactly its default route"),
         (Host([RULE], [dict(ROUTE, tos="0x10")]), "does not hold exactly its default route"),
-        (Host([RULE], [ROUTE, dict(ROUTE, dst="10.9.0.0/16")]), "does not hold exactly its"),
+        (Host([RULE], [ROUTE, dict(ROUTE, gateway="172.16.3.9")]), "does not hold exactly its"),
     ],
 )
 def test_uplink_problems_report_each_drift(network, host, problem):
@@ -301,7 +319,7 @@ def test_uplink_problems_report_guest_traffic_that_another_rule_sends_elsewhere(
 def test_the_guest_path_is_probed_only_when_routing_looks_right(network):
     host = Host([], [ROUTE])
     net.uplink_problems(network, host)
-    assert not any("get" in call for call in host.calls)
+    assert not any(net.PROBE in call for call in host.calls)
 
 
 def test_route_uplink_adds_the_route_then_the_rule_on_a_fresh_host(network):
@@ -327,7 +345,7 @@ def test_route_uplink_replaces_our_wrong_route_and_rule_and_keeps_others(network
     host = Host([FOREIGN_RULE, stray, RULE], [dict(ROUTE, gateway="172.16.3.9")])
     net.route_uplink(network, host)
     made = changes(host)
-    assert made[0] == (net.IP, "-4", "route", "flush", "table", TABLE, "proto", OURS)
+    assert made[0] == (net.IP, "-4", "route", "delete", "default", "table", TABLE, "proto", OURS)
     tail = ("iif", net.BRIDGE, "protocol", OURS)
     assert (net.IP, "-4", "rule", "delete", "priority", "5", *tail) in made
     assert (net.IP, "-4", "rule", "delete", "priority", str(net.UPLINK_PRIORITY), *tail) in made
@@ -398,12 +416,13 @@ def test_check_reports_uplink_drift_and_unreadable_routing(tmp_path, network):
 
 
 def test_unload_removes_only_our_uplink_routing(tmp_path):
-    for host, flushes in (
+    tagged_other = dict(FOREIGN_ROUTE, protocol=OURS)
+    for host, deletes in (
         (Host([FOREIGN_RULE, RULE], [ROUTE]), 1),
-        (Host([FOREIGN_RULE], [FOREIGN_ROUTE]), 0),
+        (Host([FOREIGN_RULE], [FOREIGN_ROUTE, tagged_other]), 0),
         (Host([FOREIGN_RULE]), 0),
     ):
-        kept = list(host.routes or [])
+        kept = [r for r in host.routes or [] if r is not None and r.get("dst") != "default"]
 
         def run(args, host=host):
             if tuple(args[:3]) == (net.IP, "link", "show"):
@@ -414,11 +433,13 @@ def test_unload_removes_only_our_uplink_routing(tmp_path):
 
         net.unload(run, tmp_path)
         assert host.rules == [FOREIGN_RULE]
-        assert host.routes in (None, [r for r in kept if r.get("protocol") != OURS])
-        flush = [call for call in host.calls if call[2:4] == ("route", "flush")]
-        # Every flush names the engsys tag, so it cannot erase another service's routes.
-        assert len(flush) == flushes
-        assert all(call[-2:] == ("proto", OURS) for call in flush)
+        # Another service's routes stay, even one that happens to carry the engsys tag.
+        assert host.routes in (None, kept)
+        removed = [
+            call for call in host.calls if call[2:4] in (("route", "delete"), ("route", "flush"))
+        ]
+        assert len(removed) == deletes
+        assert all(call[4:] == ("default", "table", TABLE, "proto", OURS) for call in removed)
 
 
 def test_the_uplink_settings_are_known_and_need_a_restart():
@@ -464,6 +485,8 @@ sh("ip", "rule", "add", "priority", "4774", "fwmark", "9", "table", "99")
 values = {"ENGSYS_VM_SUBNET": "10.123.0.0/24", "ENGSYS_VM_DNS_RESOLVERS": "192.0.2.1",
           "ENGSYS_VM_UPLINK": "uplink0", "ENGSYS_VM_UPLINK_GATEWAY": "192.0.2.1"}
 network = net.parse(values)
+# The namespace has no system manager to ask about systemd-networkd; unit tests cover that.
+net.networkd_problems = lambda run: []
 state = Path(tempfile.mkdtemp())
 forwarding = Path("/proc/sys/net/ipv4/ip_forward")
 net.load(network, net.execute, forwarding, state)
@@ -572,7 +595,7 @@ def test_an_uplink_that_carries_the_host_default_route_is_refused(network, famil
     with pytest.raises(net.NetworkError, match="default route of the host itself"):
         net.route_uplink(network, host)
     host = Host()
-    host.fail[(net.IP, "-j", family, "route", "show", "default")] = (1, "denied")
+    host.fail[(net.IP, "-N", "-j", family, "route", "show", "table", "all")] = (1, "denied")
     assert net.uplink_conflicts(network, host) == ["The host's default routes could not be read."]
 
 
@@ -594,3 +617,75 @@ def test_another_services_route_in_the_uplink_table_is_refused(network):
     with pytest.raises(net.NetworkError, match="needs alone"):
         net.route_uplink(network, host)
     assert changes(host) == []
+
+
+def test_default_routes_in_other_tables_and_multipath_routes_count(network):
+    for route in (
+        {"dst": "default", "dev": "uplink0", "table": "100"},
+        {"dst": "default", "nexthops": [{"dev": "eth0"}, {"dev": "uplink0"}]},
+        dict(ROUTE, table="99"),
+    ):
+        host = Host()
+        host.defaults = {"-4": [route]}
+        assert net.uplink_conflicts(network, host) == [
+            "The uplink uplink0 carries a default route of the host itself."
+        ]
+    # engsys's own default route in the uplink's table is not the host's.
+    assert net.uplink_conflicts(network, Host([RULE], [ROUTE])) == []
+
+
+@pytest.mark.parametrize(
+    "hop",
+    [
+        {"dst": "172.16.3.1", "dev": "eth0"},
+        {"dst": "172.16.3.1", "dev": "uplink0", "gateway": "172.16.3.254"},
+        None,
+    ],
+)
+def test_the_gateway_must_be_reachable_directly_on_the_uplink(network, hop):
+    host = Host()
+    if hop is None:
+        host.fail[(net.IP, "-j", "-4", "route", "get")] = (2, "Network unreachable")
+    else:
+        host.gateway_hop = hop
+    assert net.uplink_conflicts(network, host) == [
+        "ENGSYS_VM_UPLINK_GATEWAY is not reachable directly on uplink0."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("state", "checked", "problem"),
+    [
+        ("activating", True, None),
+        ("reloading", True, None),
+        ("failed", False, None),
+        ("", False, "The state of systemd-networkd could not be read."),
+        ("unknown", False, "The state of systemd-networkd could not be read."),
+    ],
+)
+def test_networkd_state_decides_whether_its_settings_matter(network, state, checked, problem):
+    host = Host()
+    host.networkd = KEEP
+    host.networkd_state = state
+    problems = net.uplink_conflicts(network, host)
+    assert problems == ([problem] if problem else [])
+    read = any(call[0] == net.SYSTEMD_ANALYZE for call in host.calls)
+    assert read is checked
+
+
+@pytest.mark.parametrize(
+    ("text", "ok"),
+    [
+        # A drop-in without a section header does not inherit the previous file's section.
+        (
+            "# /a.conf\n[Network]\n# /b.conf\nManageForeignRoutingPolicyRules=no\n"
+            "ManageForeignRoutes=no\n",
+            False,
+        ),
+        ("[Network]\nManageForeignRoutingPolicyRules=\\\n  no\nManageForeignRoutes=no\n", True),
+    ],
+)
+def test_networkd_parsing_follows_files_and_continued_lines(network, text, ok):
+    host = Host()
+    host.networkd = text
+    assert (net.uplink_conflicts(network, host) == []) is ok
