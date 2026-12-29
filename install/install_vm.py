@@ -168,8 +168,8 @@ def filesystem_size(image: Path) -> int:
 
 
 def check_host(chosen: dict[str, str]) -> None:
-    """Run the controller's memory and disk checks and the network's route check before any
-    change."""
+    """Run the controller's memory and disk checks and the network's route and uplink checks
+    before any change."""
     try:
         settings = vm_controller.parse(chosen)
         vm_controller.check_host(
@@ -177,9 +177,15 @@ def check_host(chosen: dict[str, str]) -> None:
         )
     except ValueError as error:
         raise InstallError(str(error)) from error
-    overlapping = vm_network.routes_overlap(vm_network.parse(chosen), vm_network.execute)
+    network = vm_network.parse(chosen)
+    overlapping = vm_network.routes_overlap(network, vm_network.execute)
     if overlapping:
         raise InstallError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
+    # Refuse a broken uplink here, before a drain stops a working pool.
+    if network.uplink is not None:
+        problems = vm_network.interface_problems(network.uplink, vm_network.execute)
+        if problems:
+            raise InstallError(" ".join(problems))
 
 
 def check_key(path: str) -> None:

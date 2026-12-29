@@ -2,7 +2,12 @@
 
 import ipaddress
 import json
+import os
+import shutil
 import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,21 +21,37 @@ VALUES = {
     "ENGSYS_VM_UPLINK": "uplink0",
     "ENGSYS_VM_UPLINK_GATEWAY": "172.16.3.1",
 }
+PLAIN = {k: v for k, v in VALUES.items() if "UPLINK" not in k}
 TABLE = str(net.UPLINK_TABLE)
-RULE = {"priority": net.UPLINK_PRIORITY, "src": "all", "iif": net.BRIDGE, "table": TABLE}
-ROUTE = {"dst": "default", "gateway": "172.16.3.1", "dev": "uplink0", "flags": []}
+OURS = net.UPLINK_PROTOCOL
+RULE = {
+    "priority": net.UPLINK_PRIORITY,
+    "src": "all",
+    "iif": net.BRIDGE,
+    "table": TABLE,
+    "protocol": OURS,
+}
+ROUTE = {"dst": "default", "gateway": "172.16.3.1", "dev": "uplink0", "protocol": OURS}
+# Another service's rule and route that happen to use the same numbers.
+FOREIGN_RULE = {"priority": net.UPLINK_PRIORITY, "src": "all", "fwmark": "0x9", "table": TABLE}
+FOREIGN_ROUTE = {"dst": "203.0.113.0/24", "gateway": "198.51.100.1", "dev": "other0"}
 
 
 class Host:
     """A fake host that keeps routing rules and the uplink table, and answers `ip`."""
 
-    def __init__(self, rules=(), routes=None, link=True, address=True, up=True):
+    def __init__(self, rules=(), routes=None, link=True, address=True, carrier=True, master=None):
         self.rules = [dict(item) for item in rules]
         # None means the table has never been used, so listing it fails.
         self.routes = None if routes is None else [dict(item) for item in routes]
-        flags = ["BROADCAST", "UP"] if up else ["BROADCAST"]
+        flags = ["BROADCAST", "UP", "LOWER_UP"] if carrier else ["BROADCAST", "UP"]
         info = [{"family": "inet", "local": "172.16.3.12", "prefixlen": 24}] if address else []
-        self.links = [{"ifname": "uplink0", "flags": flags, "addr_info": info}] if link else None
+        link_info = {"ifname": "uplink0", "flags": flags, "addr_info": info}
+        if master:
+            link_info["master"] = master
+        self.links = [link_info] if link else None
+        # The path the kernel picks for guest traffic; None means it follows the rules.
+        self.path = None
         self.calls = []
         self.fail = {}
         self.stuck = False
@@ -45,50 +66,60 @@ class Host:
         return subprocess.CompletedProcess(args, code, out, err)
 
     def answer(self, args):
-        if args == (net.IP, "-j", "-4", "rule", "show"):
+        if args == (net.IP, "-N", "-j", "-4", "rule", "show"):
             return 0, json.dumps(self.rules), ""
-        if args == (net.IP, "-j", "-4", "route", "show", "table", TABLE):
+        if args == (net.IP, "-N", "-j", "-4", "route", "show", "table", TABLE):
             if self.routes is None:
                 return 2, "[]", "Error: ipv4: FIB table does not exist.\nDump terminated"
-            return 0, json.dumps(self.routes), ""
+            return 0, json.dumps([dict(r, flags=[]) for r in self.routes]), ""
+        if args[:6] == (net.IP, "-N", "-j", "-4", "route", "get"):
+            return 0, json.dumps([self.route_get()]), ""
         if args == (net.IP, "-j", "-4", "address", "show", "dev", "uplink0"):
             if self.links is None:
                 return 1, "", 'Device "uplink0" does not exist.'
             return 0, json.dumps(self.links), ""
-        if args == (net.IP, "-4", "route", "flush", "table", TABLE):
+        if args == (net.IP, "-4", "route", "flush", "table", TABLE, "proto", OURS):
             if self.routes is None:
                 return 2, "", "Error: ipv4: FIB table does not exist."
-            self.routes = []
+            self.routes = [r for r in self.routes if r.get("protocol") != OURS]
             return 0, "", ""
         if args[:5] == (net.IP, "-4", "route", "add", "default"):
-            self.routes = (self.routes or []) + [
-                {"dst": "default", "gateway": args[6], "dev": args[8], "flags": []}
-            ]
+            route = {"dst": "default", "gateway": args[6], "dev": args[8], "protocol": args[12]}
+            self.routes = (self.routes or []) + [route]
             return 0, "", ""
         if args[:4] == (net.IP, "-4", "rule", "delete"):
             if not self.stuck:
-                # `ip rule delete priority N` removes one matching rule.
-                match = next(r for r in self.rules if str(r["priority"]) == args[5])
+                match = next(
+                    r
+                    for r in self.rules
+                    if str(r["priority"]) == args[5] and r.get("protocol") == args[7]
+                )
                 self.rules.remove(match)
             return 0, "", ""
         if args[:4] == (net.IP, "-4", "rule", "add"):
             self.rules.append(
-                {"priority": int(args[5]), "src": "all", "iif": args[7], "table": args[9]}
+                {
+                    "priority": int(args[5]),
+                    "src": "all",
+                    "iif": args[7],
+                    "table": args[9],
+                    "protocol": args[11],
+                }
             )
             return 0, "", ""
         return 0, "", ""
 
+    def route_get(self):
+        if self.path is not None:
+            return {"dst": net.PROBE, "dev": self.path[0], "gateway": self.path[1]}
+        if RULE in self.rules and ROUTE in (self.routes or []):
+            return {"dst": net.PROBE, "dev": "uplink0", "gateway": "172.16.3.1", "table": TABLE}
+        return {"dst": net.PROBE, "dev": "eth0", "gateway": "192.0.2.254", "table": "254"}
 
-class DeletingHost(Host):
-    """A host whose rule deletes work."""
 
-
-def conf(tmp_path, all_value="2", uplink_value="0"):
-    for name, value in (("all", all_value), ("uplink0", uplink_value)):
-        if value is not None:
-            (tmp_path / name).mkdir(parents=True, exist_ok=True)
-            (tmp_path / name / "rp_filter").write_text(value + "\n")
-    return tmp_path
+def changes(host):
+    """The calls that change the host, leaving out reads."""
+    return [call for call in host.calls if "-j" not in call]
 
 
 @pytest.fixture
@@ -99,12 +130,10 @@ def network():
 def test_parse_reads_the_uplink_and_its_gateway(network):
     assert network.uplink == "uplink0"
     assert network.uplink_gateway == ipaddress.IPv4Address("172.16.3.1")
-    plain = {k: v for k, v in VALUES.items() if "UPLINK" not in k}
-    assert net.parse(plain).uplink is None and net.parse(plain).uplink_gateway is None
-    blank = plain | {"ENGSYS_VM_UPLINK": " ", "ENGSYS_VM_UPLINK_GATEWAY": ""}
+    assert net.parse(PLAIN).uplink is None and net.parse(PLAIN).uplink_gateway is None
+    blank = PLAIN | {"ENGSYS_VM_UPLINK": " ", "ENGSYS_VM_UPLINK_GATEWAY": ""}
     assert net.parse(blank).uplink is None
-    longest = net.parse(VALUES | {"ENGSYS_VM_UPLINK": "a" * 15})
-    assert longest.uplink == "a" * 15
+    assert net.parse(VALUES | {"ENGSYS_VM_UPLINK": "a" * 15}).uplink == "a" * 15
     assert net.parse(VALUES | {"ENGSYS_VM_UPLINK": "eth0.3"}).uplink == "eth0.3"
     assert net.parse(VALUES | {"ENGSYS_VM_UPLINK_GATEWAY": "198.51.100.1"}).uplink_gateway
 
@@ -145,9 +174,10 @@ def test_rules_keep_the_uplink_for_guest_traffic_only(network):
         "}",
     ]
     start = lines.index("chain output {")
-    assert lines[start : start + 4] == [
+    assert lines[start : start + 5] == [
         "chain output {",
         "type filter hook output priority -10; policy accept;",
+        'oifname "uplink0" meta l4proto icmp ct state related accept',
         'oifname "uplink0" drop',
         "}",
     ]
@@ -168,235 +198,291 @@ def test_rules_keep_the_uplink_for_guest_traffic_only(network):
 
 
 def test_rules_without_an_uplink_add_nothing_for_it():
-    plain = net.parse({k: v for k, v in VALUES.items() if "UPLINK" not in k})
-    text = net.rules(plain)
+    text = net.rules(net.parse(PLAIN))
     assert "uplink0" not in text and "chain output" not in text
 
 
-def test_uplink_rules_keep_only_the_uplink_priority_and_drop_src_all():
-    host = Host(rules=[{"priority": 0, "src": "all", "table": "local"}, RULE])
+def test_uplink_rules_keep_only_ours_and_drop_src_all():
+    local = {"priority": 0, "src": "all", "table": "255"}
+    host = Host(rules=[local, FOREIGN_RULE, RULE])
     assert net.uplink_rules(host) == [net.expected_rule()]
     odd = dict(RULE, src="10.0.0.0/8")
     assert net.uplink_rules(Host(rules=[odd])) == [odd]
-    host.fail[(net.IP, "-j", "-4", "rule")] = (1, "denied")
+    host.fail[(net.IP, "-N", "-j", "-4", "rule")] = (1, "denied")
     with pytest.raises(net.NetworkError, match="routing rules could not be read"):
         net.uplink_rules(host)
 
 
 def test_uplink_routes_read_an_unused_table_as_empty_and_report_other_errors():
     assert net.uplink_routes(Host()) == []
-    assert net.uplink_routes(Host(routes=[ROUTE])) == [
-        {"dst": "default", "gateway": "172.16.3.1", "dev": "uplink0"}
-    ]
+    assert net.uplink_routes(Host(routes=[ROUTE, FOREIGN_ROUTE])) == [ROUTE, FOREIGN_ROUTE]
+    assert net.own_routes(Host(routes=[ROUTE, FOREIGN_ROUTE])) == [ROUTE]
     host = Host()
-    host.fail[(net.IP, "-j", "-4", "route")] = (1, "Permission denied")
+    host.fail[(net.IP, "-N", "-j", "-4", "route")] = (1, "Permission denied")
     with pytest.raises(net.NetworkError, match="routing table could not be read"):
         net.uplink_routes(host)
 
 
-def test_uplink_problems_pass_a_matching_uplink(tmp_path, network):
-    assert net.uplink_problems(network, Host([RULE], [ROUTE]), conf(tmp_path)) == []
-    plain = net.parse({k: v for k, v in VALUES.items() if "UPLINK" not in k})
-    assert net.uplink_problems(plain, Host(), tmp_path / "unread") == []
+def test_uplink_problems_pass_a_matching_uplink(network):
+    host = Host([FOREIGN_RULE, RULE], [ROUTE])
+    assert net.uplink_problems(network, host) == []
+    probe = next(call for call in host.calls if "get" in call)
+    assert probe == (
+        net.IP, "-N", "-j", "-4", "route", "get", net.PROBE, "from", "10.231.0.2",
+        "iif", net.BRIDGE,
+    )  # fmt: skip
+    assert net.uplink_problems(net.parse(PLAIN), Host()) == []
 
 
-def test_uplink_problems_report_leftovers_without_an_uplink(tmp_path):
-    plain = net.parse({k: v for k, v in VALUES.items() if "UPLINK" not in k})
+def test_uplink_problems_without_an_uplink_report_only_our_leftovers():
+    plain = net.parse(PLAIN)
     message = ["Uplink routing remains, but ENGSYS_VM_UPLINK is not set."]
-    assert net.uplink_problems(plain, Host(rules=[RULE]), tmp_path) == message
-    assert net.uplink_problems(plain, Host(routes=[ROUTE]), tmp_path) == message
+    assert net.uplink_problems(plain, Host(rules=[RULE])) == message
+    assert net.uplink_problems(plain, Host(routes=[ROUTE])) == message
+    foreign = Host([FOREIGN_RULE], [FOREIGN_ROUTE])
+    assert net.uplink_problems(plain, foreign) == []
 
 
 @pytest.mark.parametrize(
     ("host", "problem"),
     [
-        (Host([RULE], [ROUTE], link=False), "The uplink uplink0 is missing, down, or has no"),
-        (Host([RULE], [ROUTE], up=False), "The uplink uplink0 is missing, down, or has no"),
-        (Host([RULE], [ROUTE], address=False), "The uplink uplink0 is missing, down, or has no"),
+        (Host([RULE], [ROUTE], link=False), "uplink0 is missing, down, without carrier"),
+        (Host([RULE], [ROUTE], carrier=False), "uplink0 is missing, down, without carrier"),
+        (Host([RULE], [ROUTE], address=False), "uplink0 is missing, down, without carrier"),
+        (Host([RULE], [ROUTE], master="br9"), "uplink0 must not be a port of a bridge"),
         (Host([], [ROUTE]), "routing rule that sends guest traffic to the uplink is wrong"),
-        (Host([RULE, RULE], [ROUTE]), "routing rule that sends guest traffic to the uplink"),
+        (Host([RULE, RULE], [ROUTE]), "routing rule that sends guest traffic"),
         (Host([dict(RULE, iif="eth9")], [ROUTE]), "routing rule that sends guest traffic"),
         (Host([dict(RULE, table="99")], [ROUTE]), "routing rule that sends guest traffic"),
         (Host([RULE], None), "routing table does not hold exactly its default route"),
         (Host([RULE], [dict(ROUTE, gateway="172.16.3.9")]), "does not hold exactly its"),
         (Host([RULE], [dict(ROUTE, dev="eth9")]), "does not hold exactly its default route"),
-        (Host([RULE], [ROUTE, dict(ROUTE, dst="10.9.0.0/16")]), "does not hold exactly its"),
+        (Host([RULE], [dict(ROUTE, tos="0x10")]), "does not hold exactly its default route"),
+        (Host([RULE], [ROUTE, FOREIGN_ROUTE]), "does not hold exactly its default route"),
     ],
 )
-def test_uplink_problems_report_each_drift(tmp_path, network, host, problem):
-    problems = net.uplink_problems(network, host, conf(tmp_path))
+def test_uplink_problems_report_each_drift(network, host, problem):
+    problems = net.uplink_problems(network, host)
     assert len(problems) == 1 and problem in problems[0]
 
 
 @pytest.mark.parametrize(
-    ("all_value", "uplink_value", "strict"),
-    [
-        ("0", "0", False),
-        ("2", "0", False),
-        ("0", "2", False),
-        ("2", "1", False),
-        ("1", "0", True),
-        ("0", "1", True),
-        ("1", "1", True),
-        (None, "0", True),
-        ("0", None, True),
-        ("x", "0", True),
-    ],
+    "path", [("eth0", "192.0.2.254"), ("uplink0", "172.16.3.9"), ("other0", "172.16.3.1")]
 )
-def test_reverse_path_filter_uses_the_higher_value(tmp_path, all_value, uplink_value, strict):
-    assert net.strict_reverse_path("uplink0", conf(tmp_path, all_value, uplink_value)) is strict
-
-
-def test_a_strict_reverse_path_filter_is_reported(tmp_path, network):
-    problems = net.uplink_problems(network, Host([RULE], [ROUTE]), conf(tmp_path, "1", "0"))
-    assert problems == ["The reverse path filter on uplink0 is strict."]
-
-
-def test_route_uplink_adds_the_route_then_the_rule_on_a_fresh_host(tmp_path, network):
-    host = DeletingHost()
-    net.route_uplink(network, host, conf(tmp_path))
-    changes = [call for call in host.calls if "-j" not in call]
-    assert changes == [
-        (
-            net.IP,
-            "-4",
-            "route",
-            "add",
-            "default",
-            "via",
-            "172.16.3.1",
-            "dev",
-            "uplink0",
-            "table",
-            TABLE,
-        ),
-        (
-            net.IP,
-            "-4",
-            "rule",
-            "add",
-            "priority",
-            str(net.UPLINK_PRIORITY),
-            "iif",
-            net.BRIDGE,
-            "table",
-            TABLE,
-        ),
+def test_uplink_problems_report_guest_traffic_that_another_rule_sends_elsewhere(network, path):
+    host = Host([RULE], [ROUTE])
+    host.path = path
+    assert net.uplink_problems(network, host) == [
+        "Guest traffic would not leave by the uplink's gateway."
     ]
-    assert net.uplink_problems(network, host, conf(tmp_path)) == []
+    host.path = None
+    host.fail[(net.IP, "-N", "-j", "-4", "route", "get")] = (2, "Network unreachable")
+    assert net.uplink_problems(network, host) == [
+        "Guest traffic would not leave by the uplink's gateway."
+    ]
 
 
-def test_route_uplink_changes_nothing_when_routing_matches(tmp_path, network):
-    host = DeletingHost([RULE], [ROUTE])
-    net.route_uplink(network, host, conf(tmp_path))
-    assert [call for call in host.calls if "-j" not in call] == []
+def test_the_guest_path_is_probed_only_when_routing_looks_right(network):
+    host = Host([], [ROUTE])
+    net.uplink_problems(network, host)
+    assert not any("get" in call for call in host.calls)
 
 
-def test_route_uplink_replaces_a_wrong_route_and_a_wrong_rule(tmp_path, network):
-    other = {"priority": 0, "src": "all", "table": "local"}
-    host = DeletingHost([other, dict(RULE, iif="eth9"), RULE], [dict(ROUTE, gateway="172.16.3.9")])
-    net.route_uplink(network, host, conf(tmp_path))
-    changes = [call for call in host.calls if "-j" not in call]
-    assert changes[0] == (net.IP, "-4", "route", "flush", "table", TABLE)
+def test_route_uplink_adds_the_route_then_the_rule_on_a_fresh_host(network):
+    host = Host()
+    net.route_uplink(network, host)
+    assert changes(host) == [
+        (net.IP, "-4", "route", "add", "default", "via", "172.16.3.1", "dev", "uplink0",
+         "table", TABLE, "proto", OURS),
+        (net.IP, "-4", "rule", "add", "priority", str(net.UPLINK_PRIORITY), "iif", net.BRIDGE,
+         "table", TABLE, "protocol", OURS),
+    ]  # fmt: skip
+    assert net.uplink_problems(network, host) == []
+
+
+def test_route_uplink_changes_nothing_when_routing_matches(network):
+    host = Host([RULE], [ROUTE])
+    net.route_uplink(network, host)
+    assert changes(host) == []
+
+
+def test_route_uplink_replaces_our_wrong_route_and_rule_and_keeps_others(network):
+    host = Host([FOREIGN_RULE, dict(RULE, iif="eth9"), RULE], [dict(ROUTE, gateway="172.16.3.9")])
+    net.route_uplink(network, host)
+    made = changes(host)
+    assert made[0] == (net.IP, "-4", "route", "flush", "table", TABLE, "proto", OURS)
     delete = (net.IP, "-4", "rule", "delete", "priority", str(net.UPLINK_PRIORITY))
-    assert changes.count(delete) == 2
-    assert changes[-1][:4] == (net.IP, "-4", "rule", "add")
-    assert host.rules[0] == other
-    assert net.uplink_problems(network, host, conf(tmp_path)) == []
+    assert made.count(delete + ("protocol", OURS)) == 2
+    assert made[-1][:4] == (net.IP, "-4", "rule", "add")
+    assert host.rules[0] == FOREIGN_RULE
+    assert net.uplink_problems(network, host) == []
 
 
-def test_route_uplink_refuses_a_broken_uplink_before_changing_anything(tmp_path, network):
-    host = DeletingHost(link=False)
+def test_route_uplink_refuses_a_broken_uplink_before_changing_anything(network):
+    host = Host(link=False)
     with pytest.raises(net.NetworkError, match="uplink0 is missing, down"):
-        net.route_uplink(network, host, conf(tmp_path))
-    host = DeletingHost()
-    with pytest.raises(net.NetworkError, match="reverse path filter on uplink0 is strict"):
-        net.route_uplink(network, host, conf(tmp_path, "1", "1"))
-    assert [call for call in host.calls if "-j" not in call] == []
+        net.route_uplink(network, host)
+    host = Host(master="engsys-vmbr")
+    with pytest.raises(net.NetworkError, match="must not be a port of a bridge"):
+        net.route_uplink(network, host)
+    assert changes(host) == []
 
 
-def test_route_uplink_removes_leftovers_when_the_uplink_is_unset(tmp_path):
-    plain = net.parse({k: v for k, v in VALUES.items() if "UPLINK" not in k})
-    host = DeletingHost([RULE], [ROUTE])
-    net.route_uplink(plain, host, tmp_path)
-    assert host.rules == [] and host.routes == []
-    clean = DeletingHost()
-    net.route_uplink(plain, clean, tmp_path)
-    assert [call for call in clean.calls if "-j" not in call] == []
+def test_route_uplink_removes_only_our_leftovers_when_the_uplink_is_unset():
+    plain = net.parse(PLAIN)
+    host = Host([FOREIGN_RULE, RULE], [ROUTE, FOREIGN_ROUTE])
+    net.route_uplink(plain, host)
+    assert host.rules == [FOREIGN_RULE] and host.routes == [FOREIGN_ROUTE]
+    for clean in (Host(), Host([FOREIGN_RULE], [FOREIGN_ROUTE])):
+        net.route_uplink(plain, clean)
+        assert changes(clean) == []
 
 
-def test_clear_rules_stops_when_a_rule_does_not_go_away():
-    host = Host([RULE])
-    host.stuck = True
-    with pytest.raises(net.NetworkError, match="did not go away"):
-        net.clear_rules(host)
-    deletes = [call for call in host.calls if call[2:4] == ("rule", "delete")]
-    assert len(deletes) == 17
-    many = DeletingHost([RULE] * 16)
+def test_clear_rules_removes_sixteen_and_stops_when_a_rule_does_not_go_away():
+    many = Host([RULE] * 16)
     net.clear_rules(many)
     assert many.rules == []
+    stuck = Host([RULE])
+    stuck.stuck = True
+    with pytest.raises(net.NetworkError, match="did not go away"):
+        net.clear_rules(stuck)
+    assert len([call for call in stuck.calls if call[2:4] == ("rule", "delete")]) == 16
+    seventeen = Host([RULE] * 17)
+    with pytest.raises(net.NetworkError, match="did not go away"):
+        net.clear_rules(seventeen)
+    assert len(seventeen.rules) == 1
 
 
 def test_load_routes_the_uplink_after_the_tables(tmp_path, network):
-    host = DeletingHost()
-    fake = conf(tmp_path / "conf")
-    replies_ok = host
+    host = Host()
 
     def run(args):
-        result = replies_ok(args)
-        if args[:2] == (net.NFT, "-j"):
+        if tuple(args[:2]) == (net.NFT, "-j"):
             return subprocess.CompletedProcess(args, 0, json.dumps({"nftables": []}), "")
-        return result
+        return host(args)
 
     state = tmp_path / "state"
-    net.load(network, run, tmp_path / "fwd", state, None, fake)
+    net.load(network, run, tmp_path / "fwd", state)
     calls = host.calls
     tables = calls.index((net.NFT, "--file", str(state / "network.nft.new")))
     route = next(i for i, call in enumerate(calls) if call[2:4] == ("route", "add"))
     rule = next(i for i, call in enumerate(calls) if call[2:4] == ("rule", "add"))
     assert tables < route < rule
-    assert net.uplink_problems(network, host, fake) == []
+    assert net.uplink_problems(network, host) == []
 
 
 def test_check_reports_uplink_drift_and_unreadable_routing(tmp_path, network):
-    fake = conf(tmp_path / "conf")
     forwarding = tmp_path / "fwd"
     forwarding.write_text("1\n")
     state = tmp_path / "state"
-    host = DeletingHost([], [ROUTE])
-    problems = net.check(network, host, forwarding, state, fake)
+    host = Host([], [ROUTE])
+    problems = net.check(network, host, forwarding, state)
     assert "The routing rule that sends guest traffic to the uplink is wrong." in problems
-    host.fail[(net.IP, "-j", "-4", "rule")] = (1, "denied")
-    problems = net.check(network, host, forwarding, state, fake)
+    host.fail[(net.IP, "-N", "-j", "-4", "rule")] = (1, "denied")
+    problems = net.check(network, host, forwarding, state)
     assert "The routing rules could not be read." in problems
 
 
-def test_unload_removes_the_uplink_routing(tmp_path):
-    host = DeletingHost([RULE], [ROUTE])
+def test_unload_removes_only_our_uplink_routing(tmp_path):
+    for host in (Host([FOREIGN_RULE, RULE], [ROUTE, FOREIGN_ROUTE]), Host([FOREIGN_RULE])):
 
-    def run(args):
-        if args[:3] == (net.IP, "link", "show"):
-            return subprocess.CompletedProcess(args, 1, "", "does not exist")
-        if args[:2] == (net.IPTABLES, "-w"):
-            return subprocess.CompletedProcess(args, 1, "", "")
-        return host(args)
+        def run(args, host=host):
+            if tuple(args[:3]) == (net.IP, "link", "show"):
+                return subprocess.CompletedProcess(args, 1, "", "does not exist")
+            if tuple(args[:2]) == (net.IPTABLES, "-w"):
+                return subprocess.CompletedProcess(args, 1, "", "")
+            return host(args)
 
-    net.unload(run, tmp_path)
-    assert host.rules == [] and host.routes == []
-    empty = DeletingHost()
-
-    def quiet(args):
-        if args[:3] == (net.IP, "link", "show"):
-            return subprocess.CompletedProcess(args, 1, "", "does not exist")
-        if args[:2] == (net.IPTABLES, "-w"):
-            return subprocess.CompletedProcess(args, 1, "", "")
-        return empty(args)
-
-    net.unload(quiet, tmp_path)
-    assert not any(call[2:4] == ("route", "flush") for call in empty.calls)
+        net.unload(run, tmp_path)
+        assert host.rules == [FOREIGN_RULE]
+        assert host.routes in (None, [FOREIGN_ROUTE])
+    assert not any(call[2:4] == ("route", "flush") for call in host.calls)
 
 
 def test_the_uplink_settings_are_known_and_need_a_restart():
-    assert {"ENGSYS_VM_UPLINK", "ENGSYS_VM_UPLINK_GATEWAY"} <= set(vm_controller.LAUNCHER_KEYS)
-    assert {"ENGSYS_VM_UPLINK", "ENGSYS_VM_UPLINK_GATEWAY"} <= set(install_vm.RESTART_KEYS)
-    assert install_vm.KEYS.fullmatch("ENGSYS_VM_UPLINK_GATEWAY")
+    keys = {"ENGSYS_VM_UPLINK", "ENGSYS_VM_UPLINK_GATEWAY"}
+    assert keys <= set(vm_controller.LAUNCHER_KEYS)
+    assert keys <= set(install_vm.RESTART_KEYS)
+    assert all(install_vm.KEYS.fullmatch(key) for key in keys)
+
+
+def test_the_installer_refuses_a_broken_uplink_before_any_change(monkeypatch):
+    monkeypatch.setattr(vm_controller, "parse", lambda chosen: SimpleNamespace(image="image"))
+    monkeypatch.setattr(vm_controller, "check_host", lambda *args: None)
+    monkeypatch.setattr(vm_controller, "meminfo", lambda key: 0)
+    monkeypatch.setattr(install_vm, "filesystem_size", lambda image: 0)
+    monkeypatch.setattr(net, "routes_overlap", lambda network, run: [])
+    seen = []
+
+    def problems(uplink, run):
+        seen.append(uplink)
+        return ["The uplink uplink0 is missing, down, without carrier, or has no IPv4 address."]
+
+    monkeypatch.setattr(net, "interface_problems", problems)
+    with pytest.raises(install_vm.InstallError, match="uplink0 is missing"):
+        install_vm.check_host(VALUES)
+    assert seen == ["uplink0"]
+    install_vm.check_host(PLAIN)
+    assert seen == ["uplink0"]
+    monkeypatch.setattr(net, "interface_problems", lambda uplink, run: [])
+    install_vm.check_host(VALUES)
+
+
+# A run on a real kernel, in a throwaway network namespace, where the platform allows one.
+REAL = """
+import json, subprocess, sys, tempfile
+from pathlib import Path
+from install import vm_network as net
+
+def sh(*args):
+    subprocess.run(args, check=True, capture_output=True, text=True)
+
+sh("ip", "link", "add", "uplink0", "type", "dummy")
+sh("ip", "address", "add", "192.0.2.12/24", "dev", "uplink0")
+sh("ip", "link", "set", "uplink0", "up")
+sh("ip", "rule", "add", "priority", "4774", "fwmark", "9", "table", "4774")
+values = {"ENGSYS_VM_SUBNET": "10.123.0.0/24", "ENGSYS_VM_DNS_RESOLVERS": "192.0.2.1",
+          "ENGSYS_VM_UPLINK": "uplink0", "ENGSYS_VM_UPLINK_GATEWAY": "192.0.2.1"}
+network = net.parse(values)
+state = Path(tempfile.mkdtemp())
+forwarding = Path("/proc/sys/net/ipv4/ip_forward")
+net.load(network, net.execute, forwarding, state)
+result = {"loaded": net.check(network, net.execute, forwarding, state),
+          "path": list(net.guest_path(network, net.execute))}
+sh("ip", "rule", "delete", "priority", "4774", "protocol", "77")
+result["lost"] = net.check(network, net.execute, forwarding, state)
+net.load(network, net.execute, forwarding, state)
+net.unload(net.execute, state)
+result["left"] = subprocess.run(["ip", "rule"], capture_output=True, text=True).stdout
+print(json.dumps(result))
+"""
+
+
+def namespace_available():
+    if not sys.platform.startswith("linux") or not shutil.which("unshare"):
+        return False
+    if not all(shutil.which(tool, path="/usr/sbin:/usr/bin:/sbin:/bin") for tool in ("ip", "nft")):
+        return False
+    probe = subprocess.run(["unshare", "-rn", "true"], capture_output=True, check=False)
+    return probe.returncode == 0
+
+
+@pytest.mark.skipif(not namespace_available(), reason="needs unprivileged network namespaces")
+def test_load_check_and_unload_on_a_real_kernel():
+    root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ, PYTHONPATH=str(root), PATH="/usr/sbin:/usr/bin:/sbin:/bin")
+    done = subprocess.run(
+        ["unshare", "-rn", sys.executable, "-c", REAL],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout)
+    assert result["loaded"] == []
+    assert result["path"] == ["uplink0", "192.0.2.1"]
+    assert "The routing rule that sends guest traffic to the uplink is wrong." in result["lost"]
+    assert "fwmark 0x9 lookup 4774" in result["left"]
+    assert "engsys-vmbr" not in result["left"]
