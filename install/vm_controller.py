@@ -404,15 +404,31 @@ class GitHub:
         installation = self.send("GET", f"/orgs/{organization}/installation", app)
         # Ask only for what the controller uses: job status in the enrolled repositories
         # and the organization's self-hosted runners.
-        granted = self.send(
-            "POST",
-            f"/app/installations/{int(installation['id'])}/access_tokens",
-            app,
-            {
-                "repositories": self.settings.repositories_of(self.organization),
-                "permissions": {"actions": "read", "organization_self_hosted_runners": "write"},
-            },
-        )
+        repositories = self.settings.repositories_of(self.organization)
+        try:
+            granted = self.send(
+                "POST",
+                f"/app/installations/{int(installation['id'])}/access_tokens",
+                app,
+                {
+                    "repositories": repositories,
+                    "permissions": {
+                        "actions": "read",
+                        "organization_self_hosted_runners": "write",
+                    },
+                },
+            )
+        except ApiError as error:
+            if error.status != 422:
+                raise
+            # GitHub refuses the whole token when the installation cannot reach one of the
+            # named repositories, so name them and where to grant access.
+            raise ApiError(
+                f"{error} The App's installation on {self.organization} must have access to "
+                f"every repository listed for it in ENGSYS_VM_REPOSITORIES: "
+                f"{', '.join(repositories)}.",
+                error.status,
+            ) from error
         self.token = str(granted["token"])
         self.expires = parse_time(str(granted["expires_at"]))
         return self.token

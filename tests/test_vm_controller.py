@@ -312,6 +312,29 @@ def test_jwt_is_signed_by_the_app_key(settings):
     assert signed == [(settings.app_key, f"{header}.{body}".encode())]
 
 
+def test_a_refused_token_names_the_repositories_the_app_must_reach(settings):
+    url = "https://api.github.com/app/installations/77/access_tokens"
+    github, _, _, _ = client(settings, {("POST", url): http_error(422)})
+    with pytest.raises(vm.ApiError) as raised:
+        github.authorize()
+    names = ", ".join(settings.repositories_of(ORG))
+    assert str(raised.value) == (
+        f"GitHub returned 422 for POST /app/installations/77/access_tokens. The App's "
+        f"installation on {ORG} must have access to every repository listed for it in "
+        f"ENGSYS_VM_REPOSITORIES: {names}."
+    )
+    assert raised.value.status == 422
+
+
+def test_other_token_errors_pass_through_unchanged(settings):
+    url = "https://api.github.com/app/installations/77/access_tokens"
+    github, _, _, _ = client(settings, {("POST", url): http_error(403)})
+    with pytest.raises(vm.ApiError) as raised:
+        github.authorize()
+    assert str(raised.value) == "GitHub returned 403 for POST /app/installations/77/access_tokens."
+    assert raised.value.status == 403
+
+
 def test_requests_use_an_installation_token_until_it_nears_expiry(settings):
     url = "https://api.github.com/orgs/example-org/actions/runners/5"
     github, opener, signed, clock = client(settings, {("GET", url): {"busy": True}})
