@@ -28,6 +28,10 @@ MAX_SLOTS = 16
 NFT = "/usr/sbin/nft"
 IP = "/usr/sbin/ip"
 IPTABLES = "/usr/sbin/iptables"
+SYSTEMCTL = "/usr/bin/systemctl"
+SYSTEMD_ANALYZE = "/usr/bin/systemd-analyze"
+# systemd-networkd removes routing rules and routes it did not make unless both are off.
+NETWORKD_KEEP = ("ManageForeignRoutingPolicyRules", "ManageForeignRoutes")
 RUN = Path("/run/engsys-vm")
 # The host firewall includes this file, so reloading it restores the VM tables.
 PERSIST = Path("/etc/engsys/vm/network.nft")
@@ -413,12 +417,51 @@ def uplink_conflicts(network: Network, run: Runner) -> list[str]:
     if network.uplink is None:
         return []
     problems = interface_problems(network.uplink, network.uplink_gateway, run)
+    problems += default_route_problems(network.uplink, run)
+    problems += networkd_problems(run)
     if foreign_table_rules(run):
         problems.append(
             f"Another routing rule uses table {UPLINK_TABLE}, which the uplink's route would"
             " capture."
         )
     return problems
+
+
+def default_route_problems(uplink: str, run: Runner) -> list[str]:
+    """The uplink must not carry the host's own default route: the inet table drops the
+    host's traffic on it, so the host would lose its network."""
+    for family in ("-4", "-6"):
+        result = run((IP, "-j", family, "route", "show", "default"))
+        if result.returncode:
+            return ["The host's default routes could not be read."]
+        if any(route.get("dev") == uplink for route in json.loads(result.stdout or "[]")):
+            return [f"The uplink {uplink} carries a default route of the host itself."]
+    return []
+
+
+def networkd_problems(run: Runner) -> list[str]:
+    """When systemd-networkd runs, it must keep routing it did not make, or a restart of it
+    removes the uplink's rule and route."""
+    if run((SYSTEMCTL, "is-active", "--quiet", "systemd-networkd.service")).returncode:
+        return []
+    shown = run((SYSTEMD_ANALYZE, "cat-config", "systemd/networkd.conf"))
+    if shown.returncode:
+        return ["The systemd-networkd settings could not be read."]
+    values: dict[str, str] = {}
+    section = ""
+    for line in shown.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+        elif section == "Network" and "=" in line and not line.startswith(("#", ";")):
+            key, _, value = line.partition("=")
+            values[key.strip()] = value.strip()
+    if any(values.get(key, "").lower() not in ("no", "false", "0", "off") for key in NETWORKD_KEEP):
+        return [
+            "systemd-networkd would remove the uplink's routing: set"
+            f" {'=no and '.join(NETWORKD_KEEP)}=no in a networkd.conf.d file."
+        ]
+    return []
 
 
 def interface_problems(
@@ -645,8 +688,11 @@ def load_unlocked(
     copy = None if persist is None else persist.with_name(persist.name + ".new")
     if copy is not None:
         copy.write_text(rules(network), encoding="ascii")
-    # Validate the rules before changing anything on the host.
+    # Validate the rules and the uplink before changing anything on the host.
     require(run, NFT, "--check", "--file", str(pending))
+    conflicts = uplink_conflicts(network, run)
+    if conflicts:
+        raise NetworkError(" ".join(conflicts))
     if not link_exists(run, BRIDGE):
         require(run, IP, "link", "add", "name", BRIDGE, "type", "bridge")
     # Replace the addresses only when they differ, so a reload with the same subnet keeps

@@ -54,6 +54,10 @@ class Host:
         self.links = [link_info] if link else None
         # The path the kernel picks for guest traffic; None means it follows the rules.
         self.path = None
+        # The text `systemd-analyze cat-config` prints; None means networkd is not running.
+        self.networkd = None
+        # The host's own default routes, by family.
+        self.defaults = {"-4": [{"dst": "default", "gateway": "192.0.2.254", "dev": "eth0"}]}
         self.calls = []
         self.fail = {}
         self.stuck = False
@@ -68,6 +72,13 @@ class Host:
         return subprocess.CompletedProcess(args, code, out, err)
 
     def answer(self, args):
+        if args[:4] == (net.IP, "-j", "-4", "route") or args[:4] == (net.IP, "-j", "-6", "route"):
+            if args[4:] == ("show", "default"):
+                return 0, json.dumps(self.defaults.get(args[2], [])), ""
+        if args[:2] == (net.SYSTEMCTL, "is-active"):
+            return (3 if self.networkd is None else 0), "", ""
+        if args[:2] == (net.SYSTEMD_ANALYZE, "cat-config"):
+            return 0, self.networkd or "", ""
         if args == (net.IP, "-N", "-j", "-4", "rule", "show"):
             return 0, json.dumps(self.rules), ""
         if args == (net.IP, "-N", "-j", "-4", "route", "show", "table", TABLE):
@@ -123,7 +134,8 @@ class Host:
 
 def changes(host):
     """The calls that change the host, leaving out reads."""
-    return [call for call in host.calls if "-j" not in call]
+    reads = (net.SYSTEMCTL, net.SYSTEMD_ANALYZE)
+    return [call for call in host.calls if "-j" not in call and call[0] not in reads]
 
 
 @pytest.fixture
@@ -508,3 +520,60 @@ def test_uplink_problems_report_another_rule_on_the_uplink_table(network):
     assert problems == [
         f"Another routing rule uses table {TABLE}, which the uplink's route would capture."
     ]
+
+
+KEEP = "# /etc/systemd/networkd.conf\n[Network]\n#ManageForeignRoutes=yes\n"
+KEEP += "# /etc/systemd/networkd.conf.d/keep.conf\n[Network]\n"
+KEEP += "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes = no\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "ok"),
+    [
+        (KEEP, True),
+        (KEEP.replace("= no", "= false"), True),
+        ("[Network]\nManageForeignRoutingPolicyRules=no\n", False),
+        ("[Network]\nManageForeignRoutes=no\n", False),
+        (KEEP + "[Network]\nManageForeignRoutes=yes\n", False),
+        ("[DHCPv4]\nManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n", False),
+        ("", False),
+    ],
+)
+def test_networkd_must_keep_routing_it_did_not_make(network, text, ok):
+    host = Host()
+    host.networkd = text
+    problems = net.uplink_conflicts(network, host)
+    assert (problems == []) is ok
+    if not ok:
+        assert problems == [
+            "systemd-networkd would remove the uplink's routing: set"
+            " ManageForeignRoutingPolicyRules=no and ManageForeignRoutes=no in a"
+            " networkd.conf.d file."
+        ]
+    host.fail[(net.SYSTEMD_ANALYZE,)] = (1, "not found")
+    assert net.uplink_conflicts(network, host) == [
+        "The systemd-networkd settings could not be read."
+    ]
+
+
+@pytest.mark.parametrize("family", ["-4", "-6"])
+def test_an_uplink_that_carries_the_host_default_route_is_refused(network, family):
+    host = Host()
+    host.defaults = {family: [{"dst": "default", "dev": "uplink0"}]}
+    expected = ["The uplink uplink0 carries a default route of the host itself."]
+    assert net.uplink_conflicts(network, host) == expected
+    with pytest.raises(net.NetworkError, match="default route of the host itself"):
+        net.route_uplink(network, host)
+    host = Host()
+    host.fail[(net.IP, "-j", family, "route", "show", "default")] = (1, "denied")
+    assert net.uplink_conflicts(network, host) == ["The host's default routes could not be read."]
+
+
+def test_load_refuses_a_conflicting_uplink_before_changing_the_host(tmp_path, network):
+    host = Host()
+    host.defaults = {"-4": [{"dst": "default", "dev": "uplink0"}]}
+    with pytest.raises(net.NetworkError, match="default route of the host itself"):
+        net.load(network, host, tmp_path / "fwd", tmp_path / "state")
+    assert not any(call[:2] == (net.NFT, "--file") for call in host.calls)
+    assert not any(call[1:3] in (("link", "add"), ("address", "add")) for call in host.calls)
+    assert not (tmp_path / "fwd").exists()
