@@ -63,6 +63,7 @@ These host settings apply when `ENGSYS_VM_ENABLED=true`, which is off by default
 | `ENGSYS_VM_BUILD_CLOUD_IMAGE_URL`, `ENGSYS_VM_BUILD_CLOUD_IMAGE_SHA256` | none | HTTPS URL of the Ubuntu cloud image the image builder starts from, and its SHA-256 digest from the release's checksum file. Only the builder reads `ENGSYS_VM_BUILD_` settings. |
 | `ENGSYS_VM_BUILD_PACKAGES` | none | Extra Ubuntu packages, separated by spaces or commas, that the builder adds to the base image, such as the toolchains adopting workflows need. |
 | `ENGSYS_VM_SUBNET`, `ENGSYS_VM_DNS_RESOLVERS` | none | Private IPv4 subnet, /16 to /27, for the isolated bridge, and one to three IPv4 resolvers outside it that guests may query. |
+| `ENGSYS_VM_UPLINK`, `ENGSYS_VM_UPLINK_GATEWAY` | none | Optional host interface on an isolated network that guest traffic leaves by, and the IPv4 gateway on that network. Set both or neither. When unset, guest traffic leaves by the host's main routes. Both take effect on a restart. See [VM runners, Uplink](vm-runners.md#uplink). |
 | `ENGSYS_VM_POLL_SEC`, `ENGSYS_VM_IDLE_MIN`, `ENGSYS_VM_MAX_LIFETIME_MIN` | `15`, `10`, `360` | Demand polling interval, how long a guest waits for a job, and the hard lifetime cap from boot. Set VM jobs' `timeout-minutes` below the cap minus the idle time. |
 | `ENGSYS_PRESSURE_POOLS` | `vm` | Pools under the governor. Add `host` only when host admission adopts it. |
 | `ENGSYS_PRESSURE_SAMPLE_SEC` | `5` | Signal sampling interval. |

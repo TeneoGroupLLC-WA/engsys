@@ -47,6 +47,36 @@ Each VM connects through its own tap device, `engsys-vmt<N>`, to the bridge `eng
 
 Guests reach GitHub, package registries, and container registries through this path. They cannot reach host services, the management network, or the persistent runners.
 
+### Uplink
+
+By default, guest traffic leaves by the host's main routes, so the host's inet table is the only thing that keeps guests off the host's networks. An operator can add a second wall: an uplink, which is a host interface on a separate isolated network with its own internet gateway, such as a VLAN for untrusted devices. Set `ENGSYS_VM_UPLINK` to the interface name and `ENGSYS_VM_UPLINK_GATEWAY` to that network's IPv4 gateway. Guests keep their addresses, the bridge, and every rule above. Only the way out changes, so the image and the seed disk stay the same.
+
+`vm_network.py load` adds a routing rule at priority 4774 that sends every packet that arrives from `engsys-vmbr` to routing table 4774, whose only route is the default route through the gateway on the uplink. engsys tags its rule and route with routing protocol number 77. It treats as its own only a rule that carries that tag and matches `engsys-vmbr`, and only a default route in table 4774 that carries the tag, so another service's rules and routes stay as they are. `load` refuses an uplink while another service's rule looks up table 4774, because the uplink's default route would capture that rule's traffic. The host masquerades guest traffic to its own address on the uplink. The inet table adds these rules:
+
+- Guest traffic that would leave by any interface other than the uplink is dropped. If the routing rule goes missing, guests lose the internet, because the main table's default route uses another interface. Only traffic to destinations that the main table itself routes through the uplink, such as a resolver on the uplink's subnet, still leaves, and it leaves by the uplink. The check reports the missing rule, and the controller stops VMs.
+- Nothing else crosses the uplink. The table drops traffic from the uplink to the host, to containers, and through the host, and drops anything the host itself would send out the uplink, except ICMP errors about connections that a guest started, such as Fragmentation Needed. The host sends such an error by its own routing, so it leaves by the uplink only when the host routes the peer that way, for example a peer on the uplink's own subnet. Replies to guest connections still reach the guests.
+
+The operator sets up the uplink interface itself, outside engsys. It can be a separate network interface or a VLAN subinterface, so tagging happens in the hypervisor or in the host's network configuration. The isolated network must provide:
+
+- an IPv4 gateway with internet access, and isolation from other networks at its router;
+- a DNS resolver that guests may use, listed in `ENGSYS_VM_DNS_RESOLVERS`.
+
+The host must:
+
+- give the uplink a static IPv4 address on that network, and no default route;
+- keep its own traffic off the uplink: no router advertisements and no DNS servers from that interface. The inet table drops the host's own traffic on the uplink, so `load` refuses an uplink that carries a default route of the host, IPv4 or IPv6. This stops an operator from naming the host's main interface by mistake and cutting the host off;
+- when it runs systemd-networkd, keep routing that networkd did not make. By default networkd removes such rules and routes when it restarts, for example during `netplan apply` or a package update. Then guests lose the internet and the controller stops VMs until `load` runs again. Add a file in `/etc/systemd/networkd.conf.d/` with these lines. `load` and the installer refuse the uplink until both are set:
+
+  ```ini
+  [Network]
+  ManageForeignRoutingPolicyRules=no
+  ManageForeignRoutes=no
+  ```
+
+Strict reverse path filtering on the uplink works. For a reply to a guest, the kernel checks the source against the routing rule for traffic from the bridge, which selects the uplink's table.
+
+The check compares the uplink with the settings: the interface exists, is up, has carrier and an IPv4 address, and is not a port of a bridge, which would carry guest frames past the inet table; the gateway is on one of the uplink's subnets, and the kernel reaches it directly on the uplink; the uplink carries no default route of the host, in any routing table or on any path of a multipath route; systemd-networkd, if it runs or is starting, keeps routing it did not make, and an unreadable networkd state counts as a problem; no other service's rule looks up table 4774; the routing rule and the table's default route match, and the table holds no other route; the kernel's own route lookup for a guest's packet to the internet picks the uplink and its gateway, so an earlier rule from another service cannot take guest traffic elsewhere without notice. The lookup uses one guest address and one public destination, so a rule that selects only other slots or other destinations can still go unnoticed. `load` runs these interface, gateway, default route, networkd and table checks before it changes anything, and the installer runs them before it drains the pool, so a broken uplink stops the install while the old pool still runs. Without an uplink, the check reports routing that an earlier uplink left behind, and `load` removes it. On drift, the controller stops VMs as it does for the tables. A host whose own firewall blocks the uplink, such as a rule in `DOCKER-USER` that drops traffic from it, must let replies to the bridge through, because that firewall runs alongside the inet table.
+
 ## Pressure governor
 
 The governor decides how many units of work each named pool may run. Only the `vm` pool is enabled now, through `ENGSYS_PRESSURE_POOLS=vm`. Host runner jobs keep their own memory limits and the static `ENGSYS_RUNNER_SLOTS` queue. Because the signals cover the whole host, VMs yield to pressure from any source, including host jobs.
@@ -121,6 +151,7 @@ All limits, thresholds, windows, and hold times come from [deployment configurat
 - `LOW_AVAILABLE_MIB` is at most total memory minus `ENGSYS_VM_MAX` × `ENGSYS_VM_MEMORY_MIB`;
 - `ENGSYS_VM_MAX` × `ENGSYS_VM_MEMORY_MIB` + `ENGSYS_VM_HOST_RESERVE_MIB` fits within the host's total memory;
 - `ENGSYS_VM_SUBNET` does not overlap a host route or a private range;
+- `ENGSYS_VM_UPLINK` and `ENGSYS_VM_UPLINK_GATEWAY` are set together, the uplink is an interface name outside the VM bridge, and the gateway is a unicast IPv4 address outside `ENGSYS_VM_SUBNET`;
 - the 16 slot UIDs from `ENGSYS_VM_UID_BASE` belong to the accounts `engsys-vm-slot<N>`, and no other account belongs to `ENGSYS_VM_GROUP`, as a primary or supplementary group;
 - `/dev/kvm` gives `ENGSYS_VM_GROUP` read and write access and others none;
 - `ENGSYS_VM_IMAGE` is an absolute path outside home directories.
