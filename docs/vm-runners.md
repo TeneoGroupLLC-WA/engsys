@@ -1,6 +1,6 @@
 # Single-use VM runners
 
-Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public repositories are the main case: their Linux jobs run here, and private repositories keep using persistent host listeners, which have less overhead. Jobs that need kernel interfaces the host sandbox blocks, such as listing network interfaces over netlink, also run here. VM runners register only to an organization, so a repository outside an organization runs those jobs on GitHub-hosted runners. The job's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
+Run jobs that fall outside the trusted host boundary in a separate virtual machine for each job. Public repositories are the main case: their Linux jobs that execute the repository's code run here, on every event. Their data checks, which only read files with trusted tools from the default branch, stay on a host listener whose group allows only the reviewed workflows. Private repositories keep using persistent host listeners, which have less overhead. Jobs that need kernel interfaces the host sandbox blocks, such as listing network interfaces over netlink, also run here. VM runners register only to an organization, so a repository outside an organization runs those jobs on GitHub-hosted runners. The job's code, its workflow, and any root or container access stay inside a guest kernel. The guest is destroyed when the job ends. Treat the VM pool as untrusted: jobs that hold deployment or release credentials do not run in it. [Architecture decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)
 
 The host must expose hardware virtualization, `/dev/kvm`, to the host operating system. When the host is itself a guest, its hypervisor must allow nested virtualization. Some hypervisors require static memory for that. Size the host's memory for its normal workload plus the configured VM pool.
 
@@ -96,7 +96,7 @@ A VM's not-yet-used memory is its configured size minus the resident memory of i
 
 ### Publishing limits
 
-The governor runs as `engsys-pressure.service`. After each sample it writes every pool's limit and the Unix time to `/run/engsys-pressure/limits.json`, for example `{"generated": 1767000000, "limits": {"vm": 1}}`. The admission code for each pool reads that file and applies its own running count. Admission fails closed: it starts nothing when the file is missing, unreadable, or older than three sample intervals. The governor counts running work itself, so it can tell when a pool has drained. For `vm`, it counts the active `engsys-vm-slot-*` units. If it cannot count a pool's work, it treats that like a signal error and lowers the pool to its floor.
+The governor runs as `engsys-pressure.service`. After each sample it writes every pool's limit and the Unix time to `/run/engsys-pressure/limits.json`, for example `{"generated": 1767000000, "limits": {"vm": 1}}`. The admission code for each pool reads that file and applies its own running count. Admission fails closed: it starts nothing when the file is missing, unreadable, or older than three sample intervals. The governor counts running work itself, so it can tell when a pool has drained. For `vm`, it counts the active `engsys-vm-slot<N>.service` units. If it cannot count a pool's work, it treats that like a signal error and lowers the pool to its floor.
 
 The hold timers use a monotonic clock, so a change to the system time does not move the ladder. A root-only state file under `/var/lib/engsys-pressure` keeps each pool's limit, hold multiplier, and step counters. The governor writes it with `fsync` when it changes. An escalated multiplier stays in force for a full repeat window after a restart. The times of the last steps are not saved. After a restart, the first step down waits only for `DOWN_HOLD_SEC`, which backs off sooner rather than later, and a step down does not count as following a step up from before the restart. If the state file is unusable, the governor logs the problem and starts every pool at its floor. It rejects unknown `ENGSYS_PRESSURE_*` keys, so a misspelled setting cannot fall back to its default unnoticed. [Install the governor](operations.md#install-the-pressure-governor)
 
@@ -133,7 +133,9 @@ The controller refuses settings whose VMs at full memory, plus the host reserve,
 
 | Job | Runner |
 | --- | --- |
-| Linux jobs, on any event | VM pool label |
+| Linux jobs that execute the repository's code, on any event | VM pool label |
+| Data checks that only read files with trusted tools from the default branch | Host pool label, in a group that allows only the reviewed workflows |
+| Every job of a pull request from a fork | GitHub-hosted runners |
 | Windows and macOS jobs | GitHub-hosted runners |
 
 A public repository can keep its default-branch Linux jobs on a persistent host listener when the VM overhead matters more than a separate kernel. That listener needs the [organization group restrictions](installation.md#enroll-a-public-repository-through-an-organization-group). Its jobs cannot use root, a container engine, or netlink, so those jobs still go to the VM pool. On that listener, run parallel mutation shards under [private loopback](installation.md#enable-private-loopback-for-tests).
