@@ -1,0 +1,96 @@
+# Throwaway: shows that a VM guest reaches the internet but no private address.
+# Never merge.
+name: Uplink probe
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  route:
+    name: Choose runners (probe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      code-runner: ${{ steps.route.outputs.code-runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - id: route
+        env:
+          ENGSYS_ALLOWED_EVENTS: pull_request
+          ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          ENGSYS_OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          ENGSYS_RUNNER_LABEL: ${{ vars.ENGSYS_RUNNER_LABEL }}
+          ENGSYS_GITHUB_RUNNER_GROUP: ${{ vars.ENGSYS_GITHUB_RUNNER_GROUP }}
+          ENGSYS_VM_LABEL: ${{ vars.ENGSYS_VM_LABEL }}
+          ENGSYS_VM_RUNNER_GROUP: ${{ vars.ENGSYS_VM_RUNNER_GROUP }}
+          ENGSYS_HOSTED_LABEL: ${{ vars.ENGSYS_HOSTED_LABEL }}
+          ENGSYS_FALLBACK: ${{ vars.ENGSYS_FALLBACK }}
+          ENGSYS_FALLBACK_FORCE: ${{ vars.ENGSYS_FALLBACK_FORCE }}
+          ENGSYS_MUTATION_SHARDS_PER_JOB: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_JOB }}
+          ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB: ${{ vars.ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB }}
+          ENGSYS_MUTATION_MAX_JOBS: ${{ vars.ENGSYS_MUTATION_MAX_JOBS }}
+          ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD: ${{ vars.ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD }}
+        run: python3 -I trusted/ci/route.py >> "$GITHUB_OUTPUT"
+
+  probe:
+    name: Uplink probe
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.code-runner) }}
+    timeout-minutes: 10
+    steps:
+      - name: Try public and private destinations
+        run: |
+          python3 -I - <<'PYTHON'
+          import socket, struct
+
+          def gateway():
+              for line in open("/proc/net/route").read().splitlines()[1:]:
+                  fields = line.split()
+                  if fields[1] == "00000000":
+                      return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+
+          def resolvers():
+              return [line.split()[1] for line in open("/etc/resolv.conf")
+                      if line.startswith("nameserver")]
+
+          def reach(host, port):
+              try:
+                  socket.create_connection((host, port), timeout=5).close()
+                  return "CONNECTED"
+              except OSError as error:
+                  return f"blocked ({error.__class__.__name__}: {error})"
+
+          print("hostname:", socket.gethostname())
+          print("default gateway:", gateway())
+          print("resolvers:", resolvers())
+          checks = [("github.com", 443, True)]
+          private = [gateway(), *resolvers(), "10.0.0.1", "172.16.0.1",
+                     "192.168.0.1", "192.168.1.1"]
+          for host in dict.fromkeys(filter(None, private)):
+              for port in (22, 80, 443):
+                  checks.append((host, port, False))
+          bad = []
+          for host, port, allowed in checks:
+              result = reach(host, port)
+              print(f"{host}:{port} -> {result}")
+              if (result == "CONNECTED") != allowed:
+                  bad.append(f"{host}:{port}")
+          if bad:
+              raise SystemExit(f"Unexpected results: {bad}")
+          print("Public HTTPS works; no private address was reachable.")
+          PYTHON
