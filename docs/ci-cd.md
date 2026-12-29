@@ -74,7 +74,7 @@ This is safe because a pull request's code executes only on single-use runners, 
 
 | Runner | Lifetime | Use |
 | --- | --- | --- |
-| GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, every job of a pull request from a fork, and a public repository's jobs during a [fallback](#fallback). |
+| GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, every job of a pull request from a fork, and every job during a [fallback](#fallback), in a public, private, or internal repository. |
 | VM pool | One job, then destroyed | Every job of a public repository that executes repository code, on every event except a fork's pull request, and any job that needs root, a container engine, or netlink, which the host sandbox blocks. |
 | Host pool | Persistent | A public repository's data checks, which read files with trusted tools, and a private repository's jobs that need no root-like privileges. |
 
@@ -103,7 +103,7 @@ A guard job runs first, on a GitHub-hosted runner, and picks the runner for each
 | Case | Runner |
 | --- | --- |
 | The job needs Windows or macOS | GitHub-hosted |
-| A public repository while a fallback is active | GitHub-hosted |
+| Any repository, public, private, or internal, while a fallback is active | GitHub-hosted |
 | A pull request from a fork, on any pull request event ([decision 7](architecture.md#decision-7--run-outsiders-pull-requests-on-github-hosted-runners)) | GitHub-hosted |
 | A repository outside an organization | GitHub-hosted |
 | The job needs root, a container engine, or netlink | VM pool |
@@ -200,14 +200,16 @@ Each mutation job runs its shards in parallel, each in its own workspace. An alw
 
 ## Fallback
 
-Public repositories fall back to GitHub-hosted runners when the self-hosted runners are down. Self-hosted runners are faster, and GitHub-hosted runners keep work moving meanwhile. Private repositories have no fallback: their jobs wait.
+Repositories fall back to GitHub-hosted runners when the self-hosted runners are down, whatever their visibility: public, private, and internal repositories wait on the same pools, so they fall back the same way. Self-hosted runners are faster, and GitHub-hosted runners keep work moving meanwhile. A public repository's GitHub-hosted jobs cost nothing. A private or internal repository's fallback uses the account's included GitHub-hosted minutes, and minutes beyond them are billed. [GitHub Actions billing](https://docs.github.com/en/actions/concepts/billing-and-usage)
 
 1. A monitor runs on the monitoring host, the machine that already scrapes the pools' metrics, on hardware separate from the runners. It reads the metrics that the [operations guide](operations.md) defines and the GitHub API, and decides that a pool is down by the conditions below.
-2. When a pool is down, the monitor sets the Actions variable `ENGSYS_FALLBACK` to `true` in each public enrolled repository. The guard then routes every new run of that repository to GitHub-hosted runners. Job and check names stay the same, so required checks need no change.
+2. When a pool is down, the monitor sets the Actions variable `ENGSYS_FALLBACK` to `true` in each covered repository, public, private, or internal. The guard then routes every new run of that repository to GitHub-hosted runners. Job and check names stay the same, so required checks need no change.
 3. The monitor then restarts waiting runs as described in [Restarting waiting runs](#restarting-waiting-runs).
 4. While the fallback is active, the monitor runs a canary job on each pool at a configured interval. A pool is healthy again when its canary has passed and no down condition has held for `RECOVER_SEC` (default 900). The monitor then deletes `ENGSYS_FALLBACK`. Running jobs finish where they are.
 
 An operator forces a fallback, for example for planned maintenance, by setting `ENGSYS_FALLBACK_FORCE` to `true`. The monitor never sets or deletes it.
+
+A fallback needs `ENGSYS_HOSTED_LABEL`. When either fallback variable is `true` and the label is missing, the guard fails the run with an error that names the label, rather than send its jobs to the pool that is down.
 
 ### When a pool is down
 
@@ -237,7 +239,7 @@ Restarting is a recovery step, so it follows a fixed procedure:
 
 ### The monitor
 
-engsys builds the monitor as a shared platform component, with its own installer, tests, and gates. One monitor serves every public repository that the pools serve.
+engsys builds the monitor as a shared platform component, with its own installer, tests, and gates. One monitor serves every repository that the pools serve, public, private, or internal.
 
 **Its App** has these permissions and no others:
 
@@ -248,11 +250,11 @@ engsys builds the monitor as a shared platform component, with its own installer
 | Repository: Metadata | Read | Required by GitHub |
 | Organization: Self-hosted runners | Read | See whether each pool's runners are online |
 
-It is installed on the organizations whose repositories fall back, for the selected public repositories only. Its key stays on the monitoring host, readable only by the monitor's account. GitHub grants variable access per repository, not per variable, so the guard validates every label, group, and mutation value it reads, and the monitor logs every change it makes.
+It is installed on the organizations whose repositories fall back, for the selected repositories only, of any visibility. Its key stays on the monitoring host, readable only by the monitor's account. GitHub grants variable access per repository, not per variable, so the guard validates every label, group, and mutation value it reads, and the monitor logs every change it makes.
 
 **Its configuration** lives on the monitoring host:
 
-- the repositories it covers: every public repository its App is installed on, or a list of `organization/name` entries that narrows them;
+- the repositories it covers: every repository its App is installed on, public, private, or internal, or a list of `organization/name` entries that narrows them;
 - for each repository, the check workflows it may restart, by file name. A repository with none listed still falls back, but its waiting runs are not restarted;
 - the canary repository and workflow for each pool;
 - the pools' metrics endpoints and the thresholds above.
@@ -271,15 +273,14 @@ An operator can set or clear `ENGSYS_FALLBACK_FORCE` in every covered repository
 
 **Each repository provides:**
 
-1. Public visibility. The monitor ignores private repositories.
-2. The App installed on it.
-3. A guard that reads `ENGSYS_FALLBACK` and `ENGSYS_FALLBACK_FORCE` and routes to GitHub-hosted runners when either is `true`, with `ENGSYS_HOSTED_LABEL` and `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` set.
-4. Jobs that pass on GitHub-hosted runners, as described below.
-5. A list of its check workflows that the monitor may restart. Release, deployment, and promotion workflows are never on it.
+1. The App installed on it. Its visibility may be public, private, or internal.
+2. A guard that reads `ENGSYS_FALLBACK` and `ENGSYS_FALLBACK_FORCE` and routes to GitHub-hosted runners when either is `true`, with `ENGSYS_HOSTED_LABEL` and `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` set. A private or internal repository needs `ENGSYS_HOSTED_LABEL` too, or the guard fails its runs during a fallback.
+3. Jobs that pass on GitHub-hosted runners, as described below.
+4. A list of its check workflows that the monitor may restart. Release, deployment, and promotion workflows are never on it.
 
-The canary workflow lives in one repository the operator chooses. It runs on `workflow_dispatch` only, executes nothing from any pull request, and reports success when a runner of the pool takes it.
+The canary workflow lives in one repository the operator chooses, public, private, or internal. It runs on `workflow_dispatch` only, executes nothing from any pull request, and reports success when a runner of the pool takes it. It takes the host pool from the guard's `data-runner` output and the VM pool from its `privileged-runner` output, which name those pools in a repository of any visibility.
 
-Every job of a public repository must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
+Every job of a covered repository must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
 
 ## Promotion and deployment
 

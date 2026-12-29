@@ -212,6 +212,7 @@ def test_pull_request_on_the_default_branch_ref_is_not_reviewed() -> None:
     assert route.route(values)["code-runner"] == VM
 
 
+@pytest.mark.parametrize("visibility", ["public", "private", "internal"])
 @pytest.mark.parametrize("name", ["ENGSYS_FALLBACK", "ENGSYS_FALLBACK_FORCE"])
 @pytest.mark.parametrize(
     "values",
@@ -224,10 +225,10 @@ def test_pull_request_on_the_default_branch_ref_is_not_reviewed() -> None:
         ),
     ],
 )
-def test_public_fallback_routes_everything_to_github_hosted(
-    name: str, values: dict[str, str]
+def test_fallback_routes_everything_to_github_hosted(
+    visibility: str, name: str, values: dict[str, str]
 ) -> None:
-    outputs = route.route({**values, name: "true"})
+    outputs = route.route({**values, "ENGSYS_REPOSITORY_VISIBILITY": visibility, name: "true"})
     assert outputs["data-runner"] == HOSTED
     if values["GITHUB_EVENT_NAME"] != "pull_request_target":
         assert outputs["code-runner"] == HOSTED
@@ -236,12 +237,16 @@ def test_public_fallback_routes_everything_to_github_hosted(
 
 
 @pytest.mark.parametrize("visibility", ["private", "internal"])
-def test_private_repositories_have_no_fallback(visibility: str) -> None:
-    values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_FALLBACK="true")
-    outputs = route.route(values)
-    assert outputs["code-runner"] == HOST
-    assert outputs["shards-per-job"] == "4"
-    assert route.route(reviewed(ENGSYS_REPOSITORY_VISIBILITY=visibility))["code-runner"] == HOST
+@pytest.mark.parametrize("name", ["ENGSYS_FALLBACK", "ENGSYS_FALLBACK_FORCE"])
+@pytest.mark.parametrize("label", [None, ""])
+def test_a_private_fallback_needs_the_hosted_label(
+    visibility: str, name: str, label: str | None
+) -> None:
+    # Without the label the run would wait for the down pool; it fails instead.
+    values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_HOSTED_LABEL=label)
+    assert route.route(values)["code-runner"] == HOST
+    message = failure({**values, name: "true"})
+    assert message == "ENGSYS_HOSTED_LABEL must name a pinned x86-64 Ubuntu image."
 
 
 def test_user_owned_repositories_use_github_hosted() -> None:
