@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -32,6 +33,13 @@ RUN = Path("/run/engsys-vm")
 PERSIST = Path("/etc/engsys/vm/network.nft")
 HOST_INCLUDE = 'include "/etc/engsys/vm/*.nft"'
 FORWARDING = Path("/proc/sys/net/ipv4/ip_forward")
+CONF = Path("/proc/sys/net/ipv4/conf")
+# With an uplink, a rule at this priority sends everything that arrives from the bridge to
+# this routing table, whose only route is the default route through the uplink's gateway.
+UPLINK_TABLE = 4774
+UPLINK_PRIORITY = 4774
+# A Linux interface name: at most 15 characters, none of them quotes or spaces.
+INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}")
 # Keep equal to the host runner policy's set; a test compares them.
 NON_PUBLIC_V4 = (
     "0.0.0.0/8",
@@ -79,6 +87,10 @@ class Network:
     subnet: ipaddress.IPv4Network
     resolvers: tuple[ipaddress.IPv4Address, ...]
     private: tuple[ipaddress.IPv4Network, ...]
+    # The host interface on an isolated network that guest traffic leaves by, and its
+    # gateway. None means guests leave by the host's main routes.
+    uplink: str | None = None
+    uplink_gateway: ipaddress.IPv4Address | None = None
 
     @property
     def gateway(self) -> ipaddress.IPv4Address:
@@ -126,7 +138,42 @@ def parse(values: dict[str, str]) -> Network:
     v4 = tuple(item for item in private if isinstance(item, ipaddress.IPv4Network))
     if any(subnet.overlaps(item) for item in v4):
         raise ValueError("ENGSYS_VM_SUBNET overlaps ENGSYS_PRIVATE_NETWORKS.")
-    return Network(subnet, resolvers, v4)
+    uplink, gateway = parse_uplink(values, subnet)
+    return Network(subnet, resolvers, v4, uplink, gateway)
+
+
+def parse_uplink(
+    values: dict[str, str], subnet: ipaddress.IPv4Network
+) -> tuple[str | None, ipaddress.IPv4Address | None]:
+    """Read the optional uplink and its gateway, which must be set together."""
+    name = values.get("ENGSYS_VM_UPLINK", "").strip()
+    text = values.get("ENGSYS_VM_UPLINK_GATEWAY", "").strip()
+    if not name and not text:
+        return None, None
+    if not name or not text:
+        raise ValueError(
+            "Set ENGSYS_VM_UPLINK and ENGSYS_VM_UPLINK_GATEWAY together, or neither."
+        )
+    if not INTERFACE.fullmatch(name) or name == BRIDGE or name.startswith("engsys-vmt"):
+        raise ValueError(
+            "Set ENGSYS_VM_UPLINK to the name of a host interface outside the VM bridge."
+        )
+    try:
+        gateway = ipaddress.IPv4Address(text)
+    except ValueError as error:
+        raise ValueError(f"Set ENGSYS_VM_UPLINK_GATEWAY to an IPv4 address: {error}") from error
+    if (
+        gateway in subnet
+        or gateway.is_unspecified
+        or gateway.is_loopback
+        or gateway.is_link_local
+        or gateway.is_multicast
+        or gateway == ipaddress.IPv4Address("255.255.255.255")
+    ):
+        raise ValueError(
+            "Set ENGSYS_VM_UPLINK_GATEWAY to a unicast address outside ENGSYS_VM_SUBNET."
+        )
+    return name, gateway
 
 
 def rules(network: Network) -> str:
@@ -136,6 +183,7 @@ def rules(network: Network) -> str:
     )
     resolvers = ", ".join(str(item) for item in network.resolvers)
     bridge = f'"{BRIDGE}"'
+    uplink = f'"{network.uplink}"' if network.uplink else None
     lines = [
         f"destroy table inet {TABLE}",
         f"destroy table bridge {TABLE}",
@@ -147,15 +195,32 @@ def rules(network: Network) -> str:
         "    chain input {",
         "        type filter hook input priority -10; policy accept;",
         f"        iifname {bridge} drop",
+        # The uplink carries guest traffic only: nothing on it may reach the host.
+        *([f"        iifname {uplink} drop"] if uplink else []),
         "    }",
+        *(
+            [
+                "    chain output {",
+                "        type filter hook output priority -10; policy accept;",
+                f"        oifname {uplink} drop",
+                "    }",
+            ]
+            if uplink
+            else []
+        ),
         "    chain forward {",
         "        type filter hook forward priority -10; policy accept;",
         f"        oifname {bridge} iifname != {bridge} ct state established,related accept",
         f"        oifname {bridge} drop",
         f"        iifname {bridge} jump guest",
+        # Nothing else crosses the uplink: not to containers, and not through the host.
+        *([f"        iifname {uplink} drop", f"        oifname {uplink} drop"] if uplink else []),
         "    }",
         "    chain guest {",
         "        meta nfproto != ipv4 drop",
+        # Fail closed: if the routing rule is lost, guests lose the internet instead of
+        # leaving by the host's main routes.
+        *([f"        oifname != {uplink} drop"] if uplink else []),
         f"        ip daddr {{ {resolvers} }} udp dport 53 accept",
         f"        ip daddr {{ {resolvers} }} tcp dport 53 accept",
         "        fib daddr type { local, broadcast, multicast } drop",
@@ -230,6 +295,121 @@ def routes_overlap(network: Network, run: Runner) -> list[str]:
     return found
 
 
+def uplink_rules(run: Runner) -> list[dict[str, object]]:
+    """The routing rules at the uplink's priority."""
+    result = run((IP, "-j", "-4", "rule", "show"))
+    if result.returncode:
+        raise NetworkError("The routing rules could not be read.")
+    found = []
+    for rule in json.loads(result.stdout or "[]"):
+        if rule.get("priority") == UPLINK_PRIORITY:
+            # `ip` reports a rule without a source selector as `src all`.
+            found.append({k: v for k, v in rule.items() if (k, v) != ("src", "all")})
+    return found
+
+
+def expected_rule() -> dict[str, object]:
+    return {"priority": UPLINK_PRIORITY, "iif": BRIDGE, "table": str(UPLINK_TABLE)}
+
+
+def uplink_routes(run: Runner) -> list[dict[str, object]]:
+    """The routes in the uplink's routing table, without the fields the kernel adds."""
+    result = run((IP, "-j", "-4", "route", "show", "table", str(UPLINK_TABLE)))
+    if result.returncode:
+        # An empty table that has never been used is not an error.
+        if "does not exist" in result.stderr:
+            return []
+        raise NetworkError("The uplink's routing table could not be read.")
+    return [
+        {key: route.get(key) for key in ("dst", "gateway", "dev")}
+        for route in json.loads(result.stdout or "[]")
+    ]
+
+
+def expected_routes(network: Network) -> list[dict[str, object]]:
+    return [{"dst": "default", "gateway": str(network.uplink_gateway), "dev": network.uplink}]
+
+
+def uplink_problems(network: Network, run: Runner, conf: Path) -> list[str]:
+    """Every way the uplink and its routing differ from the settings."""
+    rules_found = uplink_rules(run)
+    routes_found = uplink_routes(run)
+    if network.uplink is None:
+        if rules_found or routes_found:
+            return ["Uplink routing remains, but ENGSYS_VM_UPLINK is not set."]
+        return []
+    problems = interface_problems(network.uplink, run, conf)
+    if rules_found != [expected_rule()]:
+        problems.append("The routing rule that sends guest traffic to the uplink is wrong.")
+    if routes_found != expected_routes(network):
+        problems.append("The uplink's routing table does not hold exactly its default route.")
+    return problems
+
+
+def interface_problems(uplink: str, run: Runner, conf: Path) -> list[str]:
+    """What is wrong with the uplink interface itself: these are the operator's to fix."""
+    problems = []
+    shown = run((IP, "-j", "-4", "address", "show", "dev", uplink))
+    links = json.loads(shown.stdout or "[]") if not shown.returncode else []
+    if not any("UP" in link.get("flags", []) and link.get("addr_info") for link in links):
+        problems.append(f"The uplink {uplink} is missing, down, or has no IPv4 address.")
+    if strict_reverse_path(uplink, conf):
+        problems.append(f"The reverse path filter on {uplink} is strict.")
+    return problems
+
+
+def strict_reverse_path(uplink: str, conf: Path) -> bool:
+    """Whether the kernel would apply strict reverse path filtering on the uplink: it uses
+    the higher of the `all` value and the interface's own. An unreadable value counts as
+    strict."""
+    try:
+        values = [
+            int((conf / name / "rp_filter").read_text(encoding="ascii"))
+            for name in ("all", uplink)
+        ]
+    except (OSError, ValueError):
+        return True
+    return max(values) == 1
+
+
+def route_uplink(network: Network, run: Runner, conf: Path) -> None:
+    """Make the routing rule and table match the settings, removing them without an uplink.
+    Leaves both alone when they already match, so running guests keep their route."""
+    if network.uplink is not None:
+        problems = interface_problems(network.uplink, run, conf)
+        if problems:
+            raise NetworkError(" ".join(problems))
+        routes_found = uplink_routes(run)
+        if routes_found != expected_routes(network):
+            # Flushing a table that was never used fails, so flush only a table in use.
+            if routes_found:
+                require(run, IP, "-4", "route", "flush", "table", str(UPLINK_TABLE))
+            require(
+                run, IP, "-4", "route", "add", "default", "via", str(network.uplink_gateway),
+                "dev", network.uplink, "table", str(UPLINK_TABLE),
+            )
+        if uplink_rules(run) == [expected_rule()]:
+            return
+    clear_rules(run)
+    if network.uplink is None:
+        if uplink_routes(run):
+            require(run, IP, "-4", "route", "flush", "table", str(UPLINK_TABLE))
+        return
+    require(
+        run, IP, "-4", "rule", "add", "priority", str(UPLINK_PRIORITY), "iif", BRIDGE,
+        "table", str(UPLINK_TABLE),
+    )
+
+
+def clear_rules(run: Runner) -> None:
+    """Remove every rule at the uplink's priority, with a bound in case deletion fails."""
+    for _ in range(17):
+        if not uplink_rules(run):
+            return
+        require(run, IP, "-4", "rule", "delete", "priority", str(UPLINK_PRIORITY))
+    raise NetworkError("The routing rules for the uplink did not go away.")
+
+
 def docker_rules() -> tuple[tuple[str, ...], ...]:
     return (("-i", BRIDGE, "-j", "ACCEPT"), ("-o", BRIDGE, "-j", "ACCEPT"))
 
@@ -239,14 +419,20 @@ def docker_present(run: Runner) -> bool:
 
 
 def check(
-    network: Network, run: Runner = execute, forwarding: Path = FORWARDING, state: Path = RUN
+    network: Network,
+    run: Runner = execute,
+    forwarding: Path = FORWARDING,
+    state: Path = RUN,
+    conf: Path = CONF,
 ) -> list[str]:
     """Return every way the live VM network differs from what was loaded."""
     with locked(state, fcntl.LOCK_SH):
-        return check_unlocked(network, run, forwarding, state)
+        return check_unlocked(network, run, forwarding, state, conf)
 
 
-def check_unlocked(network: Network, run: Runner, forwarding: Path, state: Path) -> list[str]:
+def check_unlocked(
+    network: Network, run: Runner, forwarding: Path, state: Path, conf: Path = CONF
+) -> list[str]:
     problems = []
     try:
         expected = (state / "network.sha256").read_text(encoding="ascii").strip()
@@ -269,6 +455,10 @@ def check_unlocked(network: Network, run: Runner, forwarding: Path, state: Path)
         problems.append("IPv4 forwarding could not be read.")
     if bridge_addresses(run, up=True) != {(str(network.gateway), network.subnet.prefixlen)}:
         problems.append(f"The bridge {BRIDGE} is down or has the wrong addresses.")
+    try:
+        problems += uplink_problems(network, run, conf)
+    except (NetworkError, ValueError) as error:
+        problems.append(str(error))
     if docker_present(run):
         for rule in docker_rules():
             if run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:
@@ -322,6 +512,7 @@ def load(
     forwarding: Path = FORWARDING,
     state: Path = RUN,
     persist: Path | None = None,
+    conf: Path = CONF,
 ) -> None:
     """Create the bridge and load the tables. Safe to repeat.
 
@@ -329,11 +520,16 @@ def load(
     failed load leaves the previous pair, which still describes the live tables.
     """
     with locked(state):
-        load_unlocked(network, run, forwarding, state, persist)
+        load_unlocked(network, run, forwarding, state, persist, conf)
 
 
 def load_unlocked(
-    network: Network, run: Runner, forwarding: Path, state: Path, persist: Path | None
+    network: Network,
+    run: Runner,
+    forwarding: Path,
+    state: Path,
+    persist: Path | None,
+    conf: Path = CONF,
 ) -> None:
     overlapping = routes_overlap(network, run)
     if overlapping:
@@ -358,6 +554,9 @@ def load_unlocked(
         require(run, IP, "address", "add", gateway, "dev", BRIDGE)
     require(run, IP, "link", "set", "dev", BRIDGE, "up")
     require(run, NFT, "--file", str(pending))
+    # After the tables, so a new uplink's rules already drop guest traffic that would
+    # leave by another interface when the route appears.
+    route_uplink(network, run, conf)
     forwarding.write_text("1\n", encoding="ascii")
     if docker_present(run):
         for rule in docker_rules():
@@ -400,6 +599,9 @@ def unload_unlocked(run: Runner, state: Path, persist: Path | None) -> None:
         persist.unlink(missing_ok=True)
     for family in ("inet", "bridge"):
         require(run, NFT, "destroy", "table", family, TABLE)
+    clear_rules(run)
+    if uplink_routes(run):
+        require(run, IP, "-4", "route", "flush", "table", str(UPLINK_TABLE))
     if present:
         require(run, IP, "link", "delete", "dev", BRIDGE)
     if docker_present(run):

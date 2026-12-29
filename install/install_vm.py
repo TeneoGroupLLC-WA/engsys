@@ -68,6 +68,8 @@ RESTART_KEYS = (
     "ENGSYS_VM_MEMORY_OVERHEAD_MIB",
     "ENGSYS_VM_SUBNET",
     "ENGSYS_VM_UID_BASE",
+    "ENGSYS_VM_UPLINK",
+    "ENGSYS_VM_UPLINK_GATEWAY",
     "ENGSYS_VM_VCPUS",
 )
 MODULES = ("__init__.py", "vm_controller.py", "vm_launcher.py", "vm_network.py")
