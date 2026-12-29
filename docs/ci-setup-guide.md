@@ -4,6 +4,18 @@ This guide gives a recommended CI setup for a GitHub repository, with starter wo
 
 The starters are smaller than engsys's workflows. engsys does the same steps with tested Python scripts in `ci/`, and its workflows say where they are stricter.
 
+## Use this guide with an agent
+
+You can give this guide to a coding agent in another repository and ask it to set up the pipeline. The agent can write the files, open the pull requests, and check the results. Some steps change who can do what in GitHub or on a host, so a person must do them. Tell the agent to follow these rules:
+
+1. Read this guide, the [CI/CD guidance](ci-cd.md), and the repository's existing workflows before it changes anything.
+2. Ask the maintainer for each name it needs: the organization, the runner groups and labels, the Apps, the branches, and the maintainers. Never guess a name.
+3. Make every change to the repository through a pull request. Never push to `main` or `prod`.
+4. Give the maintainer each administrator step one at a time, with the exact page or command, and make sure that the step worked before it gives the next one. Administrator steps are the Apps, rulesets, Actions policies, runner groups, environments, and host settings.
+5. Never ask the maintainer to paste a private key, a token, or a secret into the conversation. The maintainer puts each secret in GitHub or on the host directly.
+6. Never give an App or a bot a bypass on a ruleset.
+7. When a check fails, read its log and fix the cause. Do not remove the check or lower a threshold to make it pass.
+
 ## What the pipeline does
 
 A change reaches production in two steps, and each step has its own checks:
@@ -65,7 +77,7 @@ The pipeline uses three kinds of runner:
 | Runner | What it is | What runs on it |
 | --- | --- | --- |
 | GitHub-hosted | GitHub's own runners. They are slower, and a private repository pays for their minutes. | Small jobs that hold a token or decide a merge, every report reader, and every job of an outsider's pull request. |
-| Host pool | Your self-hosted runners that stay up between jobs. | Jobs that only read files, for your own pull requests. |
+| Host pool | Your ordinary self-hosted runners, often called regular runners. Each one is a listener that stays up between jobs. | Jobs that only read files, for your own pull requests. In a private repository, also the jobs that run code. |
 | VM pool | Your self-hosted runners that start a fresh virtual machine for each job, and delete it after the job. | Jobs that run code, for your own pull requests and for `main`. |
 
 The pools make your own work faster. An outsider's pull request always uses GitHub's runners, for two reasons. First, anyone can open many pull requests, and on your pools they could take all of the capacity. Second, a job on the host pool can read the runner's own credentials, because the runner stays up between jobs. So only people with write access, and their bots, may use the host pool.
@@ -80,6 +92,61 @@ Some jobs always use GitHub's runners, even for your own work:
 
 If your pools stop working, set the variable `CI_FALLBACK` to any value, and every job uses GitHub's runners. Delete the variable to use the pools again. Run `Runner pool test` on a pool first, to make sure that it works.
 
+### Choose where each job runs
+
+The right pool depends on who can open a pull request and what the job does. The [routing rules](ci-cd.md#routing) give the full order. In short:
+
+| Repository | Jobs that only read files | Jobs that run code | Jobs that need root, a container engine, or netlink |
+| --- | --- | --- | --- |
+| Public, in an organization | Host pool | VM pool | VM pool |
+| Private or internal, in an organization | Host pool | VM pool, or the host pool under the conditions below | VM pool |
+| Under a personal account | GitHub-hosted | GitHub-hosted | GitHub-hosted |
+
+Every repository also runs these jobs on GitHub's runners: the control jobs (`Choose runners` and the gates), the report readers, the release check, Windows and macOS jobs, and every job of a pull request from a fork.
+
+The reasons:
+
+- In a public repository, anyone can open a pull request, so code from a pull request runs only where it cannot reach anything else. A VM is created for one job and deleted after it, so code that changes the machine cannot affect a later job.
+- A private or internal repository's code can run on the host pool, which starts faster than a VM, but only if all of these hold. Only trusted people can write to the repository. Workflows from forks are turned off. The host pool's runner group lets the repository's pull request workflows use it, because a restriction to the default branch's workflows refuses a pull request's own copy. The starter workflows send every code job to the VM pool, so this needs a change to `Choose runners`, as engsys's [routing](ci-cd.md#routing) does.
+- A host runner stays up between jobs, so keep it for jobs that are small and quick, such as lint and format checks. Long jobs that use a lot of CPU or memory, such as mutation tests, belong on the VM pool, where the pressure limits below can hold them back.
+- The VM pool registers its runners in an organization, so a repository under a personal account cannot use it. Such a repository runs on GitHub's runners. A private repository under a personal account can also use a [host listener of its own](installation.md#enroll-another-repository-under-the-same-personal-account), under the same conditions as above. A public one cannot, because a listener registered to one repository has no runner group to refuse a pull request's own copy of a workflow.
+- Never share one host runner account across organizations, and keep public and private repositories on separate listeners.
+
+## Size the pools
+
+Size each pool from measurements on the host that runs it. This guide assumes no size. Mutation tests are usually the largest jobs, so size the pools for them:
+
+1. Run the full mutation tests once on the host, outside CI, with as many shards as the VM has virtual CPUs. A shard is one process that tests a batch of mutants, so it keeps about one CPU busy. More shards than CPUs make no job faster, but each extra shard uses more memory.
+2. While it runs, record the peak memory of all its processes together. Use the proportional set size (`Pss` in `/proc/<pid>/smaps_rollup`), not the resident size. The shard processes are forked and share memory, so adding up their resident sizes counts the shared part more than once.
+3. Measure on the same kind of CPU as the host, for example x86-64. The memory use of the same code can differ on another kind of CPU.
+4. Set the VM memory to the measured peak plus room for the guest's own system and the runner, about 1 GB. A VM that runs out of memory kills a test process, and the job fails in a way that is hard to read.
+5. Set the shards per job to the VM's virtual CPUs, and set the most mutation jobs per run. More jobs finish a large run sooner, but they hold more VMs, so other jobs wait longer.
+6. Set the most VMs at once so that each VM's memory plus its overhead (`ENGSYS_VM_MEMORY_OVERHEAD_MIB`, for QEMU and the host kernel), times the number of VMs, plus the host's reserve, fits in the host's memory after its own services and runners. The VM controller refuses settings whose VMs and reserve do not fit in the host's total memory. On a reload, it keeps the last valid settings and reports the error.
+7. Set the most host jobs at once, across all the host's listeners. engsys sets it with `ENGSYS_RUNNER_SLOTS` (see [Limit concurrent jobs across the host](installation.md#limit-concurrent-jobs-across-the-host)). Host jobs that only read files are small, so this limit can be the same as the VM limit.
+8. Give each repository one host listener. A listener runs one job at a time, so the repository's file checks run one after another. They are small and usually finish before the VM jobs do. If a repository's file checks wait in the queue for long, add a second listener, as in [Give a repository more than one listener](installation.md#give-a-repository-more-than-one-listener). The host limit still caps the total across all listeners. Listeners do not scale on their own: the VM pool starts a runner for each waiting job, but a host listener is one runner that you register once.
+
+engsys's VM pool starts a VM only for a waiting job. It starts one only if the host's free memory covers the new VM, room for each running VM to grow to its full size, and the reserve. Otherwise the job waits in the queue. A [pressure governor](vm-runners.md#pressure-governor) also lowers the number of VMs when the host is short of memory, and running VMs finish their jobs. So a limit that is too high, but still valid, makes jobs wait, and it does not make the host run out of memory.
+
+Check the sizes again after a few weeks of real runs, from the queue times and the host's memory and CPU use.
+
+### The recommended capacity model
+
+These choices keep the setup simple and still protect the host:
+
+- One limit for host jobs and one for VMs. engsys does not share one budget between the two pools. Host jobs are small, and the VM pool has its own memory checks and pressure limits, so two separate limits are enough.
+- No limit per repository on the VM pool. All repositories share the VMs. The controller starts VMs for the oldest waiting jobs first, but GitHub decides which waiting job of an organization a new runner takes. A per-repository limit would need a separate VM runner group for each repository, because a VM's runner can take a job from any repository of its organization.
+- Let one run's mutation tests use every VM. Mutation tests are the jobs that use the most CPU and memory for the longest time, and two repositories seldom run them at the same time. So set the most mutation jobs per run to the number of VMs, and a large run finishes sooner. While it runs, other VM jobs wait for a free VM.
+- Shards per job equal to the VM's virtual CPUs, and VM memory from a measured run, as above.
+- Keep the safe start rule and the pressure limits. A VM starts only if the host's free memory covers every running VM at its full size, so the host does not run out of memory when all VMs are busy at once. The cost is that a job may wait while memory is short.
+- One host listener per repository, as above. Add a second only when that repository's file checks wait in the queue for long.
+
+How the two pools scale:
+
+| Pool | How it gets more runners | What limits it |
+| --- | --- | --- |
+| VM pool | The VM controller registers a single-use runner for each waiting job, starts a VM for it, and deletes both after the job. You never register VM runners by hand. | The most VMs at once, the memory check before each start, and the pressure limits. |
+| Host pool | It does not. Each listener is one runner that you register once, and it runs one job at a time. | The number of listeners, and the host's limit on jobs across all listeners. That limit only caps the total, and it never adds a runner. |
+
 ## Gates
 
 Each workflow ends with one gate job, and the rulesets require only the gates. A gate passes only if every job that it covers ran and passed. A ruleset could require each check instead, but that has a gap: GitHub counts a skipped job as a passed required check. A job is skipped when a job that it needs fails, when a newer push cancels the run, or when its condition is false. A pull request can also add a false condition to a job in its own copy of `Tests and quality`. The gate counts every skip as a failure, so a job that did not run cannot pass.
@@ -87,6 +154,27 @@ Each workflow ends with one gate job, and the rulesets require only the gates. A
 GitHub cannot make one gate for two workflows, because a job can wait only for jobs in its own workflow. The two workflows cannot be one, because they need different events. `PR file checks` uses `pull_request_target`, so GitHub runs the default branch's copy of the file, and a pull request cannot change it. `Tests and quality` uses `pull_request`, so GitHub runs the pull request's copy, because it tests the pull request's code. So each workflow has its own gate, and the `main` ruleset requires both.
 
 The `File checks gate` uses its own `needs` list, because a pull request cannot change that file. The `Tests and quality gate` reads its list of required jobs from the default branch's `ci/required-jobs.json`. If a pull request removes a job from its copy of the workflow, the gate fails, because the default branch's list still names that job. A job that the list does not name yet may pass too, so one pull request can add a job to the workflow, to its `needs`, and to the list.
+
+## Run the full mutation tests every week
+
+Mutation tests on every pull request can take long. A faster plan tests only what changed, and adds one full run each week:
+
+| Event | What the mutation tests cover |
+| --- | --- |
+| A pull request | The functions that the pull request changes. A change to the tests, the test configuration, or the lockfile widens it to all of the code, because such a change can lower the score of code that did not change. |
+| A push to `main` | The files that the push changes. |
+| The weekly schedule, or a manual run from `main` | All of the code. |
+
+The [mutation contract](mutation.md) defines each scope, including the other changes that widen a run. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
+
+The starter workflow tests all of the code on every run, so it needs no weekly run. To test only what changed, you need more than a new trigger. The plan, the score check, the gate, and the release check must accept a run that selects no mutants, which the starter's score check refuses. engsys's `ci/` scripts and its mutation commands do this, so start from them.
+
+To add the weekly run:
+
+1. Add a `schedule` trigger with a cron line, for example `- cron: "23 7 * * 1"` for each Monday at 07:23 UTC. GitHub runs a schedule only from the default branch.
+2. Add `workflow_dispatch`, so that a maintainer can start a full run by hand. Refuse a manual run from any branch except the default branch, because GitHub runs the copy of the workflow on the branch that the run starts from.
+3. Give each event its own concurrency group. The starter's group uses the commit for every event except a pull request, so a manual run on the same commit would replace a waiting scheduled or push run. engsys uses `format('{0}-{1}', github.event_name, github.ref)` for every event except a pull request. A group holds one waiting run, so a third push replaces a second push run that is still waiting. The replaced push gets no mutation run on its changed files, only its pull request's narrower run. If a push run was replaced, start a manual full run from `main`, and release only after it passes.
+4. Watch the run. GitHub can start a scheduled run late or skip it at busy times, and it turns off the schedules of a public repository after 60 days without activity. A failed scheduled run blocks nothing. GitHub notifies only the person who last changed the cron line, or who last turned the workflow back on, and only if that person's notification settings allow it. That person may be a bot. engsys's [monitor](ci-cd.md#the-monitor) warns when a workflow has no successful scheduled run within a set age. The monitor covers repositories in an organization, and its App must be installed on the repository with the permissions that the monitor section lists. Add the workflow to `ENGSYS_MONITOR_SCHEDULED`, for example `example-org/example-repo:tests-and-quality.yml`. Its default age, 14 days, warns after two missed weeks. Set `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC` lower to warn after one.
 
 ## Setup
 
@@ -108,7 +196,7 @@ Pin every action by its full commit SHA, as the starters do, and update the pins
 
 1. Make one runner group for the host pool and one for the VM pool, for example `example-host-group` and `example-vm-group`.
 2. Limit each group to the repositories that use it.
-3. Limit the host pool's group to the default branch's copy of each workflow that uses it, for example `example-org/example-repo/.github/workflows/pr-file-checks.yml@refs/heads/main`. A pull request's own copy of a workflow runs from another ref, so it cannot use the host pool.
+3. Limit the host pool's group to the default branch's copy of each workflow that uses it (for a private or internal repository whose code jobs use the host pool, see [Choose where each job runs](#choose-where-each-job-runs)), for example `example-org/example-repo/.github/workflows/pr-file-checks.yml@refs/heads/main`. A pull request's own copy of a workflow runs from another ref, so it cannot use the host pool.
 4. At Settings → Actions → General, choose Require approval for all external contributors. Then GitHub holds each run of a fork's pull request until a maintainer approves it. Before you approve a run, read the fork's changes to `.github/` and `ci/`. If a change names one of your pools, or changes what a job runs, do not approve the run.
 5. Set the repository variables. Each runner variable holds a JSON `runs-on` value:
 
@@ -158,6 +246,28 @@ Make a ruleset for `prod`:
 
 Give an administrator a bypass on each ruleset for emergencies. Do not give a bypass to any App or bot.
 
+## Move from an existing CI
+
+If the repository already has CI, move to this pipeline in two main pull requests, with one more for each new check that step 3 needs, so that the old checks protect `main` until the new ones are proven:
+
+1. In the first pull request, add the new workflows and the files in `ci/`, but leave out the `push` trigger of `Tests and quality`, so that the old CI alone still tests `main`. Keep every trigger of `release-check.yml`, including `workflow_run`. Its new gates cannot pass, because `PR file checks` runs the default branch's copy of its workflow, and the `Tests and quality` gate reads its list of jobs from the default branch, and neither exists there yet. Merge it under the old required checks.
+2. On the next pull request, make sure that both gates pass. Then add `File checks gate` and `Tests and quality gate` to the `main` ruleset, next to the old required checks.
+3. For each old required check, find the job in the new workflows that tests the same thing, and make sure that its gate requires that job: the `File checks gate` through its `needs`, and the `Tests and quality gate` through `ci/required-jobs.json`. If an old check has no match, add the job and require it in a pull request of its own, before the second pull request. A new file check runs only after its workflow is on `main`. Before step 6, make sure that each of these jobs ran and passed on a pull request.
+4. Open the second pull request, which removes the old workflows and adds the push trigger, and the schedule and manual triggers if you use them.
+5. Before it merges, make sure that the host pool's runner group allows the new workflow files at `refs/heads/main`, and that the Actions policy allows `workflow_run` for `release-check.yml`. Without the policy, the release check fails to start when `main`'s CI finishes, with the result `startup_failure`.
+6. When both gates pass on the second pull request, and it has every approval and code owner review that the ruleset requires, an administrator merges it with the ruleset bypass, because its old required checks can no longer run. Then remove the old checks from the `main` ruleset at once. Until then, every pull request waits for checks that never come, which blocks merges but lets nothing through.
+7. Make sure that the first push run on `main` passes, and that the release check then runs without `startup_failure`.
+8. Open a release pull request from `main` into `prod` as a draft, which GitHub cannot merge, and make sure that the release App's check passes on it. The release check posts its passing check for a commit that an open release pull request names, so this is the first proof that the App, its key, and the environment work. Mark it ready for review only after the next step.
+9. Switch each `prod` ruleset to require only the release App's check. Do not release anything between the merge and this switch.
+10. Remove the old workflow files from the host pool's runner group, and add the weekly workflow to the monitor.
+
+Things that can go wrong:
+
+- A ruleset can belong to the repository or to the organization. If a ruleset is not in the repository's Settings → Rules → Rulesets, look in the organization's settings.
+- A ruleset's list of checks may not offer a check that GitHub has not seen lately, such as the release App's check before the first release. Type its exact name, and choose the App as its source.
+- Save each ruleset change with the button at the bottom of the page. A change that is not saved looks the same on the page.
+- Read each setting back after you change it, from the GitHub page or API, before you do the next step.
+
 ## Test the setup
 
 1. Open a pull request from a branch of the repository. Make sure that the file checks run on the host pool, the code jobs run on the VM pool, and both gates pass.
@@ -169,6 +279,8 @@ Give an administrator a bypass on each ruleset for emergencies. Do not give a by
 7. Push a new commit to `main` while the release pull request is open. Make sure that the pull request cannot merge until the check passes for the new commit. The release check runs again when `main`'s CI finishes, so a check that ran before CI finished is replaced.
 8. Keep the same release pull request open, and wait for its check to pass for the new commit. Rerun all jobs of `main`'s `Tests and quality` run for that commit. Make sure that the check fails once the rerun starts, and then follows the rerun's result. Merge the release only after the check passes. A rerun after the release pull request closes can turn the check red but never green again.
 9. Run `Runner pool test` for each pool from the Actions tab.
+10. If you added the weekly run, start a manual run from `main`, and make sure that the mutation tests cover all of the code. Start one from another branch, and make sure that it fails before it checks anything out.
+11. Make sure that the monitor reports the weekly workflow, and that its warning clears after the first successful scheduled run.
 
 ## Add a layer on top
 
