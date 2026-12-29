@@ -178,6 +178,29 @@ def test_coverage_reports_even_when_a_unit_test_fails():
     assert all("coverage-id != ''" not in str(item.get("if", "")) for item in coverage["steps"])
 
 
+def test_mutation_waits_for_unit_tests_and_coverage():
+    """A run that fails its tests or its coverage threshold cannot pass, so its mutation
+    parts would only hold VMs that other jobs need. Skipped parts still fail the gate,
+    which skips mutation only when the plan has no jobs."""
+    found = jobs("ci.yml")
+    assert found["mutation"]["needs"] == ["route", "plan", "unit", "coverage"]
+    # No status function, so GitHub adds success(): any failed need skips the parts.
+    assert found["mutation"]["if"] == "${{ needs.plan.outputs.jobs != '[]' }}"
+    # Parts skipped for a failed need are not scored, so the run reports one failure.
+    assert found["score"]["if"] == (
+        "${{ always() && needs.plan.result == 'success' && (needs.plan.outputs.jobs == '[]'"
+        " || needs.mutation.result != 'skipped') }}"
+    )
+    starter = yaml.safe_load((ROOT / "docs/examples/ci/tests-and-quality.yml").read_text())
+    mutation = starter["jobs"]["mutation"]
+    assert mutation["needs"] == ["route", "unit", "coverage"]
+    assert "if" not in mutation
+    assert starter["jobs"]["score"]["if"] == (
+        "${{ !cancelled() && needs.route.result == 'success'"
+        " && needs.mutation.result != 'skipped' }}"
+    )
+
+
 def test_ci_runs_on_pull_requests_main_a_schedule_and_dispatch():
     on = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())[True]
     assert on == {

@@ -166,6 +166,61 @@ To expand an organization pool, use the same `ENGSYS_GITHUB_RUNNER_GROUP` and `E
 
 With four host slots and at least four idle listeners matching one repository, four of its six independent jobs can run and two wait. If a second repository also submits three jobs, four jobs can execute across the two pools when enough matching listeners are available. The other five wait in GitHub or at the host admission hook. The host limit controls how many jobs start, and each completed job releases a slot for the next eligible job. Check the running count and queued jobs with a burst of smoke jobs before moving required workflows to the pool.
 
+## Retire a listener
+
+Retire a listener when a repository needs fewer of them, for example to go from two listeners to one. Run each command on its own, and use the listener's own names in place of the examples. In the examples, the listener's units start with `engsys-example-person--second-project-02-runner`, and its control directory is `/etc/engsys/runners/example-person--second-project-02-runner`.
+
+1. If the [deploy service](deployment.md#deploy-the-engsys-host-services) holds the listener's settings, remove its `runner-NAME.env` from `/etc/engsys/deploy` first. Otherwise the next deploy sees the retired listener's missing files as drift and installs them again.
+2. Pause the listener, so that it cannot take a new job. Wait one minute, which is longer than GitHub's job poll. Then make sure that GitHub's list of runners shows it as idle. If it shows a job, thaw it with `sudo systemctl thaw` on the same unit, and try again later.
+
+   ```bash
+   sudo systemctl freeze engsys-example-person--second-project-02-runner.service
+   ```
+
+3. Kill the paused listener, then stop its units. A plain stop first resumes the listener, and a job that GitHub hands over in that moment would be cancelled. Name each unit, because a pattern can also match another listener whose name starts the same way.
+
+   ```bash
+   sudo systemctl kill --signal=SIGKILL engsys-example-person--second-project-02-runner.service
+   sudo systemctl stop engsys-example-person--second-project-02-runner{,-watch,-egress}.service
+   sudo systemctl stop engsys-example-person--second-project-02-runner-watch.timer
+   ```
+
+4. Turn off the listener at boot.
+
+   ```bash
+   sudo systemctl disable engsys-example-person--second-project-02-runner.service
+   ```
+
+5. If the listener has the Prometheus collector, stop and turn off its timer, then remove its last metrics file, `<unit>.prom`, from the directory that `ENGSYS_METRICS_TEXTFILE_DIR` names. The example uses `/var/lib/prometheus/node-exporter`. Otherwise the exporter keeps publishing the retired listener as active.
+
+   ```bash
+   sudo systemctl disable --now engsys-example-person--second-project-02-runner-metrics.timer
+   sudo rm /var/lib/prometheus/node-exporter/engsys-example-person--second-project-02-runner.prom
+   ```
+
+6. In the repository's or organization's runner settings, open the runner, which now shows as offline, and remove it. GitHub removes an offline runner without a token.
+7. Read the name of the listener's own firewall table from the first line of its fragment, which is `destroy table inet engsys_<hash>`. The name is `engsys_` and the first 24 hex digits of the SHA-256 of the listener's control directory name, so the listeners' tables look alike.
+
+   ```bash
+   sudo head -n 1 /etc/engsys/runners/example-person--second-project-02-runner/egress.nft
+   ```
+
+8. Remove the fragment, so that the host firewall no longer loads it.
+
+   ```bash
+   sudo rm /etc/engsys/runners/example-person--second-project-02-runner/egress.nft
+   ```
+
+9. Delete only that table, then make sure that `sudo nft list tables` no longer lists it.
+
+   ```bash
+   sudo nft delete table inet engsys_0123456789abcdef01234567
+   ```
+
+10. Reduce `ENGSYS_RUNNER_SLOTS` if it was sized for more listeners, as in [Limit concurrent jobs across the host](#limit-concurrent-jobs-across-the-host).
+
+Keep the listener's Linux account until no process and no file on the runner mount belong to it, so that its UID is not reused while anything still uses it. The order follows the rule in [Prepare the host firewall](#prepare-the-host-firewall): remove the registration and stop the units before removing the fragment, and remove the table before releasing the UID.
+
 ## Enable private loopback for tests
 
 Set `ENGSYS_PRIVATE_LOOPBACK=true` in the listener's private `.env`. For a new listener, follow the standard prepare and registration steps. For a registered listener, wait for its job to finish, stop the exact service printed by the installer preview, and apply the option from the updated engsys checkout.

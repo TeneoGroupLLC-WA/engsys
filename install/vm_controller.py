@@ -281,13 +281,21 @@ def parse(values: dict[str, str]) -> Settings:
     )
 
 
-def check_host(settings: Settings, total: int) -> None:
-    """Require the full VM pool plus the host reserve to fit in the host's memory."""
+def check_host(settings: Settings, total: int, disk: int) -> None:
+    """Require the full VM pool plus its reserves to fit in the host's memory and in the
+    filesystem that holds the overlays."""
     needed = (settings.maximum * settings.footprint_mib + settings.reserve_mib) << 20
     if needed > total:
         raise SettingsError(
             "ENGSYS_VM_MAX x (ENGSYS_VM_MEMORY_MIB + ENGSYS_VM_MEMORY_OVERHEAD_MIB) + "
             "ENGSYS_VM_HOST_RESERVE_MIB exceeds memory."
+        )
+    # Admission counts each VM at its largest overlay, so a pool that cannot fit at that
+    # size never starts its last VMs.
+    if (settings.maximum * settings.disk_gib << 30) + settings.free_bytes > disk:
+        raise SettingsError(
+            "ENGSYS_VM_MAX x ENGSYS_VM_DISK_GIB + ENGSYS_FREE_BYTES exceeds the size of the "
+            "VM overlays' filesystem."
         )
 
 
@@ -1001,7 +1009,8 @@ class Controller:
             max(0, (slot.disk_gib << 30) - self.launcher.disk_bytes(index))
             for index, slot in live.items()
         )
-        if self.free_disk(self.settings.image.parent) < disk + growth + self.settings.free_bytes:
+        folder = overlay_folder(self.settings.image)
+        if self.free_disk(folder) < disk + growth + self.settings.free_bytes:
             return "disk"
         return None
 
@@ -1299,9 +1308,23 @@ class Controller:
         return "\n".join(lines) + "\n"
 
 
-def load_settings(path: Path, total: Callable[[], int]) -> Settings:
+def overlay_folder(image: Path) -> Path:
+    """The folder whose filesystem holds the VMs' overlays: the launcher's slots folder once
+    it exists, which may be a mount of its own, and before that the image's folder, where the
+    launcher creates it."""
+    slots = image.parent / "slots"
+    return slots if slots.is_dir() else image.parent
+
+
+def disk_size(path: Path) -> int:
+    return shutil.disk_usage(path).total
+
+
+def load_settings(
+    path: Path, total: Callable[[], int], disk: Callable[[Path], int] = disk_size
+) -> Settings:
     settings = parse(read_env(path))
-    check_host(settings, total())
+    check_host(settings, total(), disk(overlay_folder(settings.image)))
     return settings
 
 
@@ -1310,10 +1333,11 @@ def reload_settings(
     path: Path,
     total: Callable[[], int],
     client: Callable[[Settings], Fleet],
+    disk: Callable[[Path], int] = disk_size,
 ) -> None:
     """Apply changed settings to new starts. Running VMs keep the values they started with."""
     try:
-        fresh = load_settings(path, total)
+        fresh = load_settings(path, total, disk)
     except (OSError, ValueError) as error:
         controller.log(f"Kept the previous settings: {error}")
         return
@@ -1359,8 +1383,9 @@ def run(
     passes: int | None = None,
     client: Callable[[Settings], Fleet] = Fleet,
     total: Callable[[], int] = lambda: meminfo("MemTotal"),
+    disk: Callable[[Path], int] = disk_size,
 ) -> None:
-    settings = load_settings(settings_path, total)
+    settings = load_settings(settings_path, total, disk)
     controller = Controller(
         settings, client(settings), launcher, state=STATE, limits=LIMITS, drain=DRAIN, clock=clock
     )
@@ -1384,7 +1409,7 @@ def run(
         while not controller.stopping and (passes is None or passes > 0):
             if reload:
                 reload = False
-                reload_settings(controller, settings_path, total, client)
+                reload_settings(controller, settings_path, total, client, disk)
             now = clock()
             try:
                 controller.tick(now)

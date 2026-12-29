@@ -322,7 +322,7 @@ jobs:
 
   mutation:
     name: Mutation tests (part ${{ matrix.job }})
-    needs: [route, plan]
+    needs: [route, plan, unit, coverage]
     if: ${{ needs.plan.outputs.jobs != '[]' }}
     runs-on: ${{ fromJSON(needs.route.outputs.code-runner) }}
     timeout-minutes: 45
@@ -358,7 +358,9 @@ jobs:
   score:
     name: Mutation score threshold
     needs: [route, plan, mutation]
-    if: ${{ always() && needs.plan.result == 'success' }}
+    # Mutation is skipped when the plan has no jobs, or when the unit tests or the coverage
+    # threshold failed. Only the first is scored: the second already fails the gate.
+    if: ${{ always() && needs.plan.result == 'success' && (needs.plan.outputs.jobs == '[]' || needs.mutation.result != 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
