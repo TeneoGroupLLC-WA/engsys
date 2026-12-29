@@ -90,7 +90,7 @@ Some jobs always use GitHub's runners, even for your own work:
 - A job that holds a token, or that decides a merge, runs on a machine that no other job used.
 - These jobs are small, and on the VM pool each would wait for a virtual machine to start.
 
-If your pools stop working, set the variable `CI_FALLBACK` to any value, and every job uses GitHub's runners. Delete the variable to use the pools again. Run `Runner pool test` on a pool first, to make sure that it works. In a private repository, GitHub's runners use your account's included minutes, and minutes beyond them cost money.
+If your pools stop working, set the variable `ENGSYS_FALLBACK_FORCE` to any value, and every job uses GitHub's runners. Delete the variable to use the pools again. engsys's [monitor](ci-cd.md#the-monitor) sets `ENGSYS_FALLBACK` on its own when a pool is down and deletes it when the pool recovers, and the starters read both. Run `Runner pool test` on a pool first, to make sure that it works. In a private repository, GitHub's runners use your account's included minutes, and minutes beyond them cost money.
 
 ### Choose where each job runs
 
@@ -196,17 +196,23 @@ Pin every action by its full commit SHA, as the starters do, and update the pins
 
 ### Set up the runners
 
-1. Make one runner group for the host pool and one for the VM pool, for example `example-host-group` and `example-vm-group`.
+1. Make one runner group for the host pool and one for the VM pool, for example `example-host-group` and `example-vm-group`. The VM pool's group must have the name in the controller's `ENGSYS_VM_RUNNER_GROUP`, in every organization that it serves.
 2. Limit each group to the repositories that use it.
 3. Limit the host pool's group to the default branch's copy of each workflow that uses it (for a private or internal repository whose code jobs use the host pool, see [Choose where each job runs](#choose-where-each-job-runs)), for example `example-org/example-repo/.github/workflows/pr-file-checks.yml@refs/heads/main`. A pull request's own copy of a workflow runs from another ref, so it cannot use the host pool.
 4. At Settings → Actions → General, choose Require approval for all external contributors. Then GitHub holds each run of a fork's pull request until a maintainer approves it. Before you approve a run, read the fork's changes to `.github/` and `ci/`. If a change names one of your pools, or changes what a job runs, do not approve the run.
-5. Set the repository variables. Each runner variable holds a JSON `runs-on` value:
+5. Register the repository's host listener on the host, in the host pool's group, with the steps in [Install the host runner](installation.md). A repository in an organization uses [an organization group](installation.md#enroll-a-public-repository-through-an-organization-group).
+6. Enroll the repository in the VM pool:
+   1. Install the VM registrar App on the organization, with access to the repository.
+   2. Add the repository to `ENGSYS_VM_REPOSITORIES` in the controller's settings, as `organization/name`.
+   3. Make sure that the controller's log shows no polling error for the organization after the next reload. [VM runners](vm-runners.md)
+7. Set the repository variables. Each runner variable holds a JSON `runs-on` value:
 
 | Variable | Example | Use |
 | --- | --- | --- |
 | `CI_HOST_RUNNER` | `{"group": "example-host-group", "labels": ["self-hosted", "example-host-pool"]}` | The host pool. |
 | `CI_VM_RUNNER` | `{"group": "example-vm-group", "labels": ["self-hosted", "example-vm-pool"]}` | The VM pool. |
-| `CI_FALLBACK` | Not set | Set it to use GitHub's runners for every job. |
+| `ENGSYS_FALLBACK_FORCE` | Not set | Set it to use GitHub's runners for every job. |
+| `ENGSYS_FALLBACK` | Not set | The monitor sets and deletes it. Do not set it by hand. |
 | `CI_THRESHOLD_APPROVERS` | `example-maintainer` | Comma-separated logins whose approval lets a pull request lower a threshold. |
 
 If you have no pools yet, leave `CI_HOST_RUNNER` and `CI_VM_RUNNER` unset, and every job uses GitHub's runners.

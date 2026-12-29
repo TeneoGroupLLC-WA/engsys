@@ -43,7 +43,9 @@ jobs:
           # {"group": "example-vm-group", "labels": ["self-hosted", "example-vm-pool"]}
           VM_RUNNER: ${{ vars.CI_VM_RUNNER }}
           HOSTED_RUNNER: '"ubuntu-24.04"'
-          FALLBACK: ${{ vars.CI_FALLBACK }}
+          # The monitor sets ENGSYS_FALLBACK when a pool is down; an operator sets
+          # ENGSYS_FALLBACK_FORCE. Either one sends every job to GitHub's runners.
+          FALLBACK: ${{ vars.ENGSYS_FALLBACK }}${{ vars.ENGSYS_FALLBACK_FORCE }}
           # The default branch's commit that the gate reads its list from.
           TRUSTED_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
         run: |
