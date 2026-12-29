@@ -47,6 +47,28 @@ Each VM connects through its own tap device, `engsys-vmt<N>`, to the bridge `eng
 
 Guests reach GitHub, package registries, and container registries through this path. They cannot reach host services, the management network, or the persistent runners.
 
+### Uplink
+
+By default, guest traffic leaves by the host's main routes, so the host's inet table is the only thing that keeps guests off the host's networks. An operator can add a second wall: an uplink, which is a host interface on a separate isolated network with its own internet gateway, such as a VLAN for untrusted devices. Set `ENGSYS_VM_UPLINK` to the interface name and `ENGSYS_VM_UPLINK_GATEWAY` to that network's IPv4 gateway. Guests keep their addresses, the bridge, and every rule above. Only the way out changes, so the image and the seed disk stay the same.
+
+`vm_network.py load` adds a routing rule that sends every packet that arrives from `engsys-vmbr` to a separate routing table, whose only route is the default route through the gateway on the uplink. The host masquerades guest traffic to its own address on the uplink. The inet table adds these rules:
+
+- Guest traffic that would leave by any interface other than the uplink is dropped. If the routing rule goes missing, guests lose the internet. They do not fall back to the host's main routes.
+- Nothing else crosses the uplink. The table drops traffic from the uplink to the host, to containers, and through the host, and drops anything the host itself would send out the uplink. Replies to guest connections still reach the guests.
+
+The operator sets up the uplink interface itself, outside engsys. It can be a separate network interface or a VLAN subinterface, so tagging happens in the hypervisor or in the host's network configuration. The isolated network must provide:
+
+- an IPv4 gateway with internet access, and isolation from other networks at its router;
+- a DNS resolver that guests may use, listed in `ENGSYS_VM_DNS_RESOLVERS`.
+
+The host must:
+
+- give the uplink a static IPv4 address on that network, and no default route;
+- keep its own traffic off the uplink: no router advertisements and no DNS servers from that interface;
+- not apply strict reverse path filtering on the uplink. Replies to guest traffic arrive on the uplink, but the main routing table would send traffic to those addresses another way. The loose setting, 2, works.
+
+The check compares the uplink with the settings: the interface exists, is up, and has an IPv4 address; the routing rule and the table's default route match; and reverse path filtering is not strict. Without an uplink, the check reports routing that an earlier uplink left behind, and `load` removes it. On drift, the controller stops VMs as it does for the tables. A host whose own firewall blocks the uplink, such as a rule in `DOCKER-USER` that drops traffic from it, must let replies to the bridge through, because that firewall runs alongside the inet table.
+
 ## Pressure governor
 
 The governor decides how many units of work each named pool may run. Only the `vm` pool is enabled now, through `ENGSYS_PRESSURE_POOLS=vm`. Host runner jobs keep their own memory limits and the static `ENGSYS_RUNNER_SLOTS` queue. Because the signals cover the whole host, VMs yield to pressure from any source, including host jobs.
@@ -121,6 +143,7 @@ All limits, thresholds, windows, and hold times come from [deployment configurat
 - `LOW_AVAILABLE_MIB` is at most total memory minus `ENGSYS_VM_MAX` × `ENGSYS_VM_MEMORY_MIB`;
 - `ENGSYS_VM_MAX` × `ENGSYS_VM_MEMORY_MIB` + `ENGSYS_VM_HOST_RESERVE_MIB` fits within the host's total memory;
 - `ENGSYS_VM_SUBNET` does not overlap a host route or a private range;
+- `ENGSYS_VM_UPLINK` and `ENGSYS_VM_UPLINK_GATEWAY` are set together, the uplink is an interface name outside the VM bridge, and the gateway is a unicast IPv4 address outside `ENGSYS_VM_SUBNET`;
 - the 16 slot UIDs from `ENGSYS_VM_UID_BASE` belong to the accounts `engsys-vm-slot<N>`, and no other account belongs to `ENGSYS_VM_GROUP`, as a primary or supplementary group;
 - `/dev/kvm` gives `ENGSYS_VM_GROUP` read and write access and others none;
 - `ENGSYS_VM_IMAGE` is an absolute path outside home directories.

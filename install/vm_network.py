@@ -151,9 +151,7 @@ def parse_uplink(
     if not name and not text:
         return None, None
     if not name or not text:
-        raise ValueError(
-            "Set ENGSYS_VM_UPLINK and ENGSYS_VM_UPLINK_GATEWAY together, or neither."
-        )
+        raise ValueError("Set ENGSYS_VM_UPLINK and ENGSYS_VM_UPLINK_GATEWAY together, or neither.")
     if not INTERFACE.fullmatch(name) or name == BRIDGE or name.startswith("engsys-vmt"):
         raise ValueError(
             "Set ENGSYS_VM_UPLINK to the name of a host interface outside the VM bridge."
@@ -364,8 +362,7 @@ def strict_reverse_path(uplink: str, conf: Path) -> bool:
     strict."""
     try:
         values = [
-            int((conf / name / "rp_filter").read_text(encoding="ascii"))
-            for name in ("all", uplink)
+            int((conf / name / "rp_filter").read_text(encoding="ascii")) for name in ("all", uplink)
         ]
     except (OSError, ValueError):
         return True
@@ -385,8 +382,18 @@ def route_uplink(network: Network, run: Runner, conf: Path) -> None:
             if routes_found:
                 require(run, IP, "-4", "route", "flush", "table", str(UPLINK_TABLE))
             require(
-                run, IP, "-4", "route", "add", "default", "via", str(network.uplink_gateway),
-                "dev", network.uplink, "table", str(UPLINK_TABLE),
+                run,
+                IP,
+                "-4",
+                "route",
+                "add",
+                "default",
+                "via",
+                str(network.uplink_gateway),
+                "dev",
+                network.uplink,
+                "table",
+                str(UPLINK_TABLE),
             )
         if uplink_rules(run) == [expected_rule()]:
             return
@@ -396,8 +403,17 @@ def route_uplink(network: Network, run: Runner, conf: Path) -> None:
             require(run, IP, "-4", "route", "flush", "table", str(UPLINK_TABLE))
         return
     require(
-        run, IP, "-4", "rule", "add", "priority", str(UPLINK_PRIORITY), "iif", BRIDGE,
-        "table", str(UPLINK_TABLE),
+        run,
+        IP,
+        "-4",
+        "rule",
+        "add",
+        "priority",
+        str(UPLINK_PRIORITY),
+        "iif",
+        BRIDGE,
+        "table",
+        str(UPLINK_TABLE),
     )
 
 

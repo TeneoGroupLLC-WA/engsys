@@ -79,7 +79,6 @@ class Host:
         return 0, "", ""
 
 
-
 class DeletingHost(Host):
     """A host whose rule deletes work."""
 
@@ -231,9 +230,18 @@ def test_uplink_problems_report_each_drift(tmp_path, network, host, problem):
 
 @pytest.mark.parametrize(
     ("all_value", "uplink_value", "strict"),
-    [("0", "0", False), ("2", "0", False), ("0", "2", False), ("2", "1", False),
-     ("1", "0", True), ("0", "1", True), ("1", "1", True), (None, "0", True),
-     ("0", None, True), ("x", "0", True)],
+    [
+        ("0", "0", False),
+        ("2", "0", False),
+        ("0", "2", False),
+        ("2", "1", False),
+        ("1", "0", True),
+        ("0", "1", True),
+        ("1", "1", True),
+        (None, "0", True),
+        ("0", None, True),
+        ("x", "0", True),
+    ],
 )
 def test_reverse_path_filter_uses_the_higher_value(tmp_path, all_value, uplink_value, strict):
     assert net.strict_reverse_path("uplink0", conf(tmp_path, all_value, uplink_value)) is strict
@@ -249,10 +257,31 @@ def test_route_uplink_adds_the_route_then_the_rule_on_a_fresh_host(tmp_path, net
     net.route_uplink(network, host, conf(tmp_path))
     changes = [call for call in host.calls if "-j" not in call]
     assert changes == [
-        (net.IP, "-4", "route", "add", "default", "via", "172.16.3.1", "dev", "uplink0",
-         "table", TABLE),
-        (net.IP, "-4", "rule", "add", "priority", str(net.UPLINK_PRIORITY), "iif", net.BRIDGE,
-         "table", TABLE),
+        (
+            net.IP,
+            "-4",
+            "route",
+            "add",
+            "default",
+            "via",
+            "172.16.3.1",
+            "dev",
+            "uplink0",
+            "table",
+            TABLE,
+        ),
+        (
+            net.IP,
+            "-4",
+            "rule",
+            "add",
+            "priority",
+            str(net.UPLINK_PRIORITY),
+            "iif",
+            net.BRIDGE,
+            "table",
+            TABLE,
+        ),
     ]
     assert net.uplink_problems(network, host, conf(tmp_path)) == []
 
