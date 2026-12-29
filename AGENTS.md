@@ -30,7 +30,7 @@ Follow these rules in every pull request review, so that reviews end. They take 
    - Minor: little effect, or unlikely to be reached.
 
    The unsafe direction is a wrong "safe", "ready", or "done", data loss, exposure, or silently dropped work. A finding that can fail in that direction is never minor. Do not raise a severity to make a finding block.
-4. Fix only what blocks. File the rest as issues with a `severity:` label, and do not fix them in the pull request. Fix high issues as soon as possible, significant ones in a batch at the end of the phase, and minor ones at the end of the release only if they are cheap. Closing an issue with a reason is fine.
+4. Fix only what blocks. File the rest as issues with a `severity:` label, and do not fix them in the pull request. Fix high issues as soon as possible, significant ones in a batch at the end of the phase, and minor ones at the end of the release only if they are cheap. Closing an issue with a reason is fine. A doc error is no exception: fix it in the pull request only if it could lead someone to do something unsafe, and file the rest.
 5. Keep fixes small. Add no check, feature, or hardening that the finding does not need. If two rounds in a row find problems in the same area, simplify that area instead of adding another check.
 6. When nothing blocks, the review is done. Say "ready to merge", list the filed issues, and start no other round. New commits get a fix-diff check, not a fresh review.
 7. After each round, report the round number, the commit, how many findings were new, repeated, or caused by an earlier fix, what blocks, and what was filed.
