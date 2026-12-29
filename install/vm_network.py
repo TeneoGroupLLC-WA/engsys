@@ -407,7 +407,11 @@ def guest_path(network: Network, run: Runner) -> tuple[object, object]:
             BRIDGE,
         )
     )
-    found = json.loads(result.stdout or "[]") if not result.returncode else []
+    if result.returncode:
+        raise NetworkError(
+            f"The route for guest traffic could not be looked up: {result.stderr.strip()}"
+        )
+    found = json.loads(result.stdout or "[]")
     return (found[0].get("dev"), found[0].get("gateway")) if found else (None, None)
 
 
@@ -419,6 +423,10 @@ def uplink_conflicts(network: Network, run: Runner) -> list[str]:
     problems = interface_problems(network.uplink, network.uplink_gateway, run)
     problems += default_route_problems(network.uplink, run)
     problems += networkd_problems(run)
+    if any(route.get("protocol") != UPLINK_PROTOCOL for route in uplink_routes(run)):
+        problems.append(
+            f"Another service has routes in table {UPLINK_TABLE}, which the uplink needs alone."
+        )
     if foreign_table_rules(run):
         problems.append(
             f"Another routing rule uses table {UPLINK_TABLE}, which the uplink's route would"

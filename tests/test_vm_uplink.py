@@ -275,7 +275,7 @@ def test_uplink_problems_without_an_uplink_report_only_our_leftovers():
         (Host([RULE], [dict(ROUTE, gateway="172.16.3.9")]), "does not hold exactly its"),
         (Host([RULE], [dict(ROUTE, dev="eth9")]), "does not hold exactly its default route"),
         (Host([RULE], [dict(ROUTE, tos="0x10")]), "does not hold exactly its default route"),
-        (Host([RULE], [ROUTE, FOREIGN_ROUTE]), "does not hold exactly its default route"),
+        (Host([RULE], [ROUTE, dict(ROUTE, dst="10.9.0.0/16")]), "does not hold exactly its"),
     ],
 )
 def test_uplink_problems_report_each_drift(network, host, problem):
@@ -294,9 +294,8 @@ def test_uplink_problems_report_guest_traffic_that_another_rule_sends_elsewhere(
     ]
     host.path = None
     host.fail[(net.IP, "-N", "-j", "-4", "route", "get")] = (2, "Network unreachable")
-    assert net.uplink_problems(network, host) == [
-        "Guest traffic would not leave by the uplink's gateway."
-    ]
+    with pytest.raises(net.NetworkError, match="could not be looked up: Network unreachable"):
+        net.uplink_problems(network, host)
 
 
 def test_the_guest_path_is_probed_only_when_routing_looks_right(network):
@@ -399,7 +398,12 @@ def test_check_reports_uplink_drift_and_unreadable_routing(tmp_path, network):
 
 
 def test_unload_removes_only_our_uplink_routing(tmp_path):
-    for host in (Host([FOREIGN_RULE, RULE], [ROUTE, FOREIGN_ROUTE]), Host([FOREIGN_RULE])):
+    for host, flushes in (
+        (Host([FOREIGN_RULE, RULE], [ROUTE]), 1),
+        (Host([FOREIGN_RULE], [FOREIGN_ROUTE]), 0),
+        (Host([FOREIGN_RULE]), 0),
+    ):
+        kept = list(host.routes or [])
 
         def run(args, host=host):
             if tuple(args[:3]) == (net.IP, "link", "show"):
@@ -410,8 +414,11 @@ def test_unload_removes_only_our_uplink_routing(tmp_path):
 
         net.unload(run, tmp_path)
         assert host.rules == [FOREIGN_RULE]
-        assert host.routes in (None, [FOREIGN_ROUTE])
-    assert not any(call[2:4] == ("route", "flush") for call in host.calls)
+        assert host.routes in (None, [r for r in kept if r.get("protocol") != OURS])
+        flush = [call for call in host.calls if call[2:4] == ("route", "flush")]
+        # Every flush names the engsys tag, so it cannot erase another service's routes.
+        assert len(flush) == flushes
+        assert all(call[-2:] == ("proto", OURS) for call in flush)
 
 
 def test_the_uplink_settings_are_known_and_need_a_restart():
@@ -577,3 +584,13 @@ def test_load_refuses_a_conflicting_uplink_before_changing_the_host(tmp_path, ne
     assert not any(call[:2] == (net.NFT, "--file") for call in host.calls)
     assert not any(call[1:3] in (("link", "add"), ("address", "add")) for call in host.calls)
     assert not (tmp_path / "fwd").exists()
+
+
+def test_another_services_route_in_the_uplink_table_is_refused(network):
+    host = Host(routes=[FOREIGN_ROUTE])
+    assert net.uplink_conflicts(network, host) == [
+        f"Another service has routes in table {TABLE}, which the uplink needs alone."
+    ]
+    with pytest.raises(net.NetworkError, match="needs alone"):
+        net.route_uplink(network, host)
+    assert changes(host) == []
