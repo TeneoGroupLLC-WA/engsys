@@ -37,7 +37,9 @@ jobs:
           # {"group": "example-host-group", "labels": ["self-hosted", "example-host-pool"]}
           HOST_RUNNER: ${{ vars.CI_HOST_RUNNER }}
           HOSTED_RUNNER: '"ubuntu-24.04"'
-          FALLBACK: ${{ vars.CI_FALLBACK }}
+          # The monitor sets ENGSYS_FALLBACK when a pool is down; an operator sets
+          # ENGSYS_FALLBACK_FORCE. Either one sends every job to GitHub's runners.
+          FALLBACK: ${{ vars.ENGSYS_FALLBACK }}${{ vars.ENGSYS_FALLBACK_FORCE }}
         run: |
           python3 -I - <<'PYTHON'
           import json, os
