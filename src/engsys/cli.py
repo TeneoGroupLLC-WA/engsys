@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import asdict, replace
@@ -18,10 +19,11 @@ from .evidence import (
     EvidenceError,
     Identity,
     coverage_counts,
-    coverage_result,
+    coverage_evidence,
     mutation_result,
     object_data,
     read_json,
+    uncovered_lines,
     write_json,
 )
 from .gates import threshold
@@ -80,7 +82,8 @@ def unit(root: Path, report: Path, identity: Identity) -> int:
                 env=env,
             ):
                 raise EvidenceError("coverage.py did not export a report.")
-            counts = coverage_counts(read_json(raw))
+            exported = read_json(raw)
+            counts = coverage_counts(exported)
             write_json(
                 report,
                 {
@@ -88,6 +91,7 @@ def unit(root: Path, report: Path, identity: Identity) -> int:
                     "identity": asdict(identity),
                     "covered": counts.matched,
                     "total": counts.total,
+                    "uncovered": uncovered_lines(exported),
                 },
             )
         except (EvidenceError, OSError) as error:
@@ -157,6 +161,42 @@ def fragment_list(report: dict[str, object]) -> list[object]:
     if not isinstance(items, list):
         raise EvidenceError("A mutation job report has no fragment list.")
     return items
+
+
+SUMMARY_FILES = 10
+
+
+def literal(name: str) -> str:
+    """A file name from the checked commit as inert table text.
+
+    Line breaks, other control characters and non-ASCII characters become escapes, so the name
+    stays in its cell and two names never look alike. A code span shows the rest as typed: no
+    links, emoji or formatting, and runs of spaces are kept. Its fence is longer than any run of
+    backticks in the name, and a pipe is escaped, because a table cell ends at a bare pipe.
+    """
+    text = name.encode("unicode_escape").decode("ascii").replace("|", "\\|")
+    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
+    return f"{fence} {text} {fence}"
+
+
+def write_coverage_summary(
+    path: Path, outcome: tuple[bool, str], minimum: int, uncovered: dict[str, int]
+) -> None:
+    """Add the total, the threshold, and the files with the most uncovered lines."""
+    passed, score = outcome
+    lines = [
+        "## Coverage",
+        "",
+        f"{score}, required {minimum}%: {'PASS' if passed else 'FAIL'}",
+    ]
+    worst = sorted(
+        ((count, name) for name, count in uncovered.items() if count), key=lambda x: (-x[0], x[1])
+    )[:SUMMARY_FILES]
+    if worst:
+        lines += ["", "| Uncovered lines | File |", "| ---: | --- |"]
+        lines += [f"| {count} | {literal(name)} |" for count, name in worst]
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("\n".join(lines) + "\n")
 
 
 def report_score(label: str, outcome: tuple[bool, str], minimum: int, stream: TextIO) -> int:
@@ -237,8 +277,17 @@ def execute(args: argparse.Namespace, root: Path) -> int:
             return unit(root, args.report.resolve(), identity)
         identity = replace(identity, attempt=os.getenv("ENGSYS_COVERAGE_ATTEMPT", identity.attempt))
         minimum = threshold("coverage")
-        coverage = coverage_result(args.report, identity).evaluate(minimum)
-        return report_score("Coverage", coverage, minimum, sys.stdout)
+        score, files = coverage_evidence(args.report, identity)
+        coverage = score.evaluate(minimum)
+        code = report_score("Coverage", coverage, minimum, sys.stdout)
+        summary = os.getenv("GITHUB_STEP_SUMMARY")
+        if summary:
+            # The summary only explains the score: failing to write it never changes the result.
+            try:
+                write_coverage_summary(Path(summary), coverage, minimum, files)
+            except OSError as error:
+                print(f"Coverage summary not written: {error}", file=sys.stderr)
+        return code
     if args.check == "mutation-plan":
         settings = (args.min_mutants, args.shards_per_job, args.max_jobs)
         scope, base = args.scope, args.base

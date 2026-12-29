@@ -948,18 +948,69 @@ def test_installed_rules_reads_the_persistent_copy(monkeypatch):
     assert installer.installed_rules() == ""
 
 
-def test_check_host_runs_memory_and_route_checks(monkeypatch):
-    monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 64 << 30)
+def test_check_host_runs_memory_disk_and_route_checks(monkeypatch):
+    monkeypatch.setattr(
+        installer.vm_controller, "meminfo", lambda name: 64 << 30 if name == "MemTotal" else 0
+    )
+    disk = [1 << 40]
+    folders = []
+    monkeypatch.setattr(
+        installer, "filesystem_size", lambda folder: folders.append(folder) or disk[0]
+    )
     routes = []
     monkeypatch.setattr(installer.vm_network, "routes_overlap", lambda network, run: routes)
     installer.check_host(installer.vm_settings(VALUES))
-    monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 4 << 30)
+    assert folders == [installer.vm_controller.parse(installer.vm_settings(VALUES)).image]
+    monkeypatch.setattr(
+        installer.vm_controller, "meminfo", lambda name: 4 << 30 if name == "MemTotal" else 0
+    )
     with pytest.raises(installer.InstallError, match="exceeds memory"):
         installer.check_host(installer.vm_settings(VALUES))
-    monkeypatch.setattr(installer.vm_controller, "meminfo", lambda name: 64 << 30)
+    monkeypatch.setattr(
+        installer.vm_controller, "meminfo", lambda name: 64 << 30 if name == "MemTotal" else 0
+    )
+    disk[0] = 1 << 30
+    with pytest.raises(installer.InstallError) as refused:
+        installer.check_host(installer.vm_settings(VALUES))
+    assert str(refused.value) == (
+        "ENGSYS_VM_MAX x ENGSYS_VM_DISK_GIB + ENGSYS_FREE_BYTES exceeds the size of the "
+        "VM overlays' filesystem."
+    )
+    disk[0] = 1 << 40
     routes.append("10.231.0.0/16 dev wg0")
     with pytest.raises(installer.InstallError, match="overlaps host routes: 10.231.0.0/16"):
         installer.check_host(installer.vm_settings(VALUES))
+
+
+def test_filesystem_size_measures_the_nearest_existing_folder_as_root(monkeypatch):
+    seen = []
+    present = {"/srv/example-ci"}
+
+    def command(*args, **kwargs):
+        seen.append((args, kwargs))
+        if args[-1] not in present:
+            raise subprocess.CalledProcessError(1, args)
+        return "1000 4096\n"
+
+    monkeypatch.setattr(installer, "command", command)
+    image = Path("/srv/example-ci/vm/base.qcow2")
+    assert installer.filesystem_size(image) == 1000 * 4096
+    assert [args[-1] for args, _ in seen] == [
+        "/srv/example-ci/vm/slots",
+        "/srv/example-ci/vm",
+        "/srv/example-ci",
+    ]
+    assert seen[0] == (
+        ("stat", "-f", "-c", "%b %S", "--", "/srv/example-ci/vm/slots"),
+        {"sudo": True, "capture": True, "quiet": True},
+    )
+    present.add("/srv/example-ci/vm/slots")
+    seen.clear()
+    assert installer.filesystem_size(image) == 1000 * 4096
+    assert [args[-1] for args, _ in seen] == ["/srv/example-ci/vm/slots"]
+    present.clear()
+    with pytest.raises(installer.InstallError, match="Cannot measure the filesystem for"):
+        installer.filesystem_size(image)
 
 
 def test_check_key_resolves_the_path_as_root(monkeypatch):
@@ -1177,3 +1228,39 @@ def test_installed_text_and_digest_read_quietly_as_root(monkeypatch):
     assert installer.installed_digest(Path("/missing")) == ""
     assert seen[0] == (("cat", "--", "/x"), {"sudo": True, "capture": True, "quiet": True})
     assert seen[1] == (("sha256sum", "--", "/x"), {"sudo": True, "capture": True, "quiet": True})
+
+
+def test_vm_settings_keep_both_uplink_settings():
+    uplink = {"ENGSYS_VM_UPLINK": "uplink0", "ENGSYS_VM_UPLINK_GATEWAY": "172.16.3.1"}
+    chosen = installer.vm_settings(VALUES | uplink)
+    assert {key: chosen[key] for key in uplink} == uplink
+
+
+real_check_host = installer.check_host
+
+
+def test_install_checks_the_uplink_before_it_drains_a_running_pool(host, monkeypatch):
+    host.active = True
+    host.previous = installer.vm_settings(host.values) | {"ENGSYS_VM_SUBNET": "10.9.0.0/24"}
+    monkeypatch.setattr(installer, "slot_lifetimes", lambda: [])
+    monkeypatch.setattr(installer, "drain", lambda *args: host.commands.append(("drain",)))
+
+    # Run the real check_host, so the uplink settings must reach the uplink check.
+    monkeypatch.setattr(installer, "check_host", real_check_host)
+    monkeypatch.setattr(installer.vm_controller, "check_host", lambda *args: None)
+    monkeypatch.setattr(installer.vm_controller, "meminfo", lambda key: 0)
+    monkeypatch.setattr(installer, "filesystem_size", lambda image: 0)
+    monkeypatch.setattr(vm_network, "routes_overlap", lambda network, run: [])
+    seen = []
+
+    def conflicts(network, run):
+        seen.append((network.uplink, str(network.uplink_gateway)))
+        return ["The uplink uplink0 is missing."] if network.uplink else []
+
+    monkeypatch.setattr(vm_network, "uplink_conflicts", conflicts)
+    uplink = {"ENGSYS_VM_UPLINK": "uplink0", "ENGSYS_VM_UPLINK_GATEWAY": "172.16.3.1"}
+    with pytest.raises(installer.InstallError, match="uplink0 is missing"):
+        installer.install(host.values | uplink, apply=True, source=SOURCE, restart=True)
+    assert seen == [("uplink0", "172.16.3.1")]
+    assert ("drain",) not in host.commands
+    assert not any(call[:2] == ("systemctl", "stop") for call in host.commands)

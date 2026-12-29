@@ -14,11 +14,23 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 
+TESTS_AND_QUALITY = frozenset(
+    {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"}
+)
+
 REQUIRED = {
-    "CI gate": frozenset(
-        {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"}
+    "Tests and quality gate": TESTS_AND_QUALITY,
+    "File checks gate": frozenset(
+        {
+            "route",
+            "lint",
+            "format",
+            "static-analysis",
+            "dependency-audit",
+            "secret-scan",
+            "thresholds",
+        }
     ),
-    "Data-only gate": frozenset({"route", "checks", "thresholds"}),
 }
 
 

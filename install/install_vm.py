@@ -68,6 +68,8 @@ RESTART_KEYS = (
     "ENGSYS_VM_MEMORY_OVERHEAD_MIB",
     "ENGSYS_VM_SUBNET",
     "ENGSYS_VM_UID_BASE",
+    "ENGSYS_VM_UPLINK",
+    "ENGSYS_VM_UPLINK_GATEWAY",
     "ENGSYS_VM_VCPUS",
 )
 MODULES = ("__init__.py", "vm_controller.py", "vm_launcher.py", "vm_network.py")
@@ -149,15 +151,40 @@ def require_slots_stopped() -> None:
         raise InstallError(f"VMs are still running: {', '.join(units)}. Rerun once they stop.")
 
 
+def filesystem_size(image: Path) -> int:
+    """Return the size of the filesystem that will hold the VM overlays, as root, because
+    the image folder is closed to other accounts. On a new host the folders do not exist
+    yet, so the nearest folder that exists stands for the filesystem they will be made on."""
+    for folder in (image.parent / "slots", image.parent, *image.parent.parents):
+        try:
+            found = command(
+                "stat", "-f", "-c", "%b %S", "--", str(folder), sudo=True, capture=True, quiet=True
+            )
+        except subprocess.CalledProcessError:
+            continue
+        blocks, size = found.split()
+        return int(blocks) * int(size)
+    raise InstallError(f"Cannot measure the filesystem for {image}.")
+
+
 def check_host(chosen: dict[str, str]) -> None:
-    """Run the controller's memory check and the network's route check before any change."""
+    """Run the controller's memory and disk checks and the network's route and uplink checks
+    before any change."""
     try:
-        vm_controller.check_host(vm_controller.parse(chosen), vm_controller.meminfo("MemTotal"))
+        settings = vm_controller.parse(chosen)
+        vm_controller.check_host(
+            settings, vm_controller.meminfo("MemTotal"), filesystem_size(settings.image)
+        )
     except ValueError as error:
         raise InstallError(str(error)) from error
-    overlapping = vm_network.routes_overlap(vm_network.parse(chosen), vm_network.execute)
+    network = vm_network.parse(chosen)
+    overlapping = vm_network.routes_overlap(network, vm_network.execute)
     if overlapping:
         raise InstallError(f"ENGSYS_VM_SUBNET overlaps host routes: {', '.join(overlapping)}.")
+    # Refuse a broken uplink here, before a drain stops a working pool.
+    problems = vm_network.uplink_conflicts(network, vm_network.execute)
+    if problems:
+        raise InstallError(" ".join(problems))
 
 
 def check_key(path: str) -> None:

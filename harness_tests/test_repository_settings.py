@@ -51,8 +51,8 @@ def test_fetch_script_runs_isolated(tmp_path):
 
 
 def test_gitleaks_pin_matches_the_runner_installer():
-    from ci import data_lane, install_gitleaks
+    from ci import data_lane, install_tool
     from install import install_runner
 
-    assert install_gitleaks.VERSION == install_runner.GITLEAKS_VERSION == data_lane.GITLEAKS_VERSION
-    assert install_gitleaks.SHA256 == install_runner.GITLEAKS_SHA256
+    assert install_tool.VERSION == install_runner.GITLEAKS_VERSION == data_lane.GITLEAKS_VERSION
+    assert install_tool.SHA256 == install_runner.GITLEAKS_SHA256

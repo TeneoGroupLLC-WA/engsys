@@ -31,7 +31,7 @@ WINDOWS = (10, 60, 300)
 POOL = re.compile(r"[a-z][a-z0-9]{0,15}")
 NUMBER = re.compile(r"(?:0|[1-9][0-9]{0,8})")
 DECIMAL = re.compile(r"(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,2})?")
-VM_UNITS = "engsys-vm-slot-*.service"
+VM_UNITS = "engsys-vm-slot*.service"
 MAX_MULTIPLIER = 64
 COUNT_TIMEOUT = 10
 

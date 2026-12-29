@@ -1,0 +1,36 @@
+# Starter workflow: Runner pool test.
+# Copy to .github/workflows/runner-pool-test.yml. See docs/ci-setup-guide.md.
+#
+# Runs one trivial job on the chosen pool, to prove that the pool can take and finish a
+# job. A monitor can run it before it ends a fallback. It ignores the fallback, so it
+# always uses the pool it names, and it checks out nothing.
+name: Runner pool test
+
+on:
+  workflow_dispatch:
+    inputs:
+      pool:
+        description: The pool to test
+        required: true
+        type: choice
+        options: [host, vm]
+
+permissions: {}
+
+concurrency:
+  group: runner-pool-test-${{ inputs.pool }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Runner pool test (${{ inputs.pool }})
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    # An unset variable gives "null", which is not a runner, so the job fails at once
+    # instead of testing the other pool.
+    runs-on: >-
+      ${{ fromJSON(inputs.pool == 'host' && vars.CI_HOST_RUNNER
+      || inputs.pool == 'vm' && vars.CI_VM_RUNNER || 'null') }}
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - run: echo "The job ran on this pool."

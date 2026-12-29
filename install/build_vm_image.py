@@ -29,6 +29,7 @@ from .install_common import (
 from .install_runner import RUNNER_SHA256, RUNNER_VERSION
 
 VIRT_CUSTOMIZE = "/usr/bin/virt-customize"
+VIRT_CAT = "/usr/bin/virt-cat"
 BASE_GIB = vm_controller.MIN_DISK_GIB
 GUEST_UNIT = "engsys-vm-guest.service"
 GUEST_PROGRAM = "/usr/local/lib/engsys/vm_guest.py"
@@ -57,7 +58,68 @@ MASKED = (
     "unattended-upgrades.service",
     "apt-daily.timer",
     "apt-daily-upgrade.timer",
+    # Crash dumps: a single-use guest is thrown away, so nothing would read them, and a dump
+    # can hold the job's tokens. A crash kernel also takes memory away from the job.
+    "apport.service",
+    "apport-autoreport.path",
+    "apport-autoreport.service",
+    "apport-forward.socket",
+    "kdump-tools.service",
+    "kdump-tools-dump.service",
+    "systemd-coredump.socket",
+    "whoopsie.service",
+    # Services and timers that a single job never needs: they take memory and CPU from it.
+    "cron.service",
+    "atd.service",
+    "dpkg-db-backup.timer",
+    "e2scrub_all.timer",
+    "e2scrub_reap.service",
+    "fstrim.timer",
+    "fwupd-refresh.timer",
+    "iscsid.service",
+    "iscsid.socket",
+    "logrotate.timer",
+    "man-db.timer",
+    "ModemManager.service",
+    "motd-news.timer",
+    "multipathd.service",
+    "multipathd.socket",
+    "open-iscsi.service",
+    "packagekit.service",
+    "rsyslog.service",
+    "udisks2.service",
+    "update-notifier-download.timer",
+    "update-notifier-motd.timer",
 )
+# The packages that reserve memory for a crash kernel, removed if the cloud image has them.
+# The crash reporter stays installed, because the server metapackage depends on it: its
+# services are masked and the core pattern below replaces its own.
+CRASH_PACKAGES = ("kdump-tools", "linux-crashdump")
+GRUB_BOOT = "/boot/grub"
+# Make sure that no boot entry reserves memory for a crash kernel. The crash-kernel packages
+# add the reservation through their own GRUB file, which purging them removes, so a
+# regeneration drops it. The check reads every line of grub.cfg that is not a comment,
+# continued lines included. It does not read custom.cfg or files that grub.cfg sources, which
+# a cloud image does not have. If the reservation remains, the build stops: the GRUB settings
+# need a manual edit.
+NO_CRASH_KERNEL = f"""set -e
+reserved() {{
+  if [ ! -r {GRUB_BOOT}/grub.cfg ]; then echo "Cannot read the GRUB configuration." >&2; exit 2; fi
+  status=0
+  grep -v -E '^[[:space:]]*#' {GRUB_BOOT}/grub.cfg | grep -q 'crashkernel=' || status=$?
+  [ "$status" -eq 0 ]
+}}
+if reserved; then update-grub; fi
+if reserved; then
+  echo "A boot entry still reserves memory for a crash kernel." >&2
+  echo "Remove crashkernel= from the GRUB settings in the cloud image." >&2
+  exit 1
+fi
+"""
+# No process writes a core file, including the container engine, whose unit raises its limit.
+NO_CORE_SYSCTL = "kernel.core_pattern=|/bin/false\nfs.suid_dumpable=0\n"
+NO_CORE_LIMIT = "[Manager]\nDefaultLimitCORE=0\n"
+REPORT = "/var/lib/engsys/image-report.txt"
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,63}")
 
 
@@ -140,6 +202,16 @@ def customize(stage: Path, packages: tuple[str, ...]) -> list[str]:
         "--run-command",
         f"systemctl enable {GUEST_UNIT}",
         "--run-command",
+        remove_packages(CRASH_PACKAGES),
+        "--run-command",
+        NO_CRASH_KERNEL,
+        "--write",
+        f"/etc/sysctl.d/99-engsys-no-core-dumps.conf:{NO_CORE_SYSCTL}",
+        "--mkdir",
+        "/etc/systemd/system.conf.d",
+        "--write",
+        f"/etc/systemd/system.conf.d/99-engsys-no-core-dumps.conf:{NO_CORE_LIMIT}",
+        "--run-command",
         "systemctl mask " + " ".join(MASKED),
         # The guest program starts Docker after it configures the network, so Docker never
         # picks an address range that overlaps the guest's uplink.
@@ -153,7 +225,67 @@ def customize(stage: Path, packages: tuple[str, ...]) -> list[str]:
         "apt-get clean",
         "--truncate",
         "/etc/machine-id",
+        # Last, so it shows what the finished image starts at boot.
+        "--run-command",
+        report(),
     ]
+
+
+def remove_packages(names: tuple[str, ...]) -> str:
+    """A guest command that purges those of the packages that are installed, and no others.
+
+    dpkg refuses to remove a package that another one needs, so the build stops instead of
+    removing more than the list. A failed package query stops it too.
+    """
+    return f"""set -e
+installed=
+for name in {" ".join(names)}; do
+  status=0
+  state=$(dpkg-query -W -f='${{db:Status-Status}}' "$name") || status=$?
+  if [ "$status" -eq 0 ]; then
+    if [ "$state" = installed ]; then installed="$installed $name"; fi
+  elif [ "$status" -ne 1 ]; then
+    echo "Cannot query the package $name." >&2
+    exit "$status"
+  fi
+done
+if [ -n "$installed" ]; then dpkg --purge $installed; fi
+"""
+
+
+REPORT_UNITS = "Enabled unit files:"
+REPORT_KERNEL = "Boot entries in grub.cfg and their kernel lines:"
+
+
+def report() -> str:
+    """A guest command that records the unit files the image enables and its kernel lines.
+
+    It stops on any error, and on a list that lacks the guest's own unit.
+    """
+    folder = Path(REPORT).parent
+    return f"""set -e
+mkdir -p {folder}
+scratch=$(mktemp -d)
+systemctl list-unit-files --state=enabled --no-legend --no-pager > "$scratch/units"
+grep -q '^{GUEST_UNIT.replace(".", "[.]")}[[:space:]]' "$scratch/units"
+grep -E '^[[:space:]]*(menuentry|submenu|linux)[[:space:]]' {GRUB_BOOT}/grub.cfg > "$scratch/kernel"
+{{
+  echo '{REPORT_UNITS}'
+  awk '{{print "  " $1}}' "$scratch/units"
+  echo '{REPORT_KERNEL}'
+  sed 's/^[[:space:]]*/  /' "$scratch/kernel"
+}} > {REPORT}
+rm -r "$scratch"
+"""
+
+
+def checked_report(text: str) -> str:
+    """The report as virt-cat read it, if it has both sections and lists the guest's unit."""
+    units, _, kernel = text.partition(f"{REPORT_KERNEL}\n")
+    complete = units.startswith(f"{REPORT_UNITS}\n") and f"  {GUEST_UNIT}\n" in units
+    if not complete or not any(line.lstrip().startswith("linux ") for line in kernel.splitlines()):
+        raise InstallError(f"The image report in {REPORT} is incomplete.")
+    return text
 
 
 def sha256(path: Path) -> str:
@@ -168,7 +300,7 @@ def build(values: dict[str, str], *, apply: bool, source: Path, now: datetime) -
     print(f"Actions runner {RUNNER_VERSION}; packages: {', '.join(packages)}")
     if not apply:
         return target
-    for tool in (VIRT_CUSTOMIZE, vm_launcher.QEMU_IMG):
+    for tool in (VIRT_CUSTOMIZE, VIRT_CAT, vm_launcher.QEMU_IMG):
         if not Path(tool).is_file():
             raise InstallError(f"{tool} is missing: install libguestfs-tools and qemu-utils.")
     # The image directory is closed to the operator, so look as root.
@@ -192,6 +324,10 @@ def build(values: dict[str, str], *, apply: bool, source: Path, now: datetime) -
         command(vm_launcher.QEMU_IMG, "resize", "-q", str(work), f"{BASE_GIB}G")
         command(*customize(stage, packages), sudo=True)
         built = sha256(work)
+        print(
+            checked_report(command(VIRT_CAT, "-a", str(work), REPORT, sudo=True, capture=True)),
+            end="",
+        )
         command(
             "install", "-m", "0640", "-o", "root", "-g", group, str(work), str(target), sudo=True
         )

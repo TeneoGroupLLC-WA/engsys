@@ -25,9 +25,9 @@ sudo ln -sT /usr/bin/bsdtar /etc/engsys/runners/example-org/tar
 
 Prefer the [VM runner pool](vm-runners.md) for public repositories. Use a host listener only for default-branch jobs, when the VM overhead matters more than a separate kernel.
 
-Create a dedicated organization runner group. Select just the enrolled repository and allow public access on that group. Restrict workflows to `OWNER/REPO/.github/workflows/pilot-ci.yml@refs/heads/DEFAULT-BRANCH` and verify the default branch is protected. Keep pull request workflows on GitHub-hosted runners or, when enabled, on the separate [VM runner pool](vm-runners.md#routing-for-a-public-repository). [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
+Create a dedicated organization runner group. Select just the enrolled repository and allow public access on that group. Restrict workflows to the reviewed workflows that use the group, each as `OWNER/REPO/.github/workflows/NAME.yml@refs/heads/DEFAULT-BRANCH`, and verify the default branch is protected. Keep pull request workflows on GitHub-hosted runners or, when enabled, on the separate [VM runner pool](vm-runners.md#routing-for-a-public-repository). [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
-Set `ENGSYS_GITHUB_RUNNER_GROUP` in the host's settings and the repository's Actions variables. Set `ENGSYS_RUNNER_LABEL` and the comma-separated `ENGSYS_RUNNER_OPERATORS` Actions variable. The hosted gate requires both the original dispatcher and the rerun initiator to be named operators. Use the organization's runner registration token for the configured group. Confirm the runner appears in that group before dispatching the workflow.
+Set `ENGSYS_GITHUB_RUNNER_GROUP` in the host's settings and the repository's Actions variables. Set the `ENGSYS_RUNNER_LABEL` Actions variable. Use the organization's runner registration token for the configured group. Confirm the runner appears in that group before dispatching the workflow.
 
 ## Protect the CI definition when pull requests use the runner
 
@@ -117,7 +117,7 @@ Create only the pilot directory initially. The installer stages program files an
 1. **Preview.** Read the owner-only settings file and show the runner name, repository, paths, identity, and resource limits. Verify the mount, UUID, available storage, and the proposed UID and GID. Refuse symlinks, unexpected ownership, and storage paths outside the validated mount. An existing identity can be reused when the installer has a root-owned record and the configured UID, GID, home, and group membership still match. Inspect GitHub for a registration already using the intended label. If replacing a registration, drain it, retain bounded diagnostics, and confirm its removal before creating the replacement.
 2. **Install.** Verify pinned runner and scan-tool releases and install under the validated runner directory. Create a non-login account with a private primary group. Populate the tree behind a root-only directory and hand off the writable subtrees when the copy is complete. Bind the root-owned unit to the mount. Check its UUID and writable state at startup and periodically while the listener runs. Apply CPU, memory, task, and log limits, and configure the free-space reserve. Verify the service's read and write boundaries and network access before enrollment. [systemd unit dependencies](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
 3. **Register.** Prompt the operator for a short-lived registration token from the approved repository or organization. Deliver it through the configurator's protected input, keeping it out of arguments, history, and logs. Register the dedicated label and disable automatic binary updates for the checksum-pinned package. The root-owned control directory records the attempt before the configurator starts. The listener requires a ready marker written after the credentials have been sealed. Keep GitHub App keys, operator SSH keys, and deployment credentials outside the service's accessible paths. If a registration is interrupted, reconcile its GitHub entry and locally staged credential state before clearing the attempt marker. If credentials are sealed and the service fails to start, inspect the named service and policy journal before restarting. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
-4. **Start and smoke-test.** Confirm the runner is online and its label exactly matches `ENGSYS_RUNNER_LABEL` in GitHub. Set `ENGSYS_MUTATION_SHARDS_PER_RUNNER=4` for the pilot. Verify the automatic run on protected `main` or dispatch the reviewed workflow manually. Check the exact checkout SHA, distinct check results, the hosted aggregate gate, and at most four active mutation shard workers within the single active job. Require the three self-hosted test checks and the aggregate gate for [promotion](deployment.md#protect-the-deployment-branch) after verifying their names and source.
+4. **Start and smoke-test.** Confirm the runner is online and its label exactly matches `ENGSYS_RUNNER_LABEL` in GitHub. Set the mutation variables in the [configuration contract](configuration.md) from the runner's measured capacity. Verify the automatic run on protected `main` or dispatch the reviewed workflow manually. Check the exact checkout SHA, distinct check results, the hosted gate, and no more shard workers in one mutation job than `ENGSYS_MUTATION_SHARDS_PER_JOB`. Require the gates on `main` after verifying their names and source. [Promotion](deployment.md#protect-the-deployment-branch) to `prod` requires only the verifier's check.
 
 ## Verify before expanding
 
@@ -165,6 +165,61 @@ Preview, prepare, and register that instance with a token for the same repositor
 To expand an organization pool, use the same `ENGSYS_GITHUB_RUNNER_GROUP` and `ENGSYS_RUNNER_LABEL` for each new instance. For example, each listener in the example organization pool sets `ENGSYS_GITHUB_RUNNER_GROUP=example-ci-pool` and `ENGSYS_RUNNER_LABEL=engsys-example-ci`. Register with a token for that organization and keep the group's existing repository and workflow access policy.
 
 With four host slots and at least four idle listeners matching one repository, four of its six independent jobs can run and two wait. If a second repository also submits three jobs, four jobs can execute across the two pools when enough matching listeners are available. The other five wait in GitHub or at the host admission hook. The host limit controls how many jobs start, and each completed job releases a slot for the next eligible job. Check the running count and queued jobs with a burst of smoke jobs before moving required workflows to the pool.
+
+## Retire a listener
+
+Retire a listener when a repository needs fewer of them, for example to go from two listeners to one. Run each command on its own, and use the listener's own names in place of the examples. In the examples, the listener's units start with `engsys-example-person--second-project-02-runner`, and its control directory is `/etc/engsys/runners/example-person--second-project-02-runner`.
+
+1. If the [deploy service](deployment.md#deploy-the-engsys-host-services) holds the listener's settings, remove its `runner-NAME.env` from `/etc/engsys/deploy` first. Otherwise the next deploy sees the retired listener's missing files as drift and installs them again.
+2. Pause the listener, so that it cannot take a new job. Wait one minute, which is longer than GitHub's job poll. Then make sure that GitHub's list of runners shows it as idle. If it shows a job, thaw it with `sudo systemctl thaw` on the same unit, and try again later.
+
+   ```bash
+   sudo systemctl freeze engsys-example-person--second-project-02-runner.service
+   ```
+
+3. Kill the paused listener, then stop its units. A plain stop first resumes the listener, and a job that GitHub hands over in that moment would be cancelled. Name each unit, because a pattern can also match another listener whose name starts the same way.
+
+   ```bash
+   sudo systemctl kill --signal=SIGKILL engsys-example-person--second-project-02-runner.service
+   sudo systemctl stop engsys-example-person--second-project-02-runner{,-watch,-egress}.service
+   sudo systemctl stop engsys-example-person--second-project-02-runner-watch.timer
+   ```
+
+4. Turn off the listener at boot.
+
+   ```bash
+   sudo systemctl disable engsys-example-person--second-project-02-runner.service
+   ```
+
+5. If the listener has the Prometheus collector, stop and turn off its timer, then remove its last metrics file, `<unit>.prom`, from the directory that `ENGSYS_METRICS_TEXTFILE_DIR` names. The example uses `/var/lib/prometheus/node-exporter`. Otherwise the exporter keeps publishing the retired listener as active.
+
+   ```bash
+   sudo systemctl disable --now engsys-example-person--second-project-02-runner-metrics.timer
+   sudo rm /var/lib/prometheus/node-exporter/engsys-example-person--second-project-02-runner.prom
+   ```
+
+6. In the repository's or organization's runner settings, open the runner, which now shows as offline, and remove it. GitHub removes an offline runner without a token.
+7. Read the name of the listener's own firewall table from the first line of its fragment, which is `destroy table inet engsys_<hash>`. The name is `engsys_` and the first 24 hex digits of the SHA-256 of the listener's control directory name, so the listeners' tables look alike.
+
+   ```bash
+   sudo head -n 1 /etc/engsys/runners/example-person--second-project-02-runner/egress.nft
+   ```
+
+8. Remove the fragment, so that the host firewall no longer loads it.
+
+   ```bash
+   sudo rm /etc/engsys/runners/example-person--second-project-02-runner/egress.nft
+   ```
+
+9. Delete only that table, then make sure that `sudo nft list tables` no longer lists it.
+
+   ```bash
+   sudo nft delete table inet engsys_0123456789abcdef01234567
+   ```
+
+10. Reduce `ENGSYS_RUNNER_SLOTS` if it was sized for more listeners, as in [Limit concurrent jobs across the host](#limit-concurrent-jobs-across-the-host).
+
+Keep the listener's Linux account until no process and no file on the runner mount belong to it, so that its UID is not reused while anything still uses it. The order follows the rule in [Prepare the host firewall](#prepare-the-host-firewall): remove the registration and stop the units before removing the fragment, and remove the table before releasing the UID.
 
 ## Enable private loopback for tests
 
@@ -250,7 +305,7 @@ PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env
 PYTHONPATH=src python3 -B -m install.build_vm_image --env-file .env --apply
 ```
 
-The builder checks both downloads against their digests and writes `base-<UTC time>.qcow2` next to `ENGSYS_VM_IMAGE`, readable by `ENGSYS_VM_GROUP`. It prints the new `ENGSYS_VM_IMAGE` and `ENGSYS_VM_IMAGE_SHA256`. Put them in `.env` and rerun the VM installer with `--apply --restart`, which waits for running VM jobs to finish. Keep the previous image until the new one has run jobs, so you can roll back by restoring its two settings. Never replace or edit an image file in place: running VMs read it as their backing file, and the controller verifies a file only before it boots it.
+The builder checks both downloads against their digests and writes `base-<UTC time>.qcow2` next to `ENGSYS_VM_IMAGE`, readable by `ENGSYS_VM_GROUP`. It prints the unit files that the image enables, and each boot entry in `grub.cfg` with its kernel line. It stops if it cannot read them. Read them before you use the image: a unit that a job does not need takes memory from every job. It then prints the new `ENGSYS_VM_IMAGE` and `ENGSYS_VM_IMAGE_SHA256`. Put them in `.env` and rerun the VM installer with `--apply --restart`, which waits for running VM jobs to finish. Keep the previous image until the new one has run jobs, so you can roll back by restoring its two settings. Never replace or edit an image file in place: running VMs read it as their backing file, and the controller verifies a file only before it boots it.
 
 Check the VM network at any time with `sudo python3 -I /usr/local/lib/engsys/vm/engsys-vm.pyz network check`.
 

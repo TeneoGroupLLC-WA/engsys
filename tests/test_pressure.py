@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import signal
 import subprocess
@@ -7,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from install import pressure
+from install import pressure, vm_launcher
 
 TOTAL = 32 * 1024
 
@@ -593,8 +594,15 @@ def test_metrics_report_pools_and_signals():
     assert "memory_available" not in empty
 
 
+def test_running_vms_pattern_matches_the_launchers_unit_names():
+    for slot in (0, 3, 15):
+        assert fnmatch.fnmatchcase(vm_launcher.unit(slot), pressure.VM_UNITS)
+    assert not fnmatch.fnmatchcase("engsys-vm.service", pressure.VM_UNITS)
+    assert not fnmatch.fnmatchcase("engsys-vm-network.service", pressure.VM_UNITS)
+
+
 def test_running_vms_counts_listed_units(monkeypatch):
-    result = Mock(stdout="engsys-vm-slot-0.service loaded active running x\n\n  \nb\n")
+    result = Mock(stdout="engsys-vm-slot0.service loaded active running x\n\n  \nb\n")
     runner = Mock(return_value=result)
     monkeypatch.setattr(pressure.subprocess, "run", runner)
     assert pressure.running_vms() == 2
@@ -604,7 +612,7 @@ def test_running_vms_counts_listed_units(monkeypatch):
         "--plain",
         "--no-legend",
         "--state=active,activating,deactivating",
-        "engsys-vm-slot-*.service",
+        "engsys-vm-slot*.service",
     )
     assert runner.call_args.kwargs == {
         "check": True,

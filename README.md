@@ -1,12 +1,12 @@
 # engsys
 
-`engsys` is a Python toolkit and deployment standard for running CI/CD on infrastructure you control. Its first goal is to move the expensive work for trusted private projects to self-hosted GitHub Actions runners while keeping individual results visible in GitHub.
+`engsys` is a Python toolkit and deployment standard for running CI/CD on machines that you control. It moves as many GitHub Actions jobs as it can to your own runners, because they are faster and cost less, and GitHub still shows each result. Your own work and your releases run on your runners. A pull request from a fork always runs on GitHub's runners. The [overview](docs/overview.md) explains what engsys does and why.
 
-Each Ubuntu `systemd` runner executes one job at a time under a dedicated Linux account, workspace, and network policy. Lint, formatting, type checks, security scans, unit tests, coverage, and mutation tests each report separately. Mutation testing can use multiple shards inside one job and can focus on changed functions. Multiple repository registrations under a personal GitHub account can share the host and its job limit.
+engsys has two runner pools. Host runners stay up between jobs, and each runs one job at a time under its own Linux account, workspace, and network policy. VM runners start a fresh virtual machine for each job. A public repository runs its code only on VM runners, because anyone can open a pull request to it. Lint, formatting, type checks, security scans, unit tests, coverage, and mutation tests each report as a separate check. Mutation testing can run several shards inside one job and split the shards across jobs, and it can test only the changed functions. Several repositories registered under a personal GitHub account can share one host and its job limit.
 
 This public repository publishes the tooling and reference design. Use repository-scoped runners for approved private repositories. Public repositories require a dedicated organization runner group restricted to the reviewed workflow on the protected default branch. Keep credentials, host configuration, and enrollment records in your private deployment workspace. [Runner access and deployment configuration](docs/configuration.md)
 
-The deployment design advances a release branch to an already verified commit on the source branch, then has a read-only deploy runner sync and load that exact revision. Standalone model-assisted code review is planned as a separate service.
+A release is a pull request from the source branch into the deployment branch. A release check makes sure that the source branch's CI passed for that exact commit, and a maintainer approves the release. Each host then fetches the deployment branch with a read-only credential and installs it. Standalone model-assisted code review is planned as a separate service.
 
 ## Run the pilot checks locally
 
@@ -28,11 +28,11 @@ uv run --locked engsys mutation --report .engsys/mutation.json
 
 Run unit tests before coverage to create fresh evidence. The thresholds are 90% line coverage and 85% mutation score. A full mutation run works on a copy of the source checkout. For a committed diff, run `engsys mutation --scope functions --base <full-base-sha> --report .engsys/mutation.json`. Use `--scope files` for the whole-changed-file backstop. Use the same scope and base with `mutation-score` to recompute the plan before reading a saved report. `--shards` and `--parallel` default to one.
 
-Public pull requests require `PR unit tests`, `PR coverage`, and `PR mutation score` before merge. They run in order on standard GitHub-hosted runners. A failed check blocks merge and skips the remaining dependent jobs. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+Two workflows check each pull request into `main`. `PR file checks` (`data-checks.yml`) reads the pull request's files as data and never runs them. `Tests and quality` (`ci.yml`) runs the code on the VM pool, or on GitHub-hosted runners for a fork's pull request. The `main` ruleset requires each workflow's gate, `File checks gate` and `Tests and quality gate`, and each gate fails unless every job it needs passed. Each job still reports its own check, so a failure shows which check failed. [CI/CD for engsys](docs/ci-cd-engsys.md)
 
-The `Pilot CI` workflow runs after each push to protected `main` and supports manual dispatch from the same branch. GitHub hosts routing validation and the aggregate `CI gate`. The self-hosted runner reports each work job separately. `Unit tests` must pass before `Coverage` checks the 90% threshold. When coverage passes, `Mutation tests` checks the 85% score. Promotion requires all three checks on the candidate commit. [Deployment branch protection](docs/deployment.md#protect-the-deployment-branch)
+`Tests and quality` also runs after each push to protected `main`, weekly, and by manual dispatch. On `main` it adds the static checks. `Unit tests` makes the coverage report, `Coverage threshold` checks it against 90%, and `Mutation score threshold` checks the mutation jobs against 85%. Promotion to `prod` requires one check, `engsys / main CI verified`, which confirms that the push run on the candidate commit passed. [Deployment branch protection](docs/deployment.md#protect-the-deployment-branch)
 
-Configure `ENGSYS_RUNNER_LABEL` and confirm runner access before enabling the workflow. Use the Actions variables to [set mutation concurrency, total shards, and the ceiling](docs/configuration.md#override-mutation-shard-defaults). Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. Hosted jobs draw from the included GitHub Actions allowance in private repositories. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+Configure the routing variables in the [configuration contract](docs/configuration.md) and confirm runner access before enabling the workflows. Coverage uses the report from the same workflow run and revision, so the coverage job can be rerun on its own. Hosted jobs draw from the included GitHub Actions allowance in private repositories. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
 
 ## Install a runner for an enrolled repository
 
@@ -46,6 +46,8 @@ Use the [host installation runbook](docs/installation.md) to preview, prepare, a
 - [Workflow contracts and implementation sequence](docs/technical-design.md)
 - [Fast-forward promotion and pull deployment](docs/deployment.md)
 - [Diff-scoped mutation testing](docs/mutation.md)
+- [Overview](docs/overview.md)
+- [CI/CD guidance](docs/ci-cd.md), [how engsys follows it](docs/ci-cd-engsys.md), and [a CI setup guide with starter workflows](docs/ci-setup-guide.md)
 - [Prometheus metrics and log retention](docs/operations.md)
 - [CI tool inventory](docs/tooling.md)
 - [Standalone code review with local models and Codex](docs/code-review.md)

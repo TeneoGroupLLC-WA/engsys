@@ -21,15 +21,15 @@ A pull request controls its own workflow file. A job in a `pull_request` workflo
 
 ## Human oversight
 
-Human attention is scarce, so people approve only what is high-risk. **The automated reviewer approves every pull request to the default branch.** A person is added on top of it for restricted paths and escalations, never instead of it. Otherwise a restricted change could merge with no system check.
+Human attention is scarce, so people approve only what is high-risk. The pipeline's own controls are mechanical: the gates, the threshold check, code owner review of restricted paths, and the release check. A repository can add an automated reviewer as a layer on top of the pipeline. engsys does not include one, and nothing in the pipeline depends on one. Without a reviewer, a person approves every pull request to the default branch. With one, the reviewer approves every pull request to the default branch, and a person is added on top of it for restricted paths and escalations, never instead of it. Otherwise a restricted change could merge with no review.
 
-| Change | Who approves |
-| --- | --- |
-| Pull request to the default branch that touches no restricted path | The automated reviewer |
-| Pull request to the default branch that touches a restricted path | The automated reviewer and a code owner |
-| Pull request that the automated reviewer escalates | The automated reviewer and a person |
-| Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes |
-| Deployment after that merge | Nobody: each host pulls the deployment branch and installs it |
+| Change | Who approves, without an automated reviewer | Who approves, with one |
+| --- | --- | --- |
+| Pull request to the default branch that touches no restricted path | A maintainer | The automated reviewer |
+| Pull request to the default branch that touches a restricted path | A code owner | The automated reviewer and a code owner |
+| Pull request that the automated reviewer escalates | Not applicable | The automated reviewer and a person |
+| Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes | The same |
+| Deployment after that merge | Nobody: each host pulls the deployment branch and installs it | The same |
 
 **Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards. A repository may name a planned break-glass case that its gates cannot pass by design, such as engsys's toolchain updates. That pull request stays minimal and explains the bypass before it merges.
 
@@ -43,20 +43,28 @@ Human attention is scarce, so people approve only what is high-risk. **The autom
 - gate settings, meaning thresholds and check configuration;
 - the code that computes gate results;
 - promotion and deployment code;
-- the automated reviewer's own rules.
+- the automated reviewer's own rules, if the repository has a reviewer.
 
 `CODEOWNERS` lists them, and the default branch requires code owner review, so the rule is mechanical, not the reviewer's judgement. Keep the list narrow: everything else still reaches a person at release.
 
 **The release approval must not depend on which files changed.** A deployment branch shares `CODEOWNERS` with the default branch, so code owner review alone would let a release that touches no restricted path through without a person. The deployment branch's ruleset therefore requires the maintainers as reviewers for every file. Prove it with a test promotion that touches no restricted path.
 
-**The automated reviewer** must meet these conditions:
+**An automated reviewer**, if a repository adds one, must meet these conditions:
 - It has its own identity, an App separate from the author's.
-- It approves through a required check, `reviewer approved`, that only its App posts. The default branch's ruleset requires that check with the App as its only accepted source. Approvals counted by number are not enough: GitHub counts any eligible approval, so one from a code owner alone would satisfy "an approval from the reviewer or a person". A workflow must never post the check, because a pull request can add a workflow job with the same name.
+- It approves through a required check that only its App posts. The layer chooses the check's name. The default branch's ruleset requires that check with the App as its only accepted source. Approvals counted by number are not enough: GitHub counts any eligible approval, so one from a code owner alone would satisfy "an approval from the reviewer or a person". A workflow must never post the check, because a pull request can add a workflow job with the same name.
 - The check passes only when the reviewer has approved the current head and a person has approved any escalation of that head. It fails closed: a new push, or a missing or incomplete review, makes it fail until the reviewer reviews again.
 - It escalates by requesting changes and requesting a person's review. An escalated head stays blocked by the check even if the review request is removed. Restrict who can dismiss reviews, or anyone with write access can dismiss the requested changes: turn on the pull request rule's dismissal restriction and allow only the maintainers and the reviewer's App, which must dismiss its own requested changes. The check stays the binding control either way.
 - It escalates every pull request from a fork, because a path rule cannot catch a malicious change elsewhere, such as in a lockfile.
 - Its check counts on the default branch and never on a deployment branch.
 - It leaves a record of each decision.
+
+**Adding a reviewer** changes the default branch's ruleset in this order:
+1. Narrow `CODEOWNERS` to the restricted paths. Today it may cover every file, and then code owner review would send every pull request to a maintainer.
+2. Require code owner review, so a person still approves each change to a restricted path.
+3. Require the reviewer's check, with its App as the only accepted source, and remove the general approval count. A reviewer that only posts a check gives no approval, so the count would still send every pull request to a person.
+4. Restrict review dismissal to the maintainers and the reviewer's App.
+
+To remove the layer, undo the steps in the opposite order. Restore the approval count before you remove the reviewer's check, so no pull request merges with neither.
 
 *Proposed, pending the pilot:* these GitHub settings (the App-sourced check, review dismissal restrictions, and code owner review on restricted paths alongside it) are being piloted, in engsys and another repository. Treat them as proposed until the pilot's tests pass. The approval rule itself is settled. During the pilot, a repository may keep `CODEOWNERS` covering every file: that is a rollout step, not a conflict with this guidance.
 
@@ -66,8 +74,8 @@ This is safe because a pull request's code executes only on single-use runners, 
 
 | Runner | Lifetime | Use |
 | --- | --- | --- |
-| GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, and a public repository's jobs during a [fallback](#fallback). |
-| VM pool | One job, then destroyed | Every job of a public repository that executes repository code, on every event, and any job that needs root, a container engine, or netlink, which the host sandbox blocks. |
+| GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, every job of a pull request from a fork, and every job during a [fallback](#fallback), in a public, private, or internal repository. |
+| VM pool | One job, then destroyed | Every job of a public repository that executes repository code, on every event except a fork's pull request, and any job that needs root, a container engine, or netlink, which the host sandbox blocks. |
 | Host pool | Persistent | A public repository's data checks, which read files with trusted tools, and a private repository's jobs that need no root-like privileges. |
 
 On the host pool, never share a runner account across organizations, and keep public and private repositories on separate listeners. A listener registered to an organization serves every repository its runner group allows, under one account, so those repositories' jobs may reach each other's leftover files. One account per repository is a later improvement.
@@ -95,7 +103,8 @@ A guard job runs first, on a GitHub-hosted runner, and picks the runner for each
 | Case | Runner |
 | --- | --- |
 | The job needs Windows or macOS | GitHub-hosted |
-| A public repository while a fallback is active | GitHub-hosted |
+| Any repository, public, private, or internal, while a fallback is active | GitHub-hosted |
+| A pull request from a fork, on any pull request event ([decision 7](architecture.md#decision-7--run-outsiders-pull-requests-on-github-hosted-runners)) | GitHub-hosted |
 | A repository outside an organization | GitHub-hosted |
 | The job needs root, a container engine, or netlink | VM pool |
 | A private or internal repository | Host pool |
@@ -104,7 +113,7 @@ A guard job runs first, on a GitHub-hosted runner, and picks the runner for each
 
 ### Routing guard
 
-The guard is one job at the start of every workflow that has lane jobs. Its name is unique to its workflow, for example `Route (data)` and `Route (code)`.
+The guard is one job at the start of every workflow that has lane jobs. engsys names it `Choose runners` in each workflow. A ruleset matches a required check by its job name alone, so two workflows' jobs with one name would satisfy one required check. That is safe for the guard only because no ruleset requires it. Give every required job a name that no other workflow uses.
 
 - **Its code** is one standalone Python script that uses only the standard library, so it needs no `uv sync` and no import path. On a pull request, the guard checks out the default branch into its own directory and runs the script from there with `python3 -I`. It never runs code from the pull request.
 - **Its inputs** are the event context and Actions variables: the repository's visibility and owner type, the event name, the ref and whether it is protected, the labels and runner groups of each pool, the fallback variables, and the mutation settings. Event fields reach the script through `env:`, never through `${{ }}` inside a `run:` step, because a branch name can carry shell commands.
@@ -141,11 +150,11 @@ The data-only lane runs short checks of a pull request on the persistent runners
 4. **The files are inert.** Do not use a checkout action for the pull request's files. Fetch the pull request's commit into a fresh repository with Git's system and global settings disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`). List its tree from Git objects, and refuse the run if the tree holds a symbolic link or a submodule. Write out only regular files, without filters, text conversion, or Git LFS, so no attribute in the pull request can make Git run a command. Check the written files for links again before any tool runs.
 5. **The job has no authority.** Set `permissions: {}` for the workflow, and grant `contents: read` only to a job that needs it. Give the job no secrets and no deployment environment: a `pull_request_target` run's ref is the default branch, so an environment limited to the default branch would admit it.
 6. **The job cannot reach the runner's own state.** Run job processes so that they cannot read the runner's registration or credentials. Give each job a fresh home and temporary directory, no cache, and bounded output. Run every tool that can print what it finds with redaction on.
-7. **Its results are required.** One always-evaluated job, `Data-only gate`, checks every lane job expected for the event and fails unless each one concluded `success`. A skipped job fails it too, because GitHub reports a skipped job as passing to a required check. Require it on the default branch.
+7. **Its results are required.** One always-evaluated job, `File checks gate`, checks every lane job expected for the event and fails unless each one concluded `success`. A skipped job fails it too, because GitHub reports a skipped job as passing to a required check. Require it on the default branch.
 8. **The event is allowed for the lane's workflows only.** GitHub blocks `pull_request_target` on affected public repositories by default, unless an Actions policy allows it. Create an Actions policy at the repository or organization, under **Settings → Actions → Policies**:
    - **Enforcement:** Active.
    - **Workflows:** each workflow file that uses `pull_request_target`, by its exact path: the lane's workflows, and any other check that runs from the default branch, such as a secret-holding check or a promotion check. Never target every workflow: the event list is an allowlist, and it would block every other event for the workflows it targets.
-   - **Restrict events:** `pull_request_target`.
+   - **Restrict events:** `pull_request_target`, plus `workflow_run` when a promotion check also runs again after the default branch's CI is rerun or finishes.
 
    An organization's existing policy may already apply, so check the policy in force for each repository.
 
@@ -163,7 +172,7 @@ A repository requires its gate jobs, not each job. Each gate runs always (`if: a
 
 GitHub matches a required check by name, so any workflow in the repository can report a check with a gate's name. A pull request can add one to its own workflow. The gates therefore stop mistakes, not attacks:
 
-- `Data-only gate` comes from the default branch's workflow.
+- `File checks gate` comes from the default branch's workflow.
 - The code lane's gate comes from the `pull_request` workflow, which the pull request can edit.
 
 Against a pull request that edits or imitates a gate, the controls are code owner review, because workflows and gate settings are restricted paths, and a threshold check. The threshold check fails when a pull request lowers a coverage, mutation, or other quality threshold. A code owner's approval clears it, so a justified change can still merge. A later release adds a check that only an App can post, after it verifies the run's workflow, revision, attempt, and expected jobs. Promotion already relies on such a check.
@@ -191,14 +200,16 @@ Each mutation job runs its shards in parallel, each in its own workspace. An alw
 
 ## Fallback
 
-Public repositories fall back to GitHub-hosted runners when the self-hosted runners are down. Self-hosted runners are faster, and GitHub-hosted runners keep work moving meanwhile. Private repositories have no fallback: their jobs wait.
+Repositories fall back to GitHub-hosted runners when the self-hosted runners are down, whatever their visibility: public, private, and internal repositories wait on the same pools, so they fall back the same way. Self-hosted runners are faster, and GitHub-hosted runners keep work moving meanwhile. A public repository's GitHub-hosted jobs cost nothing. A private or internal repository's fallback uses the account's included GitHub-hosted minutes, and minutes beyond them are billed. [GitHub Actions billing](https://docs.github.com/en/actions/concepts/billing-and-usage)
 
 1. A monitor runs on the monitoring host, the machine that already scrapes the pools' metrics, on hardware separate from the runners. It reads the metrics that the [operations guide](operations.md) defines and the GitHub API, and decides that a pool is down by the conditions below.
-2. When a pool is down, the monitor sets the Actions variable `ENGSYS_FALLBACK` to `true` in each public enrolled repository. The guard then routes every new run of that repository to GitHub-hosted runners. Job and check names stay the same, so required checks need no change.
+2. When a pool is down, the monitor sets the Actions variable `ENGSYS_FALLBACK` to `true` in each covered repository, public, private, or internal. The guard then routes every new run of that repository to GitHub-hosted runners. Job and check names stay the same, so required checks need no change.
 3. The monitor then restarts waiting runs as described in [Restarting waiting runs](#restarting-waiting-runs).
 4. While the fallback is active, the monitor runs a canary job on each pool at a configured interval. A pool is healthy again when its canary has passed and no down condition has held for `RECOVER_SEC` (default 900). The monitor then deletes `ENGSYS_FALLBACK`. Running jobs finish where they are.
 
 An operator forces a fallback, for example for planned maintenance, by setting `ENGSYS_FALLBACK_FORCE` to `true`. The monitor never sets or deletes it.
+
+A fallback needs `ENGSYS_HOSTED_LABEL`. When either fallback variable is `true` and the label is missing, the guard fails the run with an error that names the label, rather than send its jobs to the pool that is down.
 
 ### When a pool is down
 
@@ -228,7 +239,7 @@ Restarting is a recovery step, so it follows a fixed procedure:
 
 ### The monitor
 
-engsys builds the monitor as a shared platform component, with its own installer, tests, and gates. One monitor serves every public repository that the pools serve.
+engsys builds the monitor as a shared platform component, with its own installer, tests, and gates. One monitor serves every repository that the pools serve, public, private, or internal.
 
 **Its App** has these permissions and no others:
 
@@ -239,11 +250,11 @@ engsys builds the monitor as a shared platform component, with its own installer
 | Repository: Metadata | Read | Required by GitHub |
 | Organization: Self-hosted runners | Read | See whether each pool's runners are online |
 
-It is installed on the organizations whose repositories fall back, for the selected public repositories only. Its key stays on the monitoring host, readable only by the monitor's account. GitHub grants variable access per repository, not per variable, so the guard validates every label, group, and mutation value it reads, and the monitor logs every change it makes.
+It is installed on the organizations whose repositories fall back, for the selected repositories only, of any visibility. Its key stays on the monitoring host, readable only by the monitor's account. GitHub grants variable access per repository, not per variable, so the guard validates every label, group, and mutation value it reads, and the monitor logs every change it makes.
 
 **Its configuration** lives on the monitoring host:
 
-- the repositories it covers: every public repository its App is installed on, or a list of `organization/name` entries that narrows them;
+- the repositories it covers: every repository its App is installed on, public, private, or internal, or a list of `organization/name` entries that narrows them;
 - for each repository, the check workflows it may restart, by file name. A repository with none listed still falls back, but its waiting runs are not restarted;
 - the canary repository and workflow for each pool;
 - the pools' metrics endpoints and the thresholds above.
@@ -262,15 +273,14 @@ An operator can set or clear `ENGSYS_FALLBACK_FORCE` in every covered repository
 
 **Each repository provides:**
 
-1. Public visibility. The monitor ignores private repositories.
-2. The App installed on it.
-3. A guard that reads `ENGSYS_FALLBACK` and `ENGSYS_FALLBACK_FORCE` and routes to GitHub-hosted runners when either is `true`, with `ENGSYS_HOSTED_LABEL` and `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` set.
-4. Jobs that pass on GitHub-hosted runners, as described below.
-5. A list of its check workflows that the monitor may restart. Release, deployment, and promotion workflows are never on it.
+1. The App installed on it. Its visibility may be public, private, or internal.
+2. A guard that reads `ENGSYS_FALLBACK` and `ENGSYS_FALLBACK_FORCE` and routes to GitHub-hosted runners when either is `true`, with `ENGSYS_HOSTED_LABEL` and `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` set. A private or internal repository needs `ENGSYS_HOSTED_LABEL` too, or the guard fails its runs during a fallback.
+3. Jobs that pass on GitHub-hosted runners, as described below.
+4. A list of its check workflows that the monitor may restart. Release, deployment, and promotion workflows are never on it.
 
-The canary workflow lives in one repository the operator chooses. It runs on `workflow_dispatch` only, executes nothing from any pull request, and reports success when a runner of the pool takes it.
+The canary workflow lives in one repository the operator chooses, public, private, or internal. It runs on `workflow_dispatch` only, executes nothing from any pull request, and reports success when a runner of the pool takes it. It takes the host pool from the guard's `data-runner` output and the VM pool from its `privileged-runner` output, which name those pools in a repository of any visibility.
 
-Every job of a public repository must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
+Every job of a covered repository must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
 
 ## Promotion and deployment
 
@@ -304,7 +314,7 @@ Each repository sets these up itself, and its CI/CD document records them. Organ
 | Runner groups | The host pool's public group: selected public repositories, each allowed workflow listed exactly. A separate host pool group for private repositories, which may run all their workflows. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
 | VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings: every public repository, and a private one that has privileged jobs. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
-| Rulesets | *Proposed, pending the pilot.* The default branch requires a pull request, the `reviewer approved` check with the reviewer's App as its only source, code owner review, `Data-only gate`, the code lane's gate, and the threshold check. It also requires one approval, as a second layer beside the check: an App's approval counts. It dismisses stale approvals on a new push and requires approval of the most recent push. Only the maintainers and the reviewer's App may dismiss reviews. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists, with the maintainers as required reviewers for every file, stale approvals dismissed, and approval of the most recent push required. All block force pushes and deletion. |
+| Rulesets | *Proposed, pending the pilot.* The default branch requires a pull request, one approval, code owner review, `File checks gate`, the code lane's gate, and the threshold check. It dismisses stale approvals on a new push and requires approval of the most recent push. Only the maintainers may dismiss reviews. A repository that adds an automated reviewer changes this as [Human oversight](#human-oversight) describes. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists, with the maintainers as required reviewers for every file, stale approvals dismissed, and approval of the most recent push required. All block force pushes and deletion. |
 | Code owners | `CODEOWNERS` lists the [restricted paths](#human-oversight) only. Keep gate settings in their own file, apart from ordinary project settings, so that a routine change to the latter needs no person. |
 | Actions settings | Fork approval set to **Require approval for all external contributors**, the data-only lane's Actions policy, and no secrets or write tokens for workflows from forks. |
 | Secrets | In deployment environments: release credentials with required reviewers, the rest restricted by branch or tag, and by an OIDC broker where the workflow must be checked too. |

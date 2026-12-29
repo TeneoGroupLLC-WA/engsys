@@ -3,10 +3,11 @@
 
 A timer runs one pass at a time on the monitoring host. Each pass reads the pools' metrics
 endpoints and the GitHub API, as the monitor App, and decides whether each pool is down. While a
-pool is down, the monitor sets the Actions variable ENGSYS_FALLBACK in every covered public
-repository, restarts the listed check workflows' runs that wait for a self-hosted runner, and runs
-each down pool's canary. It deletes the variable once every pool's canary has passed and no down
-condition has held for the recovery time. With ENGSYS_MONITOR_ACT=false it only reports.
+pool is down, the monitor sets the Actions variable ENGSYS_FALLBACK in every covered repository,
+public, private or internal, restarts the listed check workflows' runs that wait for a self-hosted
+runner, and runs each down pool's canary. It deletes the variable once every pool's canary has
+passed and no down condition has held for the recovery time. With ENGSYS_MONITOR_ACT=false it only
+reports.
 
 A pass never sets or deletes ENGSYS_FALLBACK_FORCE. The separate `force` command lets an operator
 set or delete it in every covered repository, for planned maintenance. A pass fails closed:
@@ -123,7 +124,7 @@ class Pool:
 class Settings:
     app_id: str
     app_key: Path
-    # None covers every public repository the App is installed on.
+    # None covers every repository the App is installed on, whatever its visibility.
     repositories: tuple[str, ...] | None
     # Restartable check workflows and scheduled workflows, as (repository, file name).
     restart: tuple[tuple[str, str], ...]
@@ -410,15 +411,15 @@ class GitHub:
         found = self.send("GET", f"/app/installations?per_page={PAGE}", self.jwt())
         return [str(item["account"]["login"]) for item in found]
 
-    def public(self, owner: str) -> list[str]:
-        """Every public repository of OWNER the App can reach."""
+    def installed(self, owner: str) -> list[str]:
+        """Every repository of OWNER the App can reach: public, private or internal."""
         token = self.token(owner)
         names = []
         for page in range(1, MAX_PAGES + 1):
             batch = self.send(
                 "GET", f"/installation/repositories?per_page={PAGE}&page={page}", token
             )["repositories"]
-            names += [str(item["full_name"]) for item in batch if item.get("private") is False]
+            names += [str(item["full_name"]) for item in batch]
             if len(batch) < PAGE:
                 break
         return names
@@ -442,16 +443,15 @@ def warn(message: str) -> None:
 
 
 def covered(github: GitHub, settings: Settings) -> list[str]:
-    """The public repositories the monitor covers. Private ones are ignored."""
+    """The repositories the monitor covers, whatever their visibility.
+
+    A listed repository the App cannot read raises ApiError, so the caller changes nothing.
+    """
     if settings.repositories is None:
-        return [name for owner in github.owners() for name in github.public(owner)]
-    names = []
+        return [name for owner in github.owners() for name in github.installed(owner)]
     for name in settings.repositories:
-        if github.call("GET", f"/repos/{name}")["private"] is False:
-            names.append(name)
-        else:
-            log(f"{name} is not public; the monitor ignores it.")
-    return names
+        github.call("GET", f"/repos/{name}")
+    return list(settings.repositories)
 
 
 @dataclass
@@ -720,12 +720,8 @@ def run_canary(
     ):
         # This pass already counts for recovery; a new run would hide it.
         return
-    found = github.call("GET", f"/repos/{name}")
-    # GitHub marks private and internal repositories private; visibility is optional.
-    if found.get("private") is not False or found.get("visibility", "public") != "public":
-        # The monitor's scope is public repositories only.
-        raise ApiError(f"The {pool.name} pool's canary repository {name} is not public.")
-    branch = found["default_branch"]
+    # The canary repository may be public, private or internal.
+    branch = github.call("GET", f"/repos/{name}")["default_branch"]
     started = github.call(
         "POST",
         f"/repos/{name}/actions/workflows/{workflow}/dispatches",
@@ -995,7 +991,7 @@ METRICS = {
     "engsys_monitor_generated_timestamp_seconds": "Unix time of the last monitor pass.",
     "engsys_monitor_errors": "Errors in the last monitor pass.",
     "engsys_monitor_act": "1 when the monitor acts, 0 when it only alerts.",
-    "engsys_monitor_repositories": "Public repositories the monitor covers.",
+    "engsys_monitor_repositories": "Repositories the monitor covers.",
     "engsys_monitor_pool_down": "1 while the monitor holds the pool down.",
     "engsys_monitor_pool_condition": "1 for each down condition that holds now.",
     "engsys_monitor_fallback_repositories": "Covered repositories with ENGSYS_FALLBACK=true.",
