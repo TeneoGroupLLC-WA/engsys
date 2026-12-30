@@ -124,14 +124,27 @@ def test_snapshot_commit_refuses_git_symlink(tmp_path, history):
         snapshot_commit(root, tmp_path / "out", head)
 
 
-def test_changes_to_tests_widen_scope(tmp_path, history, monkeypatch):
-    root, base, _ = history
+@pytest.mark.parametrize("path", ["tests/test_example.py", "harness_tests/test_example.py"])
+def test_changes_to_tests_do_not_widen_scope(tmp_path, history, monkeypatch, path):
+    root, _, before = history
     monkeypatch.delenv("GITHUB_SHA", raising=False)
-    (root / "tests").mkdir()
-    (root / "tests/test_example.py").touch()
+    (root / path).parent.mkdir()
+    (root / path).touch()
     head = commit(root)
-    assert changed_sources(root, base, head, "functions") is None
-    plan = make_plan(root, tmp_path / "wide", "functions", base, 1)
+    assert changed_sources(root, before, head, "functions") == {}
+    plan = make_plan(root, tmp_path / "narrow", "functions", before, 1)
+    assert not any(plan.shards)
+
+
+@pytest.mark.parametrize("path", ["conftest.py", "tests/conftest.py", "tests/deep/conftest.py"])
+def test_a_conftest_anywhere_widens_scope(tmp_path, history, monkeypatch, path):
+    root, _, before = history
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).touch()
+    head = commit(root)
+    assert changed_sources(root, before, head, "functions") is None
+    plan = make_plan(root, tmp_path / "wide", "functions", before, 1)
     assert any(name.startswith("engsys.sample.x_beta__") for name in plan.shards[0])
 
 
@@ -296,7 +309,7 @@ def test_scope_widens_for_removed_modules_and_example_config(history, widening):
     assert changed_sources(root, before, after, "files") is None
 
 
-def test_planner_uses_read_only_git_diff_and_widens_for_all_test_inputs(monkeypatch, tmp_path):
+def test_planner_uses_read_only_git_diff_and_widens_for_the_test_setup(monkeypatch, tmp_path):
     from engsys import scope
 
     calls = []
@@ -325,9 +338,7 @@ def test_planner_uses_read_only_git_diff_and_widens_for_all_test_inputs(monkeypa
             base,
             head,
             "--",
-            "tests",
-            "harness_tests",
-            "conftest.py",
+            ":(glob)**/conftest.py",
             "pyproject.toml",
             "uv.lock",
             ".python-version",

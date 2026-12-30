@@ -15,7 +15,7 @@ import sys
 from collections.abc import Mapping, Sequence
 
 TESTS_AND_QUALITY = frozenset(
-    {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score"}
+    {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score", "regression"}
 )
 
 REQUIRED = {
