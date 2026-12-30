@@ -119,7 +119,11 @@ def test_ci_keeps_rerun_evidence_and_fails_pipelines():
     assert f"name: mutation-job-{planned}-${{{{ matrix.job }}}}" in text
     assert text.count(f"name: mutation-plan-{planned}") == 2
     assert f"pattern: mutation-job-{planned}-*" in text
-    assert "github.event.pull_request.base.sha" in job_text("ci.yml", "route")
+    route = job_text("ci.yml", "route")
+    assert "github.event.pull_request.base.sha" in route
+    # A release into prod trusts main's tip, never prod's older copy of the trusted code.
+    trusted = "(github.base_ref == 'prod' && github.event.repository.default_branch)"
+    assert route.index(trusted) < route.index("github.event.pull_request.base.sha")
     data = job_text("ci.yml", "data")
     assert "github.base_ref == 'prod'" in data
     assert "format('refs/heads/{0}', github.event.repository.default_branch)" in data

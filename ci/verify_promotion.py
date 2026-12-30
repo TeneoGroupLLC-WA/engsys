@@ -43,6 +43,7 @@ import sys
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 
 CHECK = "engsys / main CI verified"
@@ -201,6 +202,17 @@ def latest_run(fetch: Fetch, repository: str, head: str, default: str) -> dict[s
     return max(matching, key=lambda run: (str(run.get("created_at", "")), number(run, "id")))
 
 
+def moment(value: object) -> datetime:
+    """An ISO 8601 time from GitHub, such as 2026-12-30T10:00:00Z."""
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError as error:
+        raise VerifyError("GitHub returned an unexpected time.") from error
+    if parsed.tzinfo is None:
+        raise VerifyError("GitHub returned an unexpected time.")
+    return parsed
+
+
 def number(item: Mapping[str, object], key: str) -> int:
     value = item.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -228,8 +240,21 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     tip = mapping(branch.get("commit"), "branch").get("sha")
     if tip != head:
         raise VerifyError(f"{head[:12]} is not the tip of {default}. Promote the current tip.")
+    target = environ.get("ENGSYS_DEPLOYMENT_BRANCH", "")
+    if not BRANCH.fullmatch(target):
+        raise VerifyError("Missing or invalid ENGSYS_DEPLOYMENT_BRANCH.")
     run = latest_run(fetch, repository, head, default)
     run_id, attempt = number(run, "id"), number(run, "run_attempt")
+    # A run tests the merge with the deployment branch as it was when the run started. If
+    # the deployment branch moved since, an earlier release's run no longer counts.
+    deployed = mapping(fetch(f"/repos/{repository}/branches/{target}", {}), "branch")
+    commit = mapping(mapping(deployed.get("commit"), "branch").get("commit"), "branch")
+    moved = moment(mapping(commit.get("committer"), "branch").get("date"))
+    if moment(run.get("created_at")) < moved:
+        raise VerifyError(
+            f"{target} changed after ci.yml run {run_id} started. Push to {default}, or close "
+            "and reopen the release pull request, to start a new run."
+        )
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         raise VerifyError(
             f"ci.yml run {run_id} is {run.get('status')}, {run.get('conclusion') or 'no result'}."
@@ -244,9 +269,6 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     if problems:
         raise VerifyError(f"ci.yml run {run_id} attempt {attempt}: " + "; ".join(problems))
     if environ.get("GITHUB_EVENT_NAME", "") != "pull_request_target":
-        target = environ.get("ENGSYS_DEPLOYMENT_BRANCH", "")
-        if not BRANCH.fullmatch(target):
-            raise VerifyError("Missing or invalid ENGSYS_DEPLOYMENT_BRANCH.")
         if not released(fetch, repository, head, default, target):
             return {
                 "conclusion": "skipped",
