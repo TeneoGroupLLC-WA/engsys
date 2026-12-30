@@ -82,13 +82,17 @@ FILE_CHECK_JOBS = frozenset(
         "File checks gate",
     }
 )
-# Each lane's workflow, the event of a release's run of it, and its expected jobs.
-LANES = (
-    (WORKFLOW, "pull_request", EXPECTED),
-    (FILE_CHECKS, "pull_request_target", FILE_CHECK_JOBS),
-)
 # A mutation job is skipped when the plan has no mutants. Mutation score still runs.
 MAY_SKIP = re.compile(r"Mutation tests( \(.*\))?")
+# Threshold changes runs only on a pull request into the default branch, so a release
+# skips it, and File checks gate allows that skip.
+FILE_CHECKS_MAY_SKIP = re.compile(r"Threshold changes")
+# Each lane's workflow, the event of a release's run of it, its expected jobs, and the jobs
+# that may be skipped.
+LANES = (
+    (WORKFLOW, "pull_request", EXPECTED, MAY_SKIP),
+    (FILE_CHECKS, "pull_request_target", FILE_CHECK_JOBS, FILE_CHECKS_MAY_SKIP),
+)
 Fetch = Callable[[str, Mapping[str, str]], object]
 
 
@@ -233,7 +237,9 @@ def number(item: Mapping[str, object], key: str) -> int:
 
 
 def job_problems(
-    jobs: Sequence[Mapping[str, object]], expected: frozenset[str] = EXPECTED
+    jobs: Sequence[Mapping[str, object]],
+    expected: frozenset[str] = EXPECTED,
+    may_skip: re.Pattern[str] = MAY_SKIP,
 ) -> list[str]:
     """What keeps an attempt's jobs from proving the commit, in a stable order."""
     problems = []
@@ -241,7 +247,7 @@ def job_problems(
     for job in jobs:
         name, conclusion = str(job.get("name") or ""), str(job.get("conclusion") or "")
         seen.add(name)
-        if conclusion == "success" or (conclusion == "skipped" and MAY_SKIP.fullmatch(name)):
+        if conclusion == "success" or (conclusion == "skipped" and may_skip.fullmatch(name)):
             continue
         problems.append(f"{name or '(unnamed)'}: {conclusion or 'unfinished'}")
     problems.extend(f"{name}: missing" for name in sorted(expected - seen))
@@ -274,7 +280,7 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     if not isinstance(commit, str) or not SHA.fullmatch(commit):
         raise VerifyError(f"GitHub returned an unexpected commit for {target}.")
     verified = []
-    for workflow, event, expected in LANES:
+    for workflow, event, expected, may_skip in LANES:
         name = workflow.rsplit("/", 1)[-1]
         run = latest_run(fetch, repository, head, default, workflow, event)
         run_id, attempt = number(run, "id"), number(run, "run_attempt")
@@ -295,7 +301,7 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
             "jobs",
             {},
         )
-        problems = job_problems(jobs, expected)
+        problems = job_problems(jobs, expected, may_skip)
         if problems:
             raise VerifyError(f"{name} run {run_id} attempt {attempt}: " + "; ".join(problems))
         verified.append(f"{name} run {run_id}, attempt {attempt}: {len(jobs)} jobs")

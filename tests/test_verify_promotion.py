@@ -735,7 +735,12 @@ def test_a_release_needs_its_own_passing_file_checks_run():
             "Secret scan \\(Gitleaks\\): failure",
         ),
         ([file_run()], {"Lint (Ruff)": None}, "Lint \\(Ruff\\): missing"),
-        ([file_run()], {"Threshold changes": "skipped"}, "Threshold changes: skipped"),
+        (
+            [file_run()],
+            {"Secret scan (Gitleaks)": "skipped"},
+            "Secret scan \\(Gitleaks\\): skipped",
+        ),
+        ([file_run()], {"Threshold changes": "failure"}, "Threshold changes: failure"),
     ]
     for files, changes, message in bad:
         with pytest.raises(vp.VerifyError, match=message):
@@ -743,3 +748,12 @@ def test_a_release_needs_its_own_passing_file_checks_run():
     # The code lane is checked first, so its failure is the one reported.
     with pytest.raises(vp.VerifyError, match="ci.yml run 7"):
         vp.verify(github(runs=[run(conclusion="failure")], files=[]), ENV)
+
+
+def test_a_release_may_skip_only_the_threshold_check_of_its_file_checks():
+    # Threshold changes runs only on a pull request into main, and its gate allows the skip.
+    checked = file_jobs(**{"Threshold changes": "skipped"})
+    assert vp.verify(github(checked=checked), ENV)["conclusion"] == "success"
+    # The code lane may not skip it, nor the file lane a mutation job.
+    with pytest.raises(vp.VerifyError, match="Mutation tests: skipped"):
+        vp.verify(github(checked=file_jobs(**{"Mutation tests": "skipped"})), ENV)

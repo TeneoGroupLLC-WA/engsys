@@ -23,11 +23,19 @@ def flat(text):
 def ci_run(workflow):
     """The clauses that admit only the run of the named workflow that a release checks:
     for engsys, the release pull request's own run; for the starter, main's push run."""
-    event = "pull_request" if workflow == "ci.yml" else "push"
-    return (
-        f"{RUN}.event == '{event}' && ({RUN}.path == '.github/workflows/{workflow}' "
-        f"|| startsWith({RUN}.path, '.github/workflows/{workflow}@'))"
-    )
+
+    def run(event, name):
+        return (
+            f"{RUN}.event == '{event}' && ({RUN}.path == '.github/workflows/{name}' "
+            f"|| startsWith({RUN}.path, '.github/workflows/{name}@'))"
+        )
+
+    if workflow == "ci.yml":
+        # engsys checks both lanes' runs: ci.yml's and the file checks'.
+        return (
+            f"({run('pull_request', 'ci.yml')} || {run('pull_request_target', 'data-checks.yml')})"
+        )
+    return run("push", workflow)
 
 
 def group(prefix, workflow):
