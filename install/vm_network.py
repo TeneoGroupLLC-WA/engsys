@@ -263,12 +263,32 @@ def rules(network: Network) -> str:
             "    }",
         ]
     lines += ["}", ""]
+    # Stamp both tables with a tag of the text, so a load can tell its own tables from
+    # earlier ones that a firewall reload put back.
+    tag = f'    comment "engsys {hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]}"'
+    for opening in (f"table inet {TABLE} {{", f"table bridge {TABLE} {{"):
+        lines.insert(lines.index(opening) + 1, tag)
     return "\n".join(lines)
+
+
+def rules_tag(text: str) -> str:
+    """The tag that rules() put in the tables of this text."""
+    found = re.search(r'^    comment "(engsys [0-9a-f]{16})"$', text, re.MULTILINE)
+    if not found:
+        raise NetworkError("The VM firewall rules carry no tag.")
+    return found.group(1)
 
 
 def table_digest(run: Runner) -> str:
     """Hash both live VM tables, ignoring rule handles."""
+    return live_tables(run)[0]
+
+
+def live_tables(run: Runner) -> tuple[str, set[object]]:
+    """Hash both live VM tables, ignoring rule handles, and read their tags, from one
+    listing of each."""
     entries = []
+    tags = set()
     for family in ("inet", "bridge"):
         result = run((NFT, "-j", "-n", "list", "table", family, TABLE))
         if result.returncode:
@@ -276,13 +296,15 @@ def table_digest(run: Runner) -> str:
         try:
             for entry in json.loads(result.stdout)["nftables"]:
                 for kind, properties in entry.items():
+                    if kind == "table":
+                        tags.add(properties.get("comment"))
                     if kind != "metainfo":
                         entries.append(
                             {kind: {k: v for k, v in properties.items() if k != "handle"}}
                         )
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             raise NetworkError(f"The {family} VM table could not be read: {error}") from error
-    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest(), tags
 
 
 def routes_overlap(network: Network, run: Runner) -> list[str]:
@@ -753,8 +775,14 @@ def load_unlocked(
         for rule in docker_rules():
             if run((IPTABLES, "-w", "-C", "DOCKER-USER", *rule)).returncode:
                 require(run, IPTABLES, "-w", "-I", "DOCKER-USER", *rule)
-    # Capture the digest first, so a failed listing publishes nothing.
-    digest = table_digest(run)
+    # Capture the digest first, so a failed listing publishes nothing. A host firewall
+    # reload does not take this lock: if one put earlier tables back since the load, they
+    # lack this text's tag, and recording their digest would bless them.
+    digest, tags = live_tables(run)
+    if tags != {rules_tag(rules(network))}:
+        raise NetworkError(
+            "The VM tables changed during the load, for example by a firewall reload. Load again."
+        )
     staged = state / "network.sha256.new"
     staged.write_text(digest + "\n", encoding="ascii")
     if copy is not None and persist is not None:

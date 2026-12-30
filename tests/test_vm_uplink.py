@@ -390,7 +390,9 @@ def test_load_routes_the_uplink_after_the_tables(tmp_path, network):
 
     def run(args):
         if tuple(args[:2]) == (net.NFT, "-j"):
-            return subprocess.CompletedProcess(args, 0, json.dumps({"nftables": []}), "")
+            tag = net.rules_tag(net.rules(network))
+            listed = {"nftables": [{"table": {"name": "engsys_vm", "comment": tag}}]}
+            return subprocess.CompletedProcess(args, 0, json.dumps(listed), "")
         return host(args)
 
     state = tmp_path / "state"

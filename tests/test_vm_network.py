@@ -147,15 +147,20 @@ def listing(*entries):
     return json.dumps({"nftables": [{"metainfo": {"version": "1"}}, *entries]})
 
 
-def tables(rule="drop"):
+def tables(rule="drop", tag=None):
+    """Live tables as nft lists them; by default tagged as the fixture's rules tag them."""
+    tag = tag or net.rules_tag(net.rules(net.parse(VALUES)))
     return {
         (net.NFT, "-j", "-n", "list", "table", "inet"): (
             0,
-            listing({"rule": {"chain": "guest", "expr": rule, "handle": 4}}),
+            listing(
+                {"table": {"name": "engsys_vm", "handle": 8, "comment": tag}},
+                {"rule": {"chain": "guest", "expr": rule, "handle": 4}},
+            ),
         ),
         (net.NFT, "-j", "-n", "list", "table", "bridge"): (
             0,
-            listing({"table": {"name": "engsys_vm", "handle": 9}}),
+            listing({"table": {"name": "engsys_vm", "handle": 9, "comment": tag}}),
         ),
     }
 
@@ -163,9 +168,13 @@ def tables(rule="drop"):
 def test_table_digest_ignores_handles_and_needs_both_tables():
     first = net.table_digest(Shell(tables()))
     moved = tables()
+    tag = net.rules_tag(net.rules(net.parse(VALUES)))
     moved[(net.NFT, "-j", "-n", "list", "table", "inet")] = (
         0,
-        listing({"rule": {"chain": "guest", "expr": "drop", "handle": 99}}),
+        listing(
+            {"table": {"name": "engsys_vm", "handle": 98, "comment": tag}},
+            {"rule": {"chain": "guest", "expr": "drop", "handle": 99}},
+        ),
     )
     assert net.table_digest(Shell(moved)) == first
     assert net.table_digest(Shell(tables("accept"))) != first
@@ -583,3 +592,36 @@ def test_load_stages_the_persistent_copy_before_changing_the_host(tmp_path, netw
     with pytest.raises(net.NetworkError):
         net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state", persist)
     assert staged == [net.rules(network)] and persist.read_text() == "old"
+
+
+def test_rules_tag_both_tables_with_a_tag_of_their_text(network):
+    text = net.rules(network)
+    tag = net.rules_tag(text)
+    assert text.count(f'    comment "{tag}"') == 2
+    assert tag != net.rules_tag(
+        net.rules(net.parse(VALUES | {"ENGSYS_VM_DNS_RESOLVERS": "9.9.9.9"}))
+    )
+    with pytest.raises(net.NetworkError, match="carry no tag"):
+        net.rules_tag(text.replace("comment", "# comment"))
+
+
+@pytest.mark.parametrize(
+    "tag", ["engsys 0000000000000000", None], ids=["earlier rules", "untagged rules"]
+)
+def test_load_fails_when_a_reload_put_other_tables_back(tmp_path, network, tag):
+    forwarding = tmp_path / "ip_forward"
+    state = tmp_path / "run" / "engsys-vm"
+    replies = tables() | routes({"dst": "10.1.0.0/16", "dev": "eth0"})
+    other = tables(tag=tag or "x")
+    if tag is None:
+        other = {
+            key: (0, value.replace(', "comment": "x"', "")) for key, (_, value) in other.items()
+        }
+    replies |= other
+    replies[(net.IP, "link", "show")] = (1, "", "does not exist")
+    replies[(net.IPTABLES, "-w", "-C")] = (1, "")
+    with pytest.raises(net.NetworkError, match="changed during the load"):
+        net.load(network, Shell(replies), forwarding, state)
+    # Nothing is published, so checks keep comparing with the earlier load's digest.
+    assert not (state / "network.sha256").exists()
+    assert not (state / "network.nft").exists()
