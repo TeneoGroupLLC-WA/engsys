@@ -19,6 +19,8 @@ You can give this guide to a coding agent in another repository and ask it to se
 
 ## What the pipeline does
 
+[The gates](gates.md) explains the whole design, each gate, and each check for a pull request, a push and a release. Read it first.
+
 A change reaches production in two steps, and each step has its own checks:
 
 1. A pull request into `main`. Two workflows test it. `PR file checks` reads the pull request's files without running them. `Tests and quality` runs the pull request's code and measures its tests. The `main` ruleset requires each workflow's gate, so a pull request merges only when both gates pass.

@@ -1,16 +1,24 @@
-# The data-only lane: reads a pull request's files as data. Our own pull requests use the
-# host pool, and a fork's use GitHub-hosted runners (architecture decision 7).
+# The data-only lane, for every event: reads a pull request's or a commit's files as data.
+# Our own pull requests and the default branch use the host pool, and a fork's pull
+# requests use GitHub-hosted runners (architecture decision 7).
 # GitHub loads this file from the default branch on pull_request_target, so a pull request
-# cannot change it. No job runs anything from the pull request: tools and settings come
-# from the default branch, and the pull request's files are fetched as inert Git objects.
+# cannot change it. No job runs anything from the files it checks: tools and settings come
+# from the default branch, and the files are written as inert Git objects.
 # See docs/ci-cd.md (Data-only lane) and docs/ci-cd-engsys.md.
-name: PR file checks
+name: File checks
 
 on:
+  # A pull request into prod is a release, and gets the same checks of its own files.
   pull_request_target:
-    branches: [main]
-    # edited covers a pull request retargeted to main without a new commit.
+    branches: [main, prod]
+    # edited covers a pull request retargeted without a new commit.
     types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  # Weekly, to rescan dependencies and secrets against new advisories.
+  schedule:
+    - cron: "7 8 * * 1"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -18,9 +26,13 @@ defaults:
   run:
     shell: bash
 
+# A pull request's newer push cancels its older run. On the default branch, each event has
+# its own group.
 concurrency:
-  group: data-checks-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: >-
+    data-checks-${{ github.event.pull_request.number
+    || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 env:
   UV_NO_CACHE: "1"
@@ -28,7 +40,7 @@ env:
 
 jobs:
   route:
-    name: Choose runners
+    name: Choose file check runners
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -37,6 +49,23 @@ jobs:
       data-runner: ${{ steps.route.outputs.data-runner }}
       pull-request-source: ${{ steps.route.outputs.pull-request-source }}
     steps:
+      # Before any checkout: an event other than a pull request must run on the default
+      # branch, compared exactly, because a manual run uses the copy of this file on the
+      # branch it starts from. It needs no repository code.
+      - name: Refuse a run from another branch
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+
+          if os.environ["EVENT"] != "pull_request_target" and os.environ["REF"] != "refs/heads/" + os.environ["DEFAULT"]:
+              raise SystemExit("Start this run from the default branch.")
+          PYTHON
+      # On a pull request, the default branch's tip; otherwise the event's own commit of
+      # the default branch. The secret scan reads the whole history of a commit.
       - &trusted
         name: Check out the default branch into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,10 +73,13 @@ jobs:
           ref: ${{ github.workflow_sha }}
           path: trusted
           persist-credentials: false
+          fetch-depth: >-
+            ${{ github.event_name != 'pull_request_target' && env.CHECK == 'secret-scan'
+            && '0' || '1' }}
       - name: Route
         id: route
         env:
-          ENGSYS_ALLOWED_EVENTS: pull_request_target
+          ENGSYS_ALLOWED_EVENTS: pull_request_target,push,schedule,workflow_dispatch
           ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
           ENGSYS_OWNER_TYPE: ${{ github.event.repository.owner.type }}
           ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -106,6 +138,7 @@ jobs:
       - &fetch
         name: Fetch the pull request as data
         id: fetch
+        if: ${{ github.event_name == 'pull_request_target' }}
         env:
           REPOSITORY: ${{ github.repository }}
           PULL: ${{ github.event.pull_request.number }}
@@ -116,8 +149,15 @@ jobs:
           --head "$HEAD" --base-branch "$BASE_BRANCH"
           --git-dir "$RUNNER_TEMP/subject.git" --destination "$RUNNER_TEMP/subject"
           >> "$GITHUB_OUTPUT"
+      - name: Write the commit's files as data
+        if: ${{ github.event_name != 'pull_request_target' }}
+        env:
+          HEAD: ${{ github.workflow_sha }}
+        run: >-
+          python3 -I trusted/ci/fetch_subject.py --local --git-dir trusted/.git
+          --head "$HEAD" --destination "$RUNNER_TEMP/subject"
       - name: List new suppressions for the reviewer
-        if: ${{ env.CHECK == 'lint' }}
+        if: ${{ env.CHECK == 'lint' && github.event_name == 'pull_request_target' }}
         env:
           BASE: ${{ steps.fetch.outputs.merge-base }}
           HEAD: ${{ github.event.pull_request.head.sha }}
@@ -125,14 +165,18 @@ jobs:
           python3 -I trusted/ci/suppressions.py --git-dir "$RUNNER_TEMP/subject.git"
           --base "$BASE" --head "$HEAD" --report "$RUNNER_TEMP/suppressions.json"
           | tee -a "$GITHUB_STEP_SUMMARY"
+      # A pull request's secret scan reads its own commits; a commit's reads its history.
       - name: Run the check
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ steps.fetch.outputs.merge-base }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -- --trusted trusted --tools "$RUNNER_TEMP/engsys-checks/bin" --subject "$RUNNER_TEMP/subject"
-          if [ "$CHECK" = secret-scan ]; then
+          if [ "$CHECK" = secret-scan ] && [ "$EVENT" = pull_request_target ]; then
             set -- "$@" --git-dir "$RUNNER_TEMP/subject.git" --range "$BASE..$HEAD"
+          elif [ "$CHECK" = secret-scan ]; then
+            set -- "$@" --git-dir trusted/.git --range=--all
           fi
           python3 -I trusted/ci/data_lane.py "$CHECK" "$@"
 
@@ -180,9 +224,14 @@ jobs:
       CHECK: secret-scan
     steps: *check-steps
 
+  # Only a pull request into the default branch can change a threshold. A release carries
+  # changes that already passed this job.
   thresholds:
     name: Threshold changes
     needs: route
+    if: >-
+      ${{ github.event_name == 'pull_request_target'
+      && github.event.pull_request.base.ref == github.event.repository.default_branch }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -224,6 +273,16 @@ jobs:
           persist-credentials: false
           sparse-checkout: ci/gate.py
           sparse-checkout-cone-mode: false
+      # Every needed job must succeed. Only Threshold changes may be skipped, and only when
+      # the run is not a pull request into the default branch.
       - env:
           ENGSYS_NEEDS: ${{ toJSON(needs) }}
-        run: python3 -I trusted/ci/gate.py --name "File checks gate"
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -- --name "File checks gate"
+          if [ "$EVENT" != pull_request_target ] || [ "$BASE" != "$DEFAULT" ]; then
+            set -- "$@" --may-skip thresholds
+          fi
+          python3 -I trusted/ci/gate.py "$@"

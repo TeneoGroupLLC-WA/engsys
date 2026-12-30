@@ -92,7 +92,7 @@ Every job belongs to one lane. The lane decides where it runs.
 | Report reader | Reads reports or artifacts that a code-lane run produced | Same workflow as the producer | GitHub-hosted |
 | Release | Holds deployment or release credentials | Approved events and refs only | GitHub-hosted, or a dedicated runner (see [Exceptions](#exceptions)) |
 
-On a push to the default branch, the same data checks run as ordinary jobs on the host pool, because they read the files without executing them.
+Run the data lane's workflow for every event, not only pull requests: a push to the default branch, a pull request into a deployment branch, and the weekly run. On those events it reads the event's own commit, still without executing it. Each lane then has one workflow and one gate, and a check runs in one place only.
 
 ## Routing
 
@@ -281,13 +281,13 @@ Every job of a covered repository must run correctly on both kinds of runner: th
 
 ## Test plan by event
 
-We recommend this test plan. Each event runs what it needs, and a release trusts no earlier result:
+We recommend this test plan. [The gates](gates.md) explains it in full, with each check for each event. Each event runs what it needs, and a release trusts no earlier result:
 
 | Event | What runs |
 | --- | --- |
 | A pull request into the default branch | Every check. Mutation covers only the functions that the pull request changes, and widens to all of the code only when a change affects how every test runs: a `conftest.py`, the project file, the lockfile, example settings, or the interpreter pin. A change to other test files does not widen it. |
 | A push to the default branch | Every check except mutation. It warns early when a merge broke something, but a release does not depend on it. |
-| A pull request into a deployment branch, which is a release | Every check, the data checks and mutation over all of the code included, on the merge commit that the deployment branch would get. |
+| A pull request into a deployment branch, which is a release | Every check of both lanes, mutation over all of the code included. The code lane tests the merge commit that the deployment branch would get. |
 | The weekly schedule | Every check, with mutation over all of the code. It finds drift that no single change shows, for example a new advisory or a tool version that the lockfile does not pin. |
 
 The release's own run is the only run that the release check accepts. A pull request into `main` tests only what it changed, so an earlier run can miss a weakness in code that it did not touch, and a push run can be days older than the release. The release's run takes longer than a pull request's, because it scores every mutant, so start it when the release pull request opens.
