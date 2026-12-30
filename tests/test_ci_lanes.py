@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -651,6 +652,11 @@ def test_threshold_git_environment_drops_inherited_settings(monkeypatch):
         (["--extract-base", "a" * 40, "--git-dir", "g"], "--extract-base needs --git-dir"),
         (["--trusted", "t"], "--trusted and --subject are required"),
         ([], "--trusted and --subject are required"),
+        (["--trusted", "t", "--subject", "s"], "--protected, --git-dir and --merge-base"),
+        (
+            ["--trusted", "t", "--subject", "s", "--protected", "p", "--git-dir", "g"],
+            "--merge-base",
+        ),
     ],
 )
 def test_threshold_main_needs_its_arguments(args, message, capsys):
@@ -695,12 +701,21 @@ def test_check_reads_the_base_file(tmp_path, capsys):
     stale = gates_file(tmp_path / "s.toml", "[thresholds]\ncoverage = 90\n")
     assert thresholds.check(trusted, stale, {}, base=stale) == 0
     assert "none lowered" in capsys.readouterr().out
-    argv = ["--trusted", str(trusted), "--subject", str(stale), "--base", str(stale)]
-    assert thresholds.main(argv, {}) == 0
+    extra, env = unchanged(tmp_path)
+    argv = [*extra, "--trusted", str(trusted), "--subject", str(stale), "--base", str(stale)]
+    assert thresholds.main(argv, env) == 0
     # A missing base file means the base had none, so the branch's copy is its own change.
     argv[-1] = str(tmp_path / "absent.toml")
-    assert thresholds.main(argv, {}) == 1
+    assert thresholds.main(argv, env) == 1
     assert "Thresholds lowered or removed: coverage." in capsys.readouterr().out
+
+
+def unchanged(path: Path) -> tuple[list[str], dict[str, str]]:
+    """The protected-path arguments and environment for a pull request that changes nothing."""
+    listing = gates_file(path / "protected.toml", '[protected]\npaths = ["ci/**"]\n')
+    git_dir, base, head = history(path / "unchanged", {"a": b"a"}, {"a": b"a"})
+    argv = ["--protected", str(listing), "--git-dir", str(git_dir), "--merge-base", base]
+    return argv, {"ENGSYS_HEAD_SHA": head}
 
 
 def gates_file(path: Path, body: str) -> Path:
@@ -739,12 +754,9 @@ def test_a_missing_trusted_file_fails(tmp_path):
     subject = gates_file(tmp_path / "s.toml", "[thresholds]\ncoverage = 90\n")
     with pytest.raises(thresholds.ThresholdError, match="trusted missing.toml is missing"):
         thresholds.check(tmp_path / "missing.toml", subject, {})
-    assert (
-        thresholds.main(
-            ["--trusted", str(tmp_path / "missing.toml"), "--subject", str(subject)], {}
-        )
-        == 1
-    )
+    extra, env = unchanged(tmp_path)
+    argv = [*extra, "--trusted", str(tmp_path / "missing.toml"), "--subject", str(subject)]
+    assert thresholds.main(argv, env) == 1
 
 
 def test_approvers_must_be_logins():
@@ -754,8 +766,8 @@ def test_approvers_must_be_logins():
             thresholds.approvers(text)
 
 
-def review(login: str, state: str, commit: str = HEAD) -> dict[str, object]:
-    return {"user": {"login": login}, "state": state, "commit_id": commit}
+def review(login: str, state: str, commit: str = HEAD, kind: str = "User") -> dict[str, object]:
+    return {"user": {"login": login, "type": kind}, "state": state, "commit_id": commit}
 
 
 def pages(*batches: list[object]):
@@ -792,6 +804,18 @@ def test_approved_uses_each_login_s_latest_review_of_the_head():
             thresholds.approved(fetch, "o/r", 7, HEAD, {"alice"})
 
 
+def test_a_bot_s_approval_never_counts():
+    # A bot's review is skipped even when its login is on the list.
+    fetch, _ = pages([review("alice", "APPROVED", kind="Bot")])
+    assert not thresholds.approved(fetch, "o/r", 7, HEAD, {"alice"})
+    fetch, _ = pages([{"user": {"login": "alice"}, "state": "APPROVED", "commit_id": HEAD}])
+    assert not thresholds.approved(fetch, "o/r", 7, HEAD, {"alice"})
+    # A bot's login cannot be listed.
+    for text in ("example-bot[bot]", "alice,example-bot[bot]"):
+        with pytest.raises(thresholds.ThresholdError, match="maintainer logins"):
+            thresholds.approvers(text)
+
+
 def test_threshold_check_passes_lowering_only_with_approval(tmp_path, capsys):
     trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\n")
     same = gates_file(tmp_path / "s.toml", "[thresholds]\ncoverage = 90\n")
@@ -821,8 +845,9 @@ def test_threshold_check_passes_lowering_only_with_approval(tmp_path, capsys):
 def test_threshold_main_reports_errors(tmp_path, capsys):
     trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\n")
     broken = gates_file(tmp_path / "b.toml", "nope = [")
-    assert thresholds.main(["--trusted", str(trusted), "--subject", str(trusted)], {}) == 0
-    assert thresholds.main(["--trusted", str(trusted), "--subject", str(broken)], {}) == 1
+    extra, env = unchanged(tmp_path)
+    assert thresholds.main([*extra, "--trusted", str(trusted), "--subject", str(trusted)], env) == 0
+    assert thresholds.main([*extra, "--trusted", str(trusted), "--subject", str(broken)], env) == 1
     assert "Threshold check failed" in capsys.readouterr().err
 
 
@@ -1421,3 +1446,225 @@ def test_gate_names_every_unknown_skip():
     with pytest.raises(gate.GateError) as raised:
         gate.failures({"lint": "success"}, {"b", "a"}, frozenset())
     assert str(raised.value) == "May-skip names a job the gate does not need: a, b"
+
+
+# protected changes
+
+LISTING = Path(__file__).resolve().parents[1] / "ci" / "protected.toml"
+
+
+def history(path: Path, before: dict[str, bytes], after: dict[str, bytes]) -> tuple[Path, str, str]:
+    """A repository with two commits: ``before``, then ``after`` in place of it."""
+    work = path / "history"
+    env = thresholds.git_environment() | {
+        "GIT_AUTHOR_NAME": "A",
+        "GIT_AUTHOR_EMAIL": "a@example.invalid",
+        "GIT_COMMITTER_NAME": "A",
+        "GIT_COMMITTER_EMAIL": "a@example.invalid",
+    }
+
+    def git(*args: str) -> str:
+        done = subprocess.run(
+            ["git", "-C", str(work), *args], env=env, check=True, capture_output=True
+        )
+        return done.stdout.decode().strip()
+
+    subprocess.run(["git", "init", "-q", str(work)], env=env, check=True)
+    commits = []
+    for files in (before, after):
+        git("rm", "-rq", "--ignore-unmatch", ".")
+        for name, data in files.items():
+            (work / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / name).write_bytes(data)
+        git("add", "-A")
+        git("commit", "-q", "--allow-empty", "-m", "c")
+        commits.append(git("rev-parse", "HEAD"))
+    return work / ".git", commits[0], commits[1]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "ci/protected.toml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/promotion.yml",
+        ".github/CODEOWNERS",
+        "ci/gate.py",
+        "ci/gates.toml",
+        "ci/checks/pyproject.toml",
+        "ci/checks/uv.lock",
+        "ci/generated.toml",
+        "ci/verify_promotion.py",
+        "conftest.py",
+        "tests/conftest.py",
+        "harness_tests/deep/conftest.py",
+        "pyproject.toml",
+        ".python-version",
+        "src/engsys/scope.py",
+        "src/engsys/mutation.py",
+        "install/deploy.py",
+        "install/deploy_apply.py",
+        "install/install_deploy.py",
+        "install/propose_gates.py",
+    ],
+)
+def test_the_list_protects_itself_the_gates_the_test_settings_and_the_release_code(path):
+    patterns, lockfile = thresholds.protected_list(LISTING)
+    assert any(thresholds.matches(item, path) for item in patterns)
+    assert lockfile == "uv.lock"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/engsys/config.py",
+        "docs/gates.md",
+        "tests/test_scope.py",
+        "install/vm_guest.py",
+        "cifoo.py",
+    ],
+)
+def test_other_paths_are_not_protected(path):
+    patterns, _ = thresholds.protected_list(LISTING)
+    assert not any(thresholds.matches(item, path) for item in patterns)
+
+
+def test_deletes_and_renames_count_for_the_old_and_the_new_path(tmp_path, capsys):
+    listing = gates_file(tmp_path / "p.toml", '[protected]\npaths = ["ci/**", "pyproject.toml"]\n')
+    before = {
+        "ci/a.py": b"a = 1\n",
+        "src/b.py": b"b = 1\n",
+        "pyproject.toml": b"x\n",
+        "c.md": b"c\n",
+    }
+    # ci/a.py moves out of ci/, src/b.py moves into it, and pyproject.toml is deleted.
+    after = {"src/a.py": b"a = 1\n", "ci/b.py": b"b = 1\n", "c.md": b"c\n"}
+    git_dir, base, head = history(tmp_path, before, after)
+    found = thresholds.protected_changes(git_dir, base, head, listing)
+    assert found == ["ci/a.py", "ci/b.py", "pyproject.toml"]
+    assert (
+        capsys.readouterr().out == "Protected paths: 5 changed files checked against 2 patterns.\n"
+    )
+
+
+UV_LOCK = b"""version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "engsys"
+version = "0.1.0"
+source = { editable = "." }
+
+[[package]]
+name = "pytest"
+version = "%s"
+source = { registry = "https://pypi.org/simple" }
+"""
+
+
+def test_the_lockfile_counts_only_when_a_package_changes(tmp_path, capsys):
+    listing = gates_file(
+        tmp_path / "p.toml", '[protected]\npaths = ["ci/**"]\n\n[lockfile]\npath = "uv.lock"\n'
+    )
+    old = UV_LOCK % b"9.0.1"
+    git_dir, base, head = history(tmp_path, {"uv.lock": old}, {"uv.lock": UV_LOCK % b"9.0.2"})
+    assert thresholds.protected_changes(git_dir, base, head, listing) == [
+        "uv.lock (packages: pytest)"
+    ]
+    # Only the project's own entry and the header changed: no test tool moved.
+    same = old.replace(b'version = "0.1.0"', b'version = "0.2.0"').replace(b"3.12", b"3.13")
+    git_dir, base, head = history(tmp_path / "2", {"uv.lock": old}, {"uv.lock": same})
+    capsys.readouterr()
+    assert thresholds.protected_changes(git_dir, base, head, listing) == []
+    assert "uv.lock: no package changed." in capsys.readouterr().out
+    # Deleting the lockfile removes every package.
+    git_dir, base, head = history(tmp_path / "3", {"uv.lock": old, "a": b"a"}, {"a": b"a"})
+    assert thresholds.protected_changes(git_dir, base, head, listing) == [
+        "uv.lock (packages: pytest)"
+    ]
+    for bad in (b"[[package]\n", b"package = 3\n", b"package = [1]\n", b"\xff"):
+        git_dir, base, head = history(tmp_path / "x", {"uv.lock": old}, {"uv.lock": bad})
+        with pytest.raises(thresholds.ThresholdError, match="uv.lock"):
+            thresholds.protected_changes(git_dir, base, head, listing)
+        shutil.rmtree(tmp_path / "x")
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (None, "trusted p.toml is missing"),
+        ("", "lists no protected paths"),
+        ("[protected]\npaths = []\n", "lists no protected paths"),
+        ('protected = "ci/**"\n', "lists no protected paths"),
+        ('[protected]\npaths = "ci/**"\n', "lists no protected paths"),
+        ("[protected\n", "not valid TOML"),
+        ("[protected]\npaths = [3]\n", "must be a string"),
+        ('[protected]\npaths = ["ci/*.py"]\n', "not a supported pattern"),
+        ('[protected]\npaths = ["**/a/b.py"]\n', "not a supported pattern"),
+        ('[protected]\npaths = ["../x"]\n', "not a supported pattern"),
+        ('[protected]\npaths = ["/x"]\n', "not a supported pattern"),
+        ('[protected]\npaths = ["a//b"]\n', "not a supported pattern"),
+        ('[protected]\npaths = ["a b"]\n', "not a supported pattern"),
+        ('lockfile = 3\n[protected]\npaths = ["x"]\n', "invalid \\[lockfile\\]"),
+        ('[protected]\npaths = ["x"]\n[lockfile]\npath = "*.lock"\n', "not a supported pattern"),
+        ('[protected]\npaths = ["x"]\n[lockfile]\npath = "a/**"\n', "exact path"),
+    ],
+)
+def test_a_missing_empty_or_unreadable_list_fails(tmp_path, body, message, capsys):
+    listing = tmp_path / "p.toml"
+    if body is not None:
+        listing.write_text(body)
+    with pytest.raises(thresholds.ThresholdError, match=message):
+        thresholds.protected_list(listing)
+    trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\n")
+    git_dir, base, head = history(tmp_path, {"a": b"a"}, {"a": b"b"})
+    argv = ["--trusted", str(trusted), "--subject", str(trusted), "--protected", str(listing)]
+    argv += ["--git-dir", str(git_dir), "--merge-base", base]
+    assert thresholds.main(argv, {"ENGSYS_HEAD_SHA": head}) == 1
+    assert "Threshold check failed:" in capsys.readouterr().err
+
+
+def test_a_protected_change_blocks_until_a_maintainer_approves_and_another_passes(tmp_path, capsys):
+    trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\n")
+    listing = gates_file(tmp_path / "p.toml", '[protected]\npaths = ["**/conftest.py"]\n')
+    git_dir, base, head = history(
+        tmp_path, {"tests/conftest.py": b"a\n"}, {"tests/conftest.py": b"b\n"}
+    )
+    environ = {
+        "GITHUB_REPOSITORY": "example-org/example",
+        "ENGSYS_HEAD_SHA": head,
+        "ENGSYS_PULL_NUMBER": "7",
+        "ENGSYS_THRESHOLD_APPROVERS": "alice",
+    }
+    found = thresholds.protected_changes(git_dir, base, head, listing)
+    assert found == ["tests/conftest.py"]
+    capsys.readouterr()
+    fetch, _ = pages([])
+    assert thresholds.check(trusted, trusted, environ, fetch, protected=found) == 1
+    out = capsys.readouterr().out
+    assert out == (
+        "Thresholds: none lowered.\n"
+        "Protected changes: tests/conftest.py.\n"
+        "A maintainer must approve the current head, then re-run this check.\n"
+    )
+    fetch, _ = pages([review("alice", "APPROVED", head)])
+    assert thresholds.check(trusted, trusted, environ, fetch, protected=found) == 0
+    assert "approved the current head: PASS" in capsys.readouterr().out
+    # A change to an unprotected file passes with no approval and no call to GitHub.
+    git_dir, base, head = history(tmp_path / "2", {"src/a.py": b"a\n"}, {"src/a.py": b"b\n"})
+    argv = ["--trusted", str(trusted), "--subject", str(trusted), "--protected", str(listing)]
+    argv += ["--git-dir", str(git_dir), "--merge-base", base]
+    assert thresholds.main(argv, {"ENGSYS_HEAD_SHA": head}) == 0
+    assert capsys.readouterr().out == (
+        "Protected paths: 1 changed files checked against 1 patterns.\n"
+        "Thresholds: none lowered.\n"
+        "Protected paths: none changed.\n"
+    )
+
+
+def test_changed_paths_needs_full_commit_shas(tmp_path):
+    git_dir, base, head = history(tmp_path, {"a": b"a"}, {"a": b"b"})
+    with pytest.raises(thresholds.ThresholdError, match="full commit SHAs"):
+        thresholds.changed_paths(git_dir, "HEAD", head)
+    with pytest.raises(thresholds.ThresholdError, match="full commit SHAs"):
+        thresholds.changed_paths(git_dir, base, "")

@@ -1,0 +1,43 @@
+# The protected paths, for the Protected changes check (gate 14).
+#
+# A pull request that changes a protected path needs a maintainer's approval of its current
+# head. Adding, editing, deleting and renaming all count, and a rename counts for its old
+# and its new path. The check reads the default branch's copy of this file, so a pull
+# request cannot change the list that judges it.
+#
+# A pattern is one of three forms:
+# - an exact path, such as "pyproject.toml";
+# - a folder and everything under it, such as ".github/**";
+# - a file name in any folder, such as "**/conftest.py".
+[protected]
+paths = [
+  # This list. ci/** covers it too; it is named so that it stays covered if that changes.
+  "ci/protected.toml",
+  # Workflows, the code owners file and every CI script, including the gate list, the
+  # thresholds, the trusted tools and their lockfile, and the list of generated files.
+  ".github/**",
+  "ci/**",
+  # Test settings: shared fixtures, the pytest, coverage and mutmut settings, the list of
+  # test tools, and the Python version.
+  "**/conftest.py",
+  "pyproject.toml",
+  ".python-version",
+  # The code that measures coverage and mutation and decides the results.
+  "src/engsys/cli.py",
+  "src/engsys/evidence.py",
+  "src/engsys/gates.py",
+  "src/engsys/mutation.py",
+  "src/engsys/scope.py",
+  "src/engsys/workspace.py",
+  # Release and deploy code.
+  "install/propose_gates.py",
+  "install/deploy.py",
+  "install/deploy_apply.py",
+  "install/install_deploy.py",
+]
+
+# The lockfile is protected when a package in it changes: added, removed, or given another
+# version, source or file hashes. engsys has no runtime dependencies, so every package in
+# it is a test or check tool.
+[lockfile]
+path = "uv.lock"

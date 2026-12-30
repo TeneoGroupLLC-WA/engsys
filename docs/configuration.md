@@ -120,7 +120,7 @@ The lanes in [How engsys follows the CI/CD guidance](ci-cd-engsys.md) read these
 | `ENGSYS_MUTATION_SHARDS_PER_JOB`, `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` | Shards one mutation job runs at once on a self-hosted runner, and on a GitHub-hosted runner. Positive whole numbers. |
 | `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run starts. A positive whole number, at most 256. |
 | `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard of their own. A positive whole number. |
-| `ENGSYS_THRESHOLD_APPROVERS` | Comma-separated maintainer logins whose approval of a pull request's head clears a lowered threshold. |
+| `ENGSYS_THRESHOLD_APPROVERS` | Comma-separated logins of the maintainers whose approval of a pull request's head clears a protected change: a lowered threshold or a change to a protected path. List people only. The check refuses a bot's login and skips a bot's review. |
 
 The route guard fails a run if a setting it needs is missing or invalid, so set them before enabling `ci.yml`. The fallback flags may be unset, which means off. The threshold check reads `ENGSYS_THRESHOLD_APPROVERS` only when a pull request lowers or removes a threshold. Size the shard and job values from measured runner capacity; nothing in the code assumes a pool size.
 
