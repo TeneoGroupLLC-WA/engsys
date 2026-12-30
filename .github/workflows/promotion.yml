@@ -3,8 +3,8 @@
 # pull request into prod, so a pull request cannot change it. The run's ref is main, so the
 # promotion environment, which holds the App's key, is limited to main. Nothing from the
 # pull request runs here: the job reads GitHub's records of the release pull request's own
-# run of ci.yml, which checks the merge commit with every job and full mutation.
-# It also runs when a rerun of that run starts and when any such run finishes
+# runs of ci.yml and data-checks.yml: every job of both lanes, full mutation included.
+# It also runs when a rerun of either run starts and when any such run finishes
 # (workflow_run, which GitHub also runs from the default branch), so a later rerun cannot
 # leave an earlier result on the commit. The check belongs to the commit, so
 # it reaches every release pull request whose head is that commit. On workflow_run, a
@@ -18,7 +18,7 @@ on:
     branches: [prod]
     types: [opened, synchronize, reopened, edited]
   workflow_run:
-    workflows: [Tests and quality]
+    workflows: [Tests and quality, File checks]
     branches: [main]
     # GitHub never sends requested for a rerun, so a rerun's start is in_progress.
     types: [in_progress, completed]

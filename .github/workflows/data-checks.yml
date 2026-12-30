@@ -6,6 +6,14 @@
 # from the default branch, and the files are written as inert Git objects.
 # See docs/ci-cd.md (Data-only lane) and docs/ci-cd-engsys.md.
 name: File checks
+# A release's run names its pull request and the deployment branch commit that it merged
+# with, as ci.yml's does, so the release check accepts only the current release's run.
+# A blank name keeps GitHub's own name.
+run-name: >-
+  ${{ github.base_ref == 'prod'
+  && format('Release test of #{0} against prod {1}',
+  github.event.pull_request.number, github.event.pull_request.base.sha)
+  || ' ' }}
 
 on:
   # A pull request into prod is a release, and gets the same checks of its own files.

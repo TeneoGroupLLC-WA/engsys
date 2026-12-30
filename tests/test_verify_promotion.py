@@ -50,6 +50,17 @@ def run(**changes):
     return base
 
 
+def file_run(**changes):
+    """A release's run of data-checks.yml, the file checks."""
+    return run(id=70, run_attempt=1, event="pull_request_target", path=vp.FILE_CHECKS) | changes
+
+
+def file_jobs(**changes):
+    jobs = {name: "success" for name in vp.FILE_CHECK_JOBS}
+    jobs.update(changes)
+    return [job(name, conclusion) for name, conclusion in jobs.items() if conclusion is not None]
+
+
 def release(**changes):
     pull = {
         "number": 12,
@@ -62,10 +73,22 @@ def release(**changes):
     return pull
 
 
-def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None, deployed=OTHER):
-    """A fake GitHub. jobs is one attempt's list, or a mapping of attempt to list."""
+def github(
+    runs=None,
+    jobs=None,
+    tip=HEAD,
+    calls=None,
+    open_pulls=None,
+    deployed=OTHER,
+    files=None,
+    checked=None,
+):
+    """A fake GitHub. jobs is one attempt's list, or a mapping of attempt to list. files
+    and checked are the file checks' runs and their jobs."""
     runs = [run()] if runs is None else runs
     jobs = all_jobs() if jobs is None else jobs
+    files = [file_run()] if files is None else files
+    checked = file_jobs() if checked is None else checked
     open_pulls = [release()] if open_pulls is None else open_pulls
 
     def fetch(path, query):
@@ -79,6 +102,12 @@ def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None, deployed
             assert query["event"] == "pull_request" and query["branch"] == "main"
             assert query["head_sha"] == HEAD
             return {"workflow_runs": runs if query["page"] == "1" else []}
+        if path == f"/repos/{REPO}/actions/workflows/data-checks.yml/runs":
+            assert query["event"] == "pull_request_target" and query["branch"] == "main"
+            assert query["head_sha"] == HEAD
+            return {"workflow_runs": files if query["page"] == "1" else []}
+        if path.startswith(f"/repos/{REPO}/actions/runs/70/"):
+            return {"jobs": checked if query["page"] == "1" else []}
         if path.startswith(f"/repos/{REPO}/actions/runs/"):
             attempt = int(path.split("/attempts/")[1].split("/")[0])
             listed = jobs.get(attempt, []) if isinstance(jobs, dict) else jobs
@@ -98,10 +127,10 @@ def test_a_green_push_run_on_the_tip_verifies():
     calls = []
     result = vp.verify(github(calls=calls), ENV)
     assert result["conclusion"] == "success" and result["head_sha"] == HEAD
-    assert result["title"] == f"main at {HEAD[:12]} passed ci.yml"
-    assert (
-        result["summary"]
-        == f"Verified the release's ci.yml run 7, attempt 2: {len(vp.EXPECTED) + 1} jobs."
+    assert result["title"] == f"main at {HEAD[:12]} passed both lanes"
+    assert result["summary"] == (
+        f"Verified the release's ci.yml run 7, attempt 2: {len(vp.EXPECTED) + 1} jobs; "
+        f"data-checks.yml run 70, attempt 1: {len(vp.FILE_CHECK_JOBS)} jobs."
     )
     assert (
         f"/repos/{REPO}/actions/runs/7/attempts/2/jobs",
@@ -332,6 +361,10 @@ def test_lists_are_read_page_by_page():
             return {"commit": {"sha": OTHER}}
         if path.endswith("/pulls"):
             return [release()] if query["page"] == "1" else []
+        if path.endswith("/data-checks.yml/runs"):
+            return {"workflow_runs": [file_run()] if query["page"] == "1" else []}
+        if "/runs/70/" in path:
+            return {"jobs": file_jobs()}
         if path.endswith("/runs"):
             return {
                 "workflow_runs": first
@@ -681,3 +714,32 @@ def test_a_posted_check_sends_its_body_and_githubs_headers(monkeypatch):
         "body": b'{"name": "x"}',
         "timeout": 30,
     }
+
+
+def test_a_release_needs_its_own_passing_file_checks_run():
+    # The code lane alone is not enough: the release's own run of data-checks.yml must
+    # pass every job too.
+    bad = [
+        ([], {}, "No pull request run of data-checks.yml from main"),
+        ([file_run(event="push")], {}, "No pull request run of data-checks.yml from main"),
+        ([file_run(path=vp.WORKFLOW)], {}, "No pull request run of data-checks.yml"),
+        ([file_run(conclusion="failure")], {}, "data-checks.yml run 70 is completed, failure"),
+        (
+            [file_run(display_title=f"Release test of #11 against prod {OTHER}")],
+            {},
+            "data-checks.yml run 70 is not pull request #12's test",
+        ),
+        (
+            [file_run()],
+            {"Secret scan (Gitleaks)": "failure"},
+            "Secret scan \\(Gitleaks\\): failure",
+        ),
+        ([file_run()], {"Lint (Ruff)": None}, "Lint \\(Ruff\\): missing"),
+        ([file_run()], {"Threshold changes": "skipped"}, "Threshold changes: skipped"),
+    ]
+    for files, changes, message in bad:
+        with pytest.raises(vp.VerifyError, match=message):
+            vp.verify(github(files=files, checked=file_jobs(**changes)), ENV)
+    # The code lane is checked first, so its failure is the one reported.
+    with pytest.raises(vp.VerifyError, match="ci.yml run 7"):
+        vp.verify(github(runs=[run(conclusion="failure")], files=[]), ENV)
