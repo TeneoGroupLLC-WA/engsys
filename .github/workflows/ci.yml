@@ -84,7 +84,6 @@ jobs:
         id: route
         env:
           ENGSYS_ALLOWED_EVENTS: pull_request,push,schedule,workflow_dispatch
-          ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
           ENGSYS_OWNER_TYPE: ${{ github.event.repository.owner.type }}
           ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           ENGSYS_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}

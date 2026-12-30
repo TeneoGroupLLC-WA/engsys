@@ -25,7 +25,6 @@ def settings(**changes: str | None) -> dict[str, str]:
         "GITHUB_REPOSITORY": "example-org/example",
         "ENGSYS_HEAD_REPOSITORY": "example-org/example",
         "ENGSYS_DEFAULT_BRANCH": "main",
-        "ENGSYS_REPOSITORY_VISIBILITY": "public",
         "ENGSYS_OWNER_TYPE": "Organization",
         "ENGSYS_RUNNER_LABEL": "engsys-host",
         "ENGSYS_GITHUB_RUNNER_GROUP": "host-group",
@@ -126,38 +125,6 @@ def test_our_own_pull_request_uses_our_runners(event: str) -> None:
     assert outputs["shards-per-job"] == "4"
 
 
-@pytest.mark.parametrize("visibility", ["private", "internal"])
-@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
-def test_a_private_forks_pull_request_never_uses_our_runners(visibility: str, event: str) -> None:
-    values = settings(
-        ENGSYS_ALLOWED_EVENTS=event,
-        GITHUB_EVENT_NAME=event,
-        ENGSYS_HEAD_REPOSITORY="someone/example",
-        ENGSYS_REPOSITORY_VISIBILITY=visibility,
-    )
-    outputs = route.route(values)
-    assert outputs["data-runner"] == HOSTED
-    if event == "pull_request":
-        assert outputs["code-runner"] == HOSTED
-    # Without a hosted label it refuses, rather than use the persistent host pool.
-    values["ENGSYS_HOSTED_LABEL"] = ""
-    assert failure(values) == "A fork's pull request needs ENGSYS_HOSTED_LABEL."
-
-
-@pytest.mark.parametrize("visibility", ["private", "internal"])
-@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
-def test_a_private_repositorys_own_pull_request_needs_no_hosted_label(
-    visibility: str, event: str
-) -> None:
-    values = settings(
-        ENGSYS_ALLOWED_EVENTS=event,
-        GITHUB_EVENT_NAME=event,
-        ENGSYS_REPOSITORY_VISIBILITY=visibility,
-        ENGSYS_HOSTED_LABEL=None,
-    )
-    assert route.route(values)["data-runner"] == HOST
-
-
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
 def test_a_missing_head_repository_does_not_matter_off_pull_requests(event: str) -> None:
     values = reviewed(GITHUB_EVENT_NAME=event, ENGSYS_HEAD_REPOSITORY="someone/example")
@@ -212,7 +179,6 @@ def test_pull_request_on_the_default_branch_ref_is_not_reviewed() -> None:
     assert route.route(values)["code-runner"] == VM
 
 
-@pytest.mark.parametrize("visibility", ["public", "private", "internal"])
 @pytest.mark.parametrize("name", ["ENGSYS_FALLBACK", "ENGSYS_FALLBACK_FORCE"])
 @pytest.mark.parametrize(
     "values",
@@ -225,10 +191,8 @@ def test_pull_request_on_the_default_branch_ref_is_not_reviewed() -> None:
         ),
     ],
 )
-def test_fallback_routes_everything_to_github_hosted(
-    visibility: str, name: str, values: dict[str, str]
-) -> None:
-    outputs = route.route({**values, "ENGSYS_REPOSITORY_VISIBILITY": visibility, name: "true"})
+def test_fallback_routes_everything_to_github_hosted(name: str, values: dict[str, str]) -> None:
+    outputs = route.route({**values, name: "true"})
     assert outputs["data-runner"] == HOSTED
     if values["GITHUB_EVENT_NAME"] != "pull_request_target":
         assert outputs["code-runner"] == HOSTED
@@ -236,23 +200,9 @@ def test_fallback_routes_everything_to_github_hosted(
     assert outputs["shards-per-job"] == "2"
 
 
-@pytest.mark.parametrize("visibility", ["private", "internal"])
-@pytest.mark.parametrize("name", ["ENGSYS_FALLBACK", "ENGSYS_FALLBACK_FORCE"])
-@pytest.mark.parametrize("label", [None, ""])
-def test_a_private_fallback_needs_the_hosted_label(
-    visibility: str, name: str, label: str | None
-) -> None:
-    # Without the label the run would wait for the down pool; it fails instead.
-    values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_HOSTED_LABEL=label)
-    assert route.route(values)["code-runner"] == HOST
-    message = failure({**values, name: "true"})
-    assert message == "ENGSYS_HOSTED_LABEL must name a pinned x86-64 Ubuntu image."
-
-
 def test_user_owned_repositories_use_github_hosted() -> None:
     values = settings(
         ENGSYS_OWNER_TYPE="User",
-        ENGSYS_REPOSITORY_VISIBILITY="private",
         ENGSYS_VM_LABEL=None,
         ENGSYS_VM_RUNNER_GROUP=None,
         ENGSYS_RUNNER_LABEL=None,
@@ -275,9 +225,8 @@ def test_other_fallback_values_fail(name: str, value: str) -> None:
     assert failure(settings(**{name: value})) == f"{name} must be absent or true."
 
 
-def test_fallback_values_are_checked_in_private_repositories() -> None:
-    values = settings(ENGSYS_REPOSITORY_VISIBILITY="private", ENGSYS_FALLBACK="yes")
-    assert "ENGSYS_FALLBACK" in failure(values)
+def test_fallback_values_are_checked_on_every_run() -> None:
+    assert "ENGSYS_FALLBACK" in failure(reviewed(ENGSYS_FALLBACK="yes"))
 
 
 @pytest.mark.parametrize("event", ["", "pull_request_target", "issue_comment"])
@@ -294,12 +243,6 @@ def test_allowed_events_must_be_listed(events: str) -> None:
 
 def test_missing_allowed_events_fail() -> None:
     assert "ENGSYS_ALLOWED_EVENTS" in failure(settings(ENGSYS_ALLOWED_EVENTS=None))
-
-
-@pytest.mark.parametrize("visibility", ["", "Public", "secret"])
-def test_visibility_must_be_known(visibility: str) -> None:
-    message = failure(settings(ENGSYS_REPOSITORY_VISIBILITY=visibility))
-    assert message == "Missing or invalid ENGSYS_REPOSITORY_VISIBILITY."
 
 
 @pytest.mark.parametrize("owner", ["", "organization", "Bot"])
@@ -525,18 +468,6 @@ def test_long_repository_names_are_accepted() -> None:
         ),
         (reviewed(), {"data-runner", "code-runner", "privileged-runner"}),
         (
-            reviewed(ENGSYS_REPOSITORY_VISIBILITY="private"),
-            {"data-runner", "code-runner", "privileged-runner"},
-        ),
-        (
-            reviewed(
-                ENGSYS_REPOSITORY_VISIBILITY="private",
-                ENGSYS_VM_LABEL=None,
-                ENGSYS_VM_RUNNER_GROUP=None,
-            ),
-            {"data-runner", "code-runner"},
-        ),
-        (
             settings(ENGSYS_FALLBACK="true"),
             {"data-runner", "code-runner", "privileged-runner", "pull-request-source"},
         ),
@@ -597,16 +528,26 @@ def test_a_vm_only_organization_runs_pull_requests() -> None:
     assert route.route(values)["code-runner"] == VM
 
 
-@pytest.mark.parametrize("visibility", ["private", "internal"])
-def test_hosted_label_is_optional_for_private_repositories(visibility: str) -> None:
-    values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_HOSTED_LABEL=None)
-    assert route.route(values)["code-runner"] == HOST
-    values = settings(ENGSYS_REPOSITORY_VISIBILITY=visibility, ENGSYS_HOSTED_LABEL="bad")
-    assert "ENGSYS_HOSTED_LABEL" in failure(values)
-
-
-def test_public_repositories_need_the_hosted_label() -> None:
-    assert "ENGSYS_HOSTED_LABEL" in failure(settings(ENGSYS_HOSTED_LABEL=None))
+@pytest.mark.parametrize("label", [None, "", "bad"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        settings(),
+        reviewed(),
+        settings(
+            ENGSYS_ALLOWED_EVENTS="pull_request_target",
+            GITHUB_EVENT_NAME="pull_request_target",
+        ),
+    ],
+)
+def test_every_run_needs_the_hosted_label(label: str | None, values: dict[str, str]) -> None:
+    # A fallback or a fork's pull request may need it at any time, so a missing label
+    # fails every run, not only the one that would wait for a down pool.
+    values = {key: value for key, value in values.items() if key != "ENGSYS_HOSTED_LABEL"}
+    if label is not None:
+        values["ENGSYS_HOSTED_LABEL"] = label
+    message = failure(values)
+    assert message == "ENGSYS_HOSTED_LABEL must name a pinned x86-64 Ubuntu image."
 
 
 @pytest.mark.parametrize("label", ["engsys-vm\n", "engsys\tvm", "engsys-vm\r"])
@@ -672,45 +613,41 @@ def test_malformed_head_repositories_fail(head: str) -> None:
     assert failure(values) == "Invalid ENGSYS_HEAD_REPOSITORY."
 
 
-@pytest.mark.parametrize("visibility", ["private", "internal"])
+# Workflows from before the change still pass the repository's visibility. The route
+# ignores it, so a private repository's code runs on a VM like a public one's.
+@pytest.mark.parametrize("visibility", [None, "public", "private", "internal"])
 @pytest.mark.parametrize(
-    "values",
+    ("values", "data"),
     [
-        settings(),
-        reviewed(),
-        settings(
-            ENGSYS_ALLOWED_EVENTS="pull_request_target",
-            GITHUB_EVENT_NAME="pull_request_target",
+        (settings(), VM),
+        (reviewed(), HOST),
+        (reviewed(GITHUB_REF="refs/heads/feature"), VM),
+        (
+            settings(
+                ENGSYS_ALLOWED_EVENTS="pull_request_target",
+                GITHUB_EVENT_NAME="pull_request_target",
+            ),
+            HOST,
         ),
-        reviewed(GITHUB_REF="refs/heads/feature"),
     ],
 )
-def test_private_repositories_execute_on_the_host_pool(
-    visibility: str, values: dict[str, str]
+def test_every_repository_executes_code_on_a_vm(
+    visibility: str | None, values: dict[str, str], data: str
 ) -> None:
-    outputs = route.route({**values, "ENGSYS_REPOSITORY_VISIBILITY": visibility})
-    assert outputs["data-runner"] == HOST
+    if visibility is not None:
+        values = {**values, "ENGSYS_REPOSITORY_VISIBILITY": visibility}
+    outputs = route.route(values)
+    assert outputs["data-runner"] == data
     if values["GITHUB_EVENT_NAME"] != "pull_request_target":
-        assert outputs["code-runner"] == HOST
+        assert outputs["code-runner"] == VM
         assert outputs["privileged-runner"] == VM
 
 
-def test_private_repositories_without_a_vm_pool_have_no_privileged_runner() -> None:
+def test_code_needs_the_vm_pool_in_every_repository() -> None:
     values = settings(
         ENGSYS_REPOSITORY_VISIBILITY="private", ENGSYS_VM_LABEL=None, ENGSYS_VM_RUNNER_GROUP=None
     )
-    outputs = route.route(values)
-    assert outputs["code-runner"] == HOST
-    assert "privileged-runner" not in outputs
-
-
-def test_private_repositories_need_the_host_pool() -> None:
-    values = settings(
-        ENGSYS_REPOSITORY_VISIBILITY="private",
-        ENGSYS_RUNNER_LABEL=None,
-        ENGSYS_GITHUB_RUNNER_GROUP=None,
-    )
-    assert failure(values) == "This run needs ENGSYS_RUNNER_LABEL and ENGSYS_GITHUB_RUNNER_GROUP."
+    assert failure(values) == "This run needs ENGSYS_VM_LABEL and ENGSYS_VM_RUNNER_GROUP."
 
 
 @pytest.mark.parametrize(

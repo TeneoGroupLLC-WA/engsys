@@ -77,7 +77,7 @@ The pipeline uses three kinds of runner:
 | Runner | What it is | What runs on it |
 | --- | --- | --- |
 | GitHub-hosted | GitHub's own runners. They are slower, and a private repository pays for their minutes. | Small jobs that hold a token or decide a merge, every report reader, and every job of an outsider's pull request. |
-| Host pool | Your ordinary self-hosted runners, often called regular runners. Each one is a listener that stays up between jobs. | Jobs that only read files, for your own pull requests. In a private repository, also the jobs that run code. |
+| Host pool | Your ordinary self-hosted runners, often called regular runners. Each one is a listener that stays up between jobs. | Jobs that only read files, for your own pull requests. |
 | VM pool | Your self-hosted runners that start a fresh virtual machine for each job, and delete it after the job. | Jobs that run code, for your own pull requests and for `main`. |
 
 The pools make your own work faster. An outsider's pull request always uses GitHub's runners, for two reasons. First, anyone can open many pull requests, and on your pools they could take all of the capacity. Second, a job on the host pool can read the runner's own credentials, because the runner stays up between jobs. So only people with write access, and their bots, may use the host pool.
@@ -98,8 +98,7 @@ The right pool depends on who can open a pull request and what the job does. The
 
 | Repository | Jobs that only read files | Jobs that run code | Jobs that need root, a container engine, or netlink |
 | --- | --- | --- | --- |
-| Public, in an organization | Host pool | VM pool | VM pool |
-| Private or internal, in an organization | Host pool | VM pool, or the host pool under the conditions below | VM pool |
+| Public, private, or internal, in an organization | Host pool | VM pool | VM pool |
 | Under a personal account | GitHub-hosted | GitHub-hosted | GitHub-hosted |
 
 Every repository also runs these jobs on GitHub's runners: the control jobs (`Choose runners` and the gates), the report readers, the release check, Windows and macOS jobs, and every job of a pull request from a fork.
@@ -107,9 +106,9 @@ Every repository also runs these jobs on GitHub's runners: the control jobs (`Ch
 The reasons:
 
 - In a public repository, anyone can open a pull request, so code from a pull request runs only where it cannot reach anything else. A VM is created for one job and deleted after it, so code that changes the machine cannot affect a later job.
-- A private or internal repository's code can run on the host pool, which starts faster than a VM, but only if all of these hold. Only trusted people can write to the repository. Workflows from forks are turned off. The host pool's runner group lets the repository's pull request workflows use it, because a restriction to the default branch's workflows refuses a pull request's own copy. The starter workflows send every code job to the VM pool, so this needs a change to `Choose runners`, as engsys's [routing](ci-cd.md#routing) does.
+- A private or internal repository follows the same rule. Only its writers can open a pull request, but a host runner stays up between jobs, so a job that runs code could leave something behind for the next one. One rule for every repository is also simpler to set up and review.
 - A host runner stays up between jobs, so keep it for jobs that are small and quick, such as lint and format checks. Long jobs that use a lot of CPU or memory, such as mutation tests, belong on the VM pool, where the pressure limits below can hold them back.
-- The VM pool registers its runners in an organization, so a repository under a personal account cannot use it. Such a repository runs on GitHub's runners. A private repository under a personal account can also use a [host listener of its own](installation.md#enroll-another-repository-under-the-same-personal-account), under the same conditions as above. A public one cannot, because a listener registered to one repository has no runner group to refuse a pull request's own copy of a workflow.
+- The VM pool registers its runners in an organization, so a repository under a personal account cannot use it. Such a repository runs on GitHub's runners.
 - Never share one host runner account across organizations, and keep public and private repositories on separate listeners.
 
 ## Size the pools
@@ -198,7 +197,7 @@ Pin every action by its full commit SHA, as the starters do, and update the pins
 
 1. Make one runner group for the host pool and one for the VM pool, for example `example-host-group` and `example-vm-group`. The VM pool's group must have the name in the controller's `ENGSYS_VM_RUNNER_GROUP`, in every organization that it serves.
 2. Limit each group to the repositories that use it.
-3. Limit the host pool's group to the default branch's copy of each workflow that uses it (for a private or internal repository whose code jobs use the host pool, see [Choose where each job runs](#choose-where-each-job-runs)), for example `example-org/example-repo/.github/workflows/pr-file-checks.yml@refs/heads/main`. A pull request's own copy of a workflow runs from another ref, so it cannot use the host pool.
+3. Limit the host pool's group to the default branch's copy of each workflow that uses it, for example `example-org/example-repo/.github/workflows/pr-file-checks.yml@refs/heads/main`. A pull request's own copy of a workflow runs from another ref, so it cannot use the host pool.
 4. At Settings → Actions → General, choose Require approval for all external contributors. Then GitHub holds each run of a fork's pull request until a maintainer approves it. Before you approve a run, read the fork's changes to `.github/` and `ci/`. If a change names one of your pools, or changes what a job runs, do not approve the run.
 5. Register the repository's host listener on the host, in the host pool's group, with the steps in [Install the host runner](installation.md). A repository in an organization uses [an organization group](installation.md#enroll-a-public-repository-through-an-organization-group).
 6. Enroll the repository in the VM pool:

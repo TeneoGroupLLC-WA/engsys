@@ -115,7 +115,7 @@ The lanes in [How engsys follows the CI/CD guidance](ci-cd-engsys.md) read these
 | Variable | Purpose |
 | --- | --- |
 | `ENGSYS_VM_LABEL`, `ENGSYS_VM_RUNNER_GROUP` | The VM pool's label and runner group. They must differ from the host pool's. |
-| `ENGSYS_HOSTED_LABEL` | The exact GitHub-hosted image for fallback and report jobs, the same release as the VM image. Required in a public repository. In a private or internal repository, the guard requires it when a fallback variable is `true`, and fails the run if it is missing. |
+| `ENGSYS_HOSTED_LABEL` | The exact GitHub-hosted image for fallback and report jobs, the same release as the VM image. Required in every repository: the guard fails every run without it, because a fallback or a fork's pull request can need it at any time. |
 | `ENGSYS_FALLBACK`, `ENGSYS_FALLBACK_FORCE` | Absent, empty, or `true`. The monitor sets and deletes the first; an operator sets the second to force a fallback. Either sends every job to GitHub-hosted runners, in a public, private, or internal repository. |
 | `ENGSYS_MUTATION_SHARDS_PER_JOB`, `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` | Shards one mutation job runs at once on a self-hosted runner, and on a GitHub-hosted runner. Positive whole numbers. |
 | `ENGSYS_MUTATION_MAX_JOBS` | The most mutation jobs one run starts. A positive whole number, at most 256. |
