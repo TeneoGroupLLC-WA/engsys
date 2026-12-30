@@ -7,8 +7,7 @@ the merge base, so a branch that predates a raise on the default branch is not b
 
 The protected paths come from the default branch's ``ci/protected.toml``. A path counts if
 the diff from the merge base adds, edits or deletes it, and a rename counts for its old and
-its new path. The lockfile counts only when one of its packages changes. A missing, empty
-or unreadable list fails the check.
+its new path. A missing, empty or unreadable list fails the check.
 
 A protected change passes only when a person listed in ``ENGSYS_THRESHOLD_APPROVERS`` has
 approved the pull request's current head. A bot's review never counts. A maintainer who
@@ -35,7 +34,6 @@ API = "https://api.github.com"
 PAGE = 100
 GATES = "ci/gates.toml"
 MAX_GATES = 1024 * 1024
-MAX_LOCK = 16 * 1024 * 1024
 TREE_ENTRY = re.compile(rb"100(644|755) blob ([0-9a-f]{40})\t([^\x00]+)\x00", re.ASCII)
 PART = re.compile(r"[A-Za-z0-9_.-]+", re.ASCII)
 Fetch = Callable[[str, str], object]
@@ -165,8 +163,8 @@ def pattern(text: object) -> str:
     return text
 
 
-def protected_list(path: Path) -> tuple[list[str], str | None]:
-    """Return the protected path patterns and the lockfile path, failing on a bad list."""
+def protected_list(path: Path) -> list[str]:
+    """Return the protected path patterns, failing on a missing, empty or unreadable list."""
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as error:
@@ -177,15 +175,7 @@ def protected_list(path: Path) -> tuple[list[str], str | None]:
     paths = table.get("paths") if isinstance(table, dict) else None
     if not isinstance(paths, list) or not paths:
         raise ThresholdError(f"{path.name} lists no protected paths.")
-    patterns = [pattern(item) for item in paths]
-    lock = data.get("lockfile", {})
-    if not isinstance(lock, dict):
-        raise ThresholdError(f"{path.name} has an invalid [lockfile] table.")
-    lockfile = lock.get("path")
-    if lockfile is not None:
-        if "*" in pattern(lockfile):
-            raise ThresholdError(f"{path.name} must name the lockfile by its exact path.")
-    return patterns, lockfile
+    return [pattern(item) for item in paths]
 
 
 def matches(pattern: str, path: str) -> bool:
@@ -209,45 +199,12 @@ def changed_paths(git_dir: Path, base: str, head: str) -> list[str]:
     return [name.decode("utf-8", "surrogateescape") for name in output.split(b"\0") if name]
 
 
-def packages(data: bytes | None, name: str) -> set[str]:
-    """The lockfile's package entries, each as canonical JSON, without the project itself."""
-    if data is None:
-        return set()
-    try:
-        lock = tomllib.loads(data.decode("utf-8"))
-    except (UnicodeError, tomllib.TOMLDecodeError) as error:
-        raise ThresholdError(f"{name} is not valid TOML.") from error
-    entries = lock.get("package", [])
-    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
-        raise ThresholdError(f"{name} has an unexpected package list.")
-    project = ({"editable": "."}, {"virtual": "."})
-    return {
-        json.dumps(entry, sort_keys=True, default=str)
-        for entry in entries
-        if entry.get("source") not in project
-    }
-
-
-def lock_changes(before: set[str], after: set[str]) -> list[str]:
-    """The names of the packages whose entries differ between two lockfiles."""
-    return sorted({json.loads(entry).get("name", "?") for entry in before ^ after})
-
-
 def protected_changes(git_dir: Path, base: str, head: str, listing: Path) -> list[str]:
     """Return the protected changes between ``base`` and ``head``, with a line for each."""
-    patterns, lockfile = protected_list(listing)
+    patterns = protected_list(listing)
     paths = changed_paths(git_dir, base, head)
     print(f"Protected paths: {len(paths)} changed files checked against {len(patterns)} patterns.")
-    found = [path for path in paths if any(matches(item, path) for item in patterns)]
-    if lockfile is not None and lockfile in paths and lockfile not in found:
-        before = packages(blob(git_dir, base, lockfile, MAX_LOCK), lockfile)
-        after = packages(blob(git_dir, head, lockfile, MAX_LOCK), lockfile)
-        names = lock_changes(before, after)
-        if names:
-            found.append(f"{lockfile} (packages: {', '.join(names)})")
-        else:
-            print(f"{lockfile}: no package changed.")
-    return found
+    return [path for path in paths if any(matches(item, path) for item in patterns)]
 
 
 def approvers(text: str) -> set[str]:

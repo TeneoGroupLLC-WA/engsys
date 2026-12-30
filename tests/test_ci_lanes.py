@@ -2,7 +2,6 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -1500,6 +1499,7 @@ def history(path: Path, before: dict[str, bytes], after: dict[str, bytes]) -> tu
         "harness_tests/deep/conftest.py",
         "pyproject.toml",
         ".python-version",
+        "uv.lock",
         "src/engsys/scope.py",
         "src/engsys/mutation.py",
         "install/deploy.py",
@@ -1509,9 +1509,8 @@ def history(path: Path, before: dict[str, bytes], after: dict[str, bytes]) -> tu
     ],
 )
 def test_the_list_protects_itself_the_gates_the_test_settings_and_the_release_code(path):
-    patterns, lockfile = thresholds.protected_list(LISTING)
+    patterns = thresholds.protected_list(LISTING)
     assert any(thresholds.matches(item, path) for item in patterns)
-    assert lockfile == "uv.lock"
 
 
 @pytest.mark.parametrize(
@@ -1525,7 +1524,7 @@ def test_the_list_protects_itself_the_gates_the_test_settings_and_the_release_co
     ],
 )
 def test_other_paths_are_not_protected(path):
-    patterns, _ = thresholds.protected_list(LISTING)
+    patterns = thresholds.protected_list(LISTING)
     assert not any(thresholds.matches(item, path) for item in patterns)
 
 
@@ -1547,48 +1546,6 @@ def test_deletes_and_renames_count_for_the_old_and_the_new_path(tmp_path, capsys
     )
 
 
-UV_LOCK = b"""version = 1
-requires-python = ">=3.12"
-
-[[package]]
-name = "engsys"
-version = "0.1.0"
-source = { editable = "." }
-
-[[package]]
-name = "pytest"
-version = "%s"
-source = { registry = "https://pypi.org/simple" }
-"""
-
-
-def test_the_lockfile_counts_only_when_a_package_changes(tmp_path, capsys):
-    listing = gates_file(
-        tmp_path / "p.toml", '[protected]\npaths = ["ci/**"]\n\n[lockfile]\npath = "uv.lock"\n'
-    )
-    old = UV_LOCK % b"9.0.1"
-    git_dir, base, head = history(tmp_path, {"uv.lock": old}, {"uv.lock": UV_LOCK % b"9.0.2"})
-    assert thresholds.protected_changes(git_dir, base, head, listing) == [
-        "uv.lock (packages: pytest)"
-    ]
-    # Only the project's own entry and the header changed: no test tool moved.
-    same = old.replace(b'version = "0.1.0"', b'version = "0.2.0"').replace(b"3.12", b"3.13")
-    git_dir, base, head = history(tmp_path / "2", {"uv.lock": old}, {"uv.lock": same})
-    capsys.readouterr()
-    assert thresholds.protected_changes(git_dir, base, head, listing) == []
-    assert "uv.lock: no package changed." in capsys.readouterr().out
-    # Deleting the lockfile removes every package.
-    git_dir, base, head = history(tmp_path / "3", {"uv.lock": old, "a": b"a"}, {"a": b"a"})
-    assert thresholds.protected_changes(git_dir, base, head, listing) == [
-        "uv.lock (packages: pytest)"
-    ]
-    for bad in (b"[[package]\n", b"package = 3\n", b"package = [1]\n", b"\xff"):
-        git_dir, base, head = history(tmp_path / "x", {"uv.lock": old}, {"uv.lock": bad})
-        with pytest.raises(thresholds.ThresholdError, match="uv.lock"):
-            thresholds.protected_changes(git_dir, base, head, listing)
-        shutil.rmtree(tmp_path / "x")
-
-
 @pytest.mark.parametrize(
     ("body", "message"),
     [
@@ -1605,9 +1562,6 @@ def test_the_lockfile_counts_only_when_a_package_changes(tmp_path, capsys):
         ('[protected]\npaths = ["/x"]\n', "not a supported pattern"),
         ('[protected]\npaths = ["a//b"]\n', "not a supported pattern"),
         ('[protected]\npaths = ["a b"]\n', "not a supported pattern"),
-        ('lockfile = 3\n[protected]\npaths = ["x"]\n', "invalid \\[lockfile\\]"),
-        ('[protected]\npaths = ["x"]\n[lockfile]\npath = "*.lock"\n', "not a supported pattern"),
-        ('[protected]\npaths = ["x"]\n[lockfile]\npath = "a/**"\n', "exact path"),
     ],
 )
 def test_a_missing_empty_or_unreadable_list_fails(tmp_path, body, message, capsys):

@@ -22,6 +22,9 @@ paths = [
   "**/conftest.py",
   "pyproject.toml",
   ".python-version",
+  # The lockfile, whole: engsys has no runtime dependencies, so every package in it is a
+  # test or check tool.
+  "uv.lock",
   # The code that measures coverage and mutation and decides the results.
   "src/engsys/cli.py",
   "src/engsys/evidence.py",
@@ -35,9 +38,3 @@ paths = [
   "install/deploy_apply.py",
   "install/install_deploy.py",
 ]
-
-# The lockfile is protected when a package in it changes: added, removed, or given another
-# version, source or file hashes. engsys has no runtime dependencies, so every package in
-# it is a test or check tool.
-[lockfile]
-path = "uv.lock"
