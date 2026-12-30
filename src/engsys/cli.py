@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TextIO
 
-from . import mutation
+from . import mutation, release_mutation
 from .config import read_env, runner_target, validate_routing, validate_runner
 from .evidence import (
     EvidenceError,
@@ -238,6 +238,13 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     merged.add_argument("--scope", choices=("full", "files", "functions"), default="full")
     merged.add_argument("--base")
     merged.add_argument("--report", type=Path, required=True)
+    found = commands.add_parser("mutation-baseline")
+    found.add_argument("--deployment-branch", required=True)
+    regressed = commands.add_parser("mutation-regression")
+    regressed.add_argument("--plan", type=Path, required=True)
+    regressed.add_argument("--report", type=Path, required=True)
+    regressed.add_argument("--baseline", type=Path, required=True)
+    regressed.add_argument("--released", required=True)
     commands.add_parser("runner-target")
     config = commands.add_parser("config")
     config.add_argument("--env-file", type=Path)
@@ -309,6 +316,43 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         planned = mutation.load_plan(read_json(args.plan))
         fragments = mutation.run_job(root, planned, args.job, args.shards_per_job, mutmut)
         write_json(args.report, {"fragments": [mutation.fragment_data(f) for f in fragments]})
+        return 0
+    if args.check == "mutation-baseline":
+        repository = os.environ.get("GITHUB_REPOSITORY", "")
+        default = os.environ.get("ENGSYS_DEFAULT_BRANCH", "")
+        token = os.environ.get("GITHUB_TOKEN", "")
+        if not repository or not default or not token:
+            raise EvidenceError(
+                "GITHUB_REPOSITORY, ENGSYS_DEFAULT_BRANCH and GITHUB_TOKEN are required."
+            )
+        try:
+            found = release_mutation.baseline(
+                release_mutation.github(token), repository, default, args.deployment_branch
+            )
+        except ValueError as error:
+            raise EvidenceError("GitHub returned an unreadable answer.") from error
+        print(f"released={found.revision}")
+        print(f"run-id={found.run_id}")
+        print(f"artifact={found.artifact}")
+        return 0
+    if args.check == "mutation-regression":
+        planned = mutation.load_plan(read_json(args.plan))
+        scored = read_json(args.report)
+        if planned.scope != "full" or scored.get("revision") != planned.revision:
+            raise EvidenceError("The report and the plan are not the same full run.")
+        lost = release_mutation.regressions(
+            root, planned.catalog, scored, read_json(args.baseline), args.released
+        )
+        if lost:
+            print(
+                f"Mutation regression: {len(lost)} mutants in code unchanged since the last "
+                f"release, {args.released[:12]}, were killed then and live now:",
+                file=sys.stderr,
+            )
+            for name in lost:
+                print(f"  {name}", file=sys.stderr)
+            return 1
+        print(f"Mutation regression: none since the last release, {args.released[:12]}.")
         return 0
     if args.check == "mutation-merge":
         args.report.unlink(missing_ok=True)

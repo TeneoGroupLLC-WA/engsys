@@ -14,6 +14,16 @@ SOURCE_DIRS = (Path("src/engsys"), Path("install"), Path("ci"))
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 Symbols = dict[tuple[str, str], str]
 PRAGMA = re.compile(rb"no\s*mutate", re.IGNORECASE)
+# Changes to these widen a diff run to every source. A change to a test file does not:
+# it can only weaken the tests of code it does not touch, and the release's full run
+# catches that by comparing each unchanged mutant with the last release.
+WIDENING = (
+    ":(glob)**/conftest.py",
+    "pyproject.toml",
+    "uv.lock",
+    ".python-version",
+    ".env.example",
+)
 
 
 def module_functions(source: bytes) -> tuple[Symbols, str]:
@@ -85,15 +95,9 @@ def changed_sources(
         base,
         head,
         "--",
-        "tests",
-        "harness_tests",
-        "conftest.py",
-        "pyproject.toml",
-        "uv.lock",
-        ".python-version",
-        ".env.example",
+        *WIDENING,
     ):
-        return None  # Changes to the inputs that decide which mutants are killed widen the gate.
+        return None  # A change to the test setup or the settings can change any mutant's result.
     entries = (
         git(
             root,

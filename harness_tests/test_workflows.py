@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml"]
 GATES = [
-    ("ci.yml", "Tests and quality gate", {"data", "mutation"}),
+    ("ci.yml", "Tests and quality gate", {"data", "plan", "mutation", "score", "regression"}),
     ("data-checks.yml", "File checks gate", set()),
 ]
 
@@ -114,10 +114,23 @@ def test_check_matrices_keep_every_mandatory_check(key, names):
 def test_ci_keeps_rerun_evidence_and_fails_pipelines():
     text = (WORKFLOWS / "ci.yml").read_text()
     assert "defaults:\n  run:\n    shell: bash\n" in text
-    assert text.count("overwrite: true") == 2
+    assert text.count("overwrite: true") == 3
     planned = "${{ needs.plan.outputs.attempt }}"
     assert f"name: mutation-job-{planned}-${{{{ matrix.job }}}}" in text
-    assert text.count(f"name: mutation-plan-{planned}") == 2
+    assert text.count(f"name: mutation-plan-{planned}") == 3
+    # The score keeps only a full report, for 90 days; the regression job reads this run's.
+    assert text.count(f"name: mutation-report-{planned}") == 2
+    score = job_text("ci.yml", "score")
+    assert "if: ${{ needs.plan.outputs.scope == 'full' }}" in score
+    assert "retention-days: 90" in score
+    assert "if: ${{ github.event_name != 'push' }}" in job_text("ci.yml", "plan")
+    regression = job_text("ci.yml", "regression")
+    assert (
+        "if: ${{ github.event_name == 'workflow_dispatch' && needs.score.result == 'success' }}"
+        in regression
+    )
+    assert "engsys mutation-baseline" in regression and "--deployment-branch prod" in regression
+    assert "run-id: ${{ steps.baseline.outputs.run-id }}" in regression
     assert f"pattern: mutation-job-{planned}-*" in text
     assert "github.event.pull_request.base.sha" in job_text("ci.yml", "route")
     data = job_text("ci.yml", "data")
