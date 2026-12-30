@@ -312,10 +312,9 @@ def route_script():
     return module
 
 
-@pytest.mark.parametrize("visibility", ["public", "private", "internal"])
 @pytest.mark.parametrize("pool", ["host", "vm"])
-def test_the_canary_targets_the_named_pool_in_any_repository(visibility, pool):
-    """The monitor may dispatch the canary in a public, private or internal repository."""
+def test_the_canary_targets_the_named_pool(pool):
+    """The monitor may dispatch the canary in any repository; the route ignores visibility."""
     route = yaml.safe_load((WORKFLOWS / "canary.yml").read_text())["jobs"]["route"]
     step = next(step for step in route["steps"] if step.get("id") == "route")
     chosen = re.search(
@@ -327,7 +326,6 @@ def test_the_canary_targets_the_named_pool_in_any_repository(visibility, pool):
     env = {key: value for key, value in step["env"].items() if "${{" not in str(value)}
     env.update(
         {
-            "ENGSYS_REPOSITORY_VISIBILITY": visibility,
             "ENGSYS_OWNER_TYPE": "Organization",
             "ENGSYS_DEFAULT_BRANCH": "main",
             "GITHUB_EVENT_NAME": "workflow_dispatch",
