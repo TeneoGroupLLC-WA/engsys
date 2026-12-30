@@ -498,3 +498,137 @@ def test_post_sends_the_check_run(monkeypatch):
         "body": {"name": "n"},
         "type": "application/json",
     }
+
+
+def headers_of(monkeypatch, call):
+    seen = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *args):
+            return b"{}"
+
+    def urlopen(request, timeout):
+        seen.update(request.header_items())
+        seen["url"] = request.full_url
+        return Response()
+
+    monkeypatch.setattr(vp.urllib.request, "urlopen", urlopen)
+    call()
+    return seen
+
+
+def test_reads_send_githubs_headers(monkeypatch):
+    seen = headers_of(monkeypatch, lambda: vp.github("t")("/x", {"a": "b c"}))
+    assert seen == {
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer t",
+        "X-github-api-version": "2022-11-28",
+        "url": f"{vp.API}/x?a=b+c",
+    }
+    assert headers_of(monkeypatch, lambda: vp.github("t")("/x", {}))["url"] == f"{vp.API}/x"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"GITHUB_REPOSITORY": "x"}, "Missing or invalid GITHUB_REPOSITORY."),
+        ({"ENGSYS_HEAD_SHA": "x"}, "Missing or invalid ENGSYS_HEAD_SHA."),
+        ({"ENGSYS_DEFAULT_BRANCH": ""}, "Missing or invalid ENGSYS_DEFAULT_BRANCH."),
+        (
+            {"ENGSYS_HEAD_REPOSITORY": "someone/example"},
+            "The pull request's head is not a branch of this repository.",
+        ),
+        ({"ENGSYS_HEAD_REF": "topic"}, "The pull request's head branch is not main."),
+    ],
+)
+def test_candidate_messages_are_whole(change, message):
+    with pytest.raises(vp.VerifyError) as raised:
+        vp.candidate(ENV | change)
+    assert str(raised.value) == message
+
+
+@pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "ENGSYS_HEAD_SHA", "ENGSYS_HEAD_REF"])
+def test_a_missing_candidate_value_is_refused(missing):
+    env = {key: value for key, value in ENV.items() if key != missing}
+    with pytest.raises(vp.VerifyError):
+        vp.candidate(env)
+
+
+def test_the_newest_run_wins_whatever_its_id():
+    newer = run(id=3, created_at="2026-12-25T11:00:00Z", conclusion="failure")
+    with pytest.raises(vp.VerifyError) as raised:
+        vp.verify(github(runs=[run(id=9), newer]), ENV)
+    assert str(raised.value) == "ci.yml run 3 is completed, failure."
+    undated = run(id=9)
+    del undated["created_at"]
+    with pytest.raises(vp.VerifyError, match="ci.yml run 3 is"):
+        vp.verify(github(runs=[undated, newer]), ENV)
+    pathless = run(id=9, created_at="2026-12-25T12:00:00Z")
+    del pathless["path"]
+    with pytest.raises(vp.VerifyError, match="ci.yml run 3 is"):
+        vp.verify(github(runs=[pathless, newer]), ENV)
+
+
+def test_the_verifiers_messages_are_whole():
+    def message(fetch, env=ENV):
+        with pytest.raises(vp.VerifyError) as raised:
+            vp.verify(fetch, env)
+        return str(raised.value)
+
+    assert message(github(tip=OTHER)) == (
+        f"{HEAD[:12]} is not the tip of main. Promote the current tip."
+    )
+    assert message(github(runs=[])) == (
+        f"No pull request run of ci.yml from main for {HEAD[:12]}. The release pull request "
+        "starts one when it opens or its head changes."
+    )
+    assert message(github(runs=[run(status="in_progress", conclusion=None)])) == (
+        "ci.yml run 7 is in_progress, no result."
+    )
+    two = all_jobs(**{"Unit tests": "failure", "Lint (Ruff)": None})
+    assert message(github(jobs=two)) == (
+        "ci.yml run 7 attempt 2: Unit tests: failure; Lint (Ruff): missing"
+    )
+    no_target = {key: value for key, value in RUN_ENV.items() if key != "ENGSYS_DEPLOYMENT_BRANCH"}
+    assert message(github(), no_target) == "Missing or invalid ENGSYS_DEPLOYMENT_BRANCH."
+    assert message(github(), RUN_ENV | {"ENGSYS_DEPLOYMENT_BRANCH": "a b"}) == (
+        "Missing or invalid ENGSYS_DEPLOYMENT_BRANCH."
+    )
+    no_event = {key: value for key, value in RUN_ENV.items() if key != "GITHUB_EVENT_NAME"}
+    assert vp.verify(github(open_pulls=[]), no_event)["conclusion"] == "skipped"
+
+
+def test_a_posted_check_sends_its_body_and_githubs_headers(monkeypatch):
+    sent = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def urlopen(request, timeout):
+        sent.update(request.header_items())
+        sent["method"], sent["url"], sent["body"] = request.method, request.full_url, request.data
+        sent["timeout"] = timeout
+        return Response()
+
+    monkeypatch.setattr(vp.urllib.request, "urlopen", urlopen)
+    vp.post({"name": "x"}, REPO, "t")
+    assert sent == {
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer t",
+        "Content-type": "application/json",
+        "X-github-api-version": "2022-11-28",
+        "method": "POST",
+        "url": f"{vp.API}/repos/{REPO}/check-runs",
+        "body": b'{"name": "x"}',
+        "timeout": 30,
+    }

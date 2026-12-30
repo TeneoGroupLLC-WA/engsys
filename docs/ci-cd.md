@@ -279,9 +279,35 @@ The canary workflow lives in one repository the operator chooses, public, privat
 
 Every job of a covered repository must run correctly on both kinds of runner: the same pinned tool versions, the same operating system release, no host-only paths, and no reliance on a local cache.
 
+## Test plan by event
+
+We recommend this test plan. Each event runs what it needs, and a release trusts no earlier result:
+
+| Event | What runs |
+| --- | --- |
+| A pull request into the default branch | Every check. Mutation covers only the functions that the pull request changes, and widens to all of the code only when a change affects how every test runs: a `conftest.py`, the project file, the lockfile, example settings, or the interpreter pin. A change to other test files does not widen it. |
+| A push to the default branch | Every check except mutation. It warns early when a merge broke something, but a release does not depend on it. |
+| A pull request into a deployment branch, which is a release | Every check, the data checks and mutation over all of the code included, on the merge commit that the deployment branch would get. |
+| The weekly schedule | Every check, with mutation over all of the code. It finds drift that no single change shows, for example a new advisory or a tool version that the lockfile does not pin. |
+
+The release's own run is the only run that the release check accepts. A pull request into `main` tests only what it changed, so an earlier run can miss a weakness in code that it did not touch, and a push run can be days older than the release. The release's run takes longer than a pull request's, because it scores every mutant, so start it when the release pull request opens.
+
+The release gate is pass or fail on that run. Do not compare a release's score with the last release's to block it. The score moves for reasons that are not defects, for example when well-tested code is deleted, and a gate that blocks a good release teaches people to bypass it. To keep a higher bar, raise the threshold in the default branch's gate settings when the score leaves room. Lowering a threshold needs a maintainer's approval, so the higher bar holds.
+
+### Gate metrics
+
+Record each gate's result as metrics, and watch them on a dashboard. They do not block anything. Record at least:
+
+- the mutation score, with killed, survived, no-test and timed-out counts;
+- line coverage and the unit test count, with skipped tests;
+- each job's queue wait and run time, kept apart, and the time of mutation all up;
+- what started the run, a pull request, a release, a push or the weekly schedule, so that a release's longer run never shares a line with a pull request's.
+
+A metric that drifts is a reason to look, for example a mutation score that falls from release to release while it stays above the threshold. engsys's plan for this is in [#179](https://github.com/TeneoGroupLLC-WA/engsys/issues/179).
+
 ## Promotion and deployment
 
-Promotion moves a verified default-branch commit to a deployment branch through a pull request that a maintainer approves, whatever files it changes. The promotion App verifies the latest push run for that exact commit, its workflow, jobs, and results, and posts a check that only it can post. A deployment branch requires a pull request from the default branch, that check, and a maintainer's approval through the ruleset's required reviewers from the first promotion on, and blocks direct pushes, force pushes, and deletion. The gates' names can be imitated, so a deployment branch relies on the App's check rather than on them. Only an administrator may bypass it, in an emergency. The [deployment contract](deployment.md) has the full rules.
+Promotion moves a verified default-branch commit to a deployment branch through a pull request that a maintainer approves, whatever files it changes. The promotion App verifies the release pull request's own run for that exact commit, its workflow, jobs, and results, and posts a check that only it can post. A deployment branch requires a pull request from the default branch, that check, and a maintainer's approval through the ruleset's required reviewers from the first promotion on, and blocks direct pushes, force pushes, and deletion. The gates' names can be imitated, so a deployment branch relies on the App's check rather than on them. Only an administrator may bypass it, in an emergency. The [deployment contract](deployment.md) has the full rules.
 
 With pull deployment, approving the pull request into the deployment branch is the only human approval in a release. Nothing after it waits for a person.
 

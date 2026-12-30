@@ -15,13 +15,14 @@ You can give this guide to a coding agent in another repository and ask it to se
 5. Never ask the maintainer to paste a private key, a token, or a secret into the conversation. The maintainer puts each secret in GitHub or on the host directly.
 6. Never give an App or a bot a bypass on a ruleset.
 7. When a check fails, read its log and fix the cause. Do not remove the check or lower a threshold to make it pass.
+8. Follow the [recommended test plan](ci-cd.md#test-plan-by-event): changed functions on a pull request, no mutation on a push to `main`, and the full suite on the release pull request's own commit. Tell the maintainer where the starter files differ from it.
 
 ## What the pipeline does
 
 A change reaches production in two steps, and each step has its own checks:
 
 1. A pull request into `main`. Two workflows test it. `PR file checks` reads the pull request's files without running them. `Tests and quality` runs the pull request's code and measures its tests. The `main` ruleset requires each workflow's gate, so a pull request merges only when both gates pass.
-2. A pull request from `main` into `prod`, which is a release. It runs no tests, because `Tests and quality` already ran on `main` for the same commit. `Release check` makes sure that this run passed and posts one check as an App. The `prod` ruleset requires that check, and a maintainer approves the release.
+2. A pull request from `main` into `prod`, which is a release. The starter files run no tests on it, because `Tests and quality` already ran on `main` for the same commit, and `Release check` makes sure that this run passed and posts one check as an App. We recommend instead that the release pull request runs every check, mutation over all of the code included, on its own merge commit, and that `Release check` accepts only that run. The [test plan by event](ci-cd.md#test-plan-by-event) explains why. [#180](https://github.com/TeneoGroupLLC-WA/engsys/issues/180) changes the starter files to do this. The `prod` ruleset requires that check, and a maintainer approves the release.
 
 ## Job names and definitions
 
@@ -156,17 +157,20 @@ GitHub cannot make one gate for two workflows, because a job can wait only for j
 
 The `File checks gate` uses its own `needs` list, because a pull request cannot change that file. The `Tests and quality gate` reads its list of required jobs from the default branch's `ci/required-jobs.json`. If a pull request removes a job from its copy of the workflow, the gate fails, because the default branch's list still names that job. A job that the list does not name yet may pass too, so one pull request can add a job to the workflow, to its `needs`, and to the list.
 
+A gate is pass or fail, so it does not show a slow decline, for example a mutation score that falls from release to release while it stays above the threshold. We recommend that you also record each gate's result and each job's time as [gate metrics](ci-cd.md#gate-metrics), and watch them on a dashboard. To keep a higher bar, raise a threshold in a pull request when the score leaves room. Do not block a release on a comparison with the last one.
+
 ## Run the full mutation tests every week
 
 Mutation tests on every pull request can take long. A faster plan tests only what changed, and adds one full run each week:
 
 | Event | What the mutation tests cover |
 | --- | --- |
-| A pull request | The functions that the pull request changes. A change to the tests, the test configuration, or the lockfile widens it to all of the code, because such a change can lower the score of code that did not change. |
-| A push to `main` | The files that the push changes. |
+| A pull request into `main` | The functions that the pull request changes. A change to a `conftest.py`, the project file, or the lockfile widens it to all of the code, because such a change affects how every test runs. A change to other test files does not. |
+| A push to `main` | Nothing. The release scores all of the code before `prod` gets it. |
+| A release, the pull request into `prod` | All of the code, on the release's own merge commit. |
 | The weekly schedule, or a manual run from `main` | All of the code. |
 
-The [mutation contract](mutation.md) defines each scope, including the other changes that widen a run. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
+This is the [recommended test plan](ci-cd.md#test-plan-by-event). The [mutation contract](mutation.md) defines each scope, including the other changes that widen a run. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
 
 The starter workflow tests all of the code on every run, so it needs no weekly run. To test only what changed, you need more than a new trigger. The plan, the score check, the gate, and the release check must accept a run that selects no mutants, which the starter's score check refuses. engsys's `ci/` scripts and its mutation commands do this, so start from them.
 
