@@ -1,6 +1,6 @@
 # engsys repository guidance
 
-Use [requirements](docs/requirements.md) for intended behavior, [architecture](docs/architecture.md) for system decisions, and [technical design](docs/technical-design.md) for implementation contracts. Update the affected document when a change alters its contract. The [tool inventory](docs/tooling.md) records local precedents and candidate tools.
+Use the [pipeline standard](docs/pipeline.md) as the source of truth for the path from a pull request to production: its goals, stages and gates. Use [requirements](docs/requirements.md) for intended behavior, [architecture](docs/architecture.md) for system decisions, and [technical design](docs/technical-design.md) for implementation contracts. Update the affected document when a change alters its contract. The [tool inventory](docs/tooling.md) records local precedents and candidate tools.
 
 Product management owns scope and acceptance. The architect owns system decisions and reviews the design. Technical design owns workflow, runner, and report contracts. Record decisions and open questions in the corresponding repository document.
 

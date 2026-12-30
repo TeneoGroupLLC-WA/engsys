@@ -1,6 +1,6 @@
 # The gates
 
-This page explains the checks that a change must pass before it reaches production, and why each one exists. engsys uses this design for itself, and we recommend it to every repository that uses the pipeline. The [setup guide](ci-setup-guide.md) tells you how to install it. Names on this page are engsys's own, and your repository chooses its own.
+This page explains the checks that a change must pass in engsys before it reaches production, and why each one exists. It is how engsys implements the [pipeline standard](pipeline.md), which sets the goals, the stages and the 27 gates that every repository adopts. Where this page and the standard differ, the standard is the target. The [setup guide](ci-setup-guide.md) tells you how to install it. Names on this page are engsys's own, and your repository chooses its own.
 
 ## Terms
 
