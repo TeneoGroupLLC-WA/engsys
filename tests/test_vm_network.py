@@ -147,15 +147,20 @@ def listing(*entries):
     return json.dumps({"nftables": [{"metainfo": {"version": "1"}}, *entries]})
 
 
-def tables(rule="drop"):
+def tables(rule="drop", tag=None):
+    """Live tables as nft lists them; by default tagged as the fixture's rules tag them."""
+    tag = tag or net.rules_tag(net.rules(net.parse(VALUES)))
     return {
         (net.NFT, "-j", "-n", "list", "table", "inet"): (
             0,
-            listing({"rule": {"chain": "guest", "expr": rule, "handle": 4}}),
+            listing(
+                {"table": {"name": "engsys_vm", "handle": 8, "comment": tag}},
+                {"rule": {"chain": "guest", "expr": rule, "handle": 4}},
+            ),
         ),
         (net.NFT, "-j", "-n", "list", "table", "bridge"): (
             0,
-            listing({"table": {"name": "engsys_vm", "handle": 9}}),
+            listing({"table": {"name": "engsys_vm", "handle": 9, "comment": tag}}),
         ),
     }
 
@@ -163,9 +168,13 @@ def tables(rule="drop"):
 def test_table_digest_ignores_handles_and_needs_both_tables():
     first = net.table_digest(Shell(tables()))
     moved = tables()
+    tag = net.rules_tag(net.rules(net.parse(VALUES)))
     moved[(net.NFT, "-j", "-n", "list", "table", "inet")] = (
         0,
-        listing({"rule": {"chain": "guest", "expr": "drop", "handle": 99}}),
+        listing(
+            {"table": {"name": "engsys_vm", "handle": 98, "comment": tag}},
+            {"rule": {"chain": "guest", "expr": "drop", "handle": 99}},
+        ),
     )
     assert net.table_digest(Shell(moved)) == first
     assert net.table_digest(Shell(tables("accept"))) != first
@@ -583,3 +592,80 @@ def test_load_stages_the_persistent_copy_before_changing_the_host(tmp_path, netw
     with pytest.raises(net.NetworkError):
         net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state", persist)
     assert staged == [net.rules(network)] and persist.read_text() == "old"
+
+
+def test_rules_tag_both_tables_with_a_tag_of_their_text(network):
+    text = net.rules(network)
+    tag = net.rules_tag(text)
+    assert text.count(f'    comment "{tag}"') == 2
+    assert tag != net.rules_tag(
+        net.rules(net.parse(VALUES | {"ENGSYS_VM_DNS_RESOLVERS": "9.9.9.9"}))
+    )
+    with pytest.raises(net.NetworkError, match="carry no tag"):
+        net.rules_tag(text.replace("comment", "# comment"))
+
+
+OLD = "engsys 0000000000000000"
+
+
+@pytest.mark.parametrize(
+    ("inet", "bridge"),
+    [(OLD, OLD), (None, None), ("new", OLD), (OLD, "new")],
+    ids=["earlier rules", "untagged rules", "bridge reloaded", "inet reloaded"],
+)
+def test_load_fails_when_a_reload_put_other_tables_back(tmp_path, network, inet, bridge):
+    new = net.rules_tag(net.rules(network))
+
+    def tagged(family, tag):
+        tag = new if tag == "new" else tag
+        table = {"name": "engsys_vm", "handle": 1} | ({"comment": tag} if tag else {})
+        return (net.NFT, "-j", "-n", "list", "table", family), (0, listing({"table": table}))
+
+    state = tmp_path / "run" / "engsys-vm"
+    state.mkdir(parents=True)
+    persist = tmp_path / "etc" / "network.nft"
+    persist.parent.mkdir()
+    for path, text in (
+        (state / "network.sha256", "earlier\n"),
+        (state / "network.nft", "a"),
+        (persist, "a"),
+    ):
+        path.write_text(text)
+    replies = routes({"dst": "10.1.0.0/16", "dev": "eth0"}) | dict(
+        [tagged("inet", inet), tagged("bridge", bridge)]
+    )
+    replies[(net.IP, "link", "show")] = (1, "", "does not exist")
+    replies[(net.IPTABLES, "-w", "-C")] = (1, "")
+    with pytest.raises(net.NetworkError, match="changed during the load"):
+        net.load(network, Shell(replies), tmp_path / "fwd", state, persist)
+    # Nothing is published: checks keep the earlier pair, and the next host firewall
+    # reload keeps the earlier include.
+    assert (state / "network.sha256").read_text() == "earlier\n"
+    assert (state / "network.nft").read_text() == "a"
+    assert persist.read_text() == "a"
+
+
+def test_the_tag_follows_the_rules_text_not_only_the_settings(network, monkeypatch):
+    before = net.rules_tag(net.rules(network))
+    # New code that renders other rules from the same settings gets another tag.
+    monkeypatch.setattr(net, "NON_PUBLIC_V4", (*net.NON_PUBLIC_V4, "198.18.0.0/15"))
+    assert net.rules_tag(net.rules(network)) != before
+
+
+def test_load_takes_the_digest_and_tags_from_one_listing_of_each_table(tmp_path, network):
+    replies = tables() | routes() | {(net.IPTABLES,): (1, "")}
+    first = {key: value for key, value in replies.items() if key[:2] == (net.NFT, "-j")}
+    reads = []
+
+    def once(args):
+        # Later reads see tables a reload put back; only the first read is the load's.
+        reads.append(args)
+        stale = tables("accept", tag=OLD)[tuple(args[:6])]
+        return first[tuple(args[:6])] if len(reads) <= 2 else stale
+
+    for key in first:
+        replies[key] = once
+    net.load(network, Shell(replies), tmp_path / "fwd", tmp_path / "state")
+    assert len(reads) == 2
+    expected = net.table_digest(Shell(tables()))
+    assert (tmp_path / "state" / "network.sha256").read_text() == expected + "\n"
