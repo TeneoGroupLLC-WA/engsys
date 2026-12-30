@@ -1,7 +1,6 @@
-# The code lane, and the default branch's data checks. Every job that executes engsys's
-# code runs on the VM pool, on every event. The default branch's data checks read files
-# on the host pool with the trusted tools. Report readers and planners run on GitHub-hosted
-# runners with one pinned commit of the default branch. See docs/ci-cd.md and
+# The code lane. Every job that executes engsys's code runs on the VM pool, on every event.
+# The data checks are in data-checks.yml, for every event. Report readers and planners run
+# on GitHub-hosted runners with one pinned commit of the default branch. See docs/ci-cd.md and
 # docs/ci-cd-engsys.md.
 name: Tests and quality
 # A release's run names its pull request and the deployment branch commit that it merged
@@ -15,14 +14,12 @@ run-name: >-
 
 on:
   # A pull request into prod is a release. Its run is the release's own full check of the
-  # merge commit that prod would get: every job, the data checks and full mutation
-  # included. The release check requires it and trusts no earlier run.
+  # merge commit that prod would get: every job, full mutation included. The release check requires it and trusts no earlier run.
   pull_request:
     branches: [main, prod]
   push:
     branches: [main]
-  # Weekly, to rescan dependencies and secrets against new advisories and to score
-  # mutation over the whole package.
+  # Weekly, to score mutation over the whole package.
   schedule:
     - cron: "7 8 * * 1"
   workflow_dispatch:
@@ -51,7 +48,6 @@ jobs:
     permissions:
       contents: read
     outputs:
-      data-runner: ${{ steps.route.outputs.data-runner }}
       code-runner: ${{ steps.route.outputs.code-runner }}
       shards-per-job: ${{ steps.route.outputs.shards-per-job }}
       max-jobs: ${{ steps.route.outputs.max-jobs }}
@@ -115,28 +111,19 @@ jobs:
           ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD: ${{ vars.ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD }}
         run: python3 -I trusted/ci/route.py >> "$GITHUB_OUTPUT"
 
-  # The default branch's data checks: the same tools and settings as the data-only lane,
-  # reading the commit's files. On a pull request they run only for a release.
-  data:
+  code:
     name: ${{ matrix.name }}
     needs: route
-    if: >-
-      ${{ github.event_name == 'pull_request' && github.base_ref == 'prod'
-      || github.event_name != 'pull_request'
-      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-    runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
-    timeout-minutes: 15
+    runs-on: ${{ fromJSON(needs.route.outputs.code-runner) }}
+    timeout-minutes: 20
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: Lint (Ruff), check: lint }
-          - { name: Format (Ruff), check: format }
-          - { name: Security lint (Bandit), check: static-analysis }
-          - { name: Dependency vulnerabilities (pip-audit), check: dependency-audit }
-          - { name: Secret scan (Gitleaks), check: secret-scan }
+          - { name: Type check (mypy), check: type }
+          - { name: Example configuration check, check: config --example }
     steps:
       - &job-home
         name: Create a fresh home and temporary directory
@@ -152,58 +139,6 @@ jobs:
               print(f"HOME={home}", file=env)
               print(f"TMPDIR={temp}", file=env)
           PYTHON
-      - name: Check out the pushed commit into trusted/
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: trusted
-          persist-credentials: false
-          fetch-depth: ${{ matrix.check == 'secret-scan' && '0' || '1' }}
-      # Never setup-uv on the host pool: it runs a uv from the runner's tool cache,
-      # which an earlier job on a persistent listener could have left, before any check.
-      - name: Provide the pinned uv
-        run: |
-          python3 -I trusted/ci/install_tool.py uv --bin "$RUNNER_TEMP/engsys-uv"
-          echo "$RUNNER_TEMP/engsys-uv" >> "$GITHUB_PATH"
-      - name: Install the trusted tools from ci/checks/uv.lock
-        env:
-          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/engsys-checks
-          UV_PYTHON_DOWNLOADS: never
-        run: uv sync --locked --project trusted/ci/checks
-      - name: Provide the pinned Gitleaks
-        if: ${{ matrix.check == 'secret-scan' }}
-        run: python3 -I trusted/ci/install_tool.py gitleaks --bin "$RUNNER_TEMP/engsys-checks/bin"
-      - name: Write the commit's files as data
-        env:
-          HEAD: ${{ github.sha }}
-        run: >-
-          python3 -I trusted/ci/fetch_subject.py --local --git-dir trusted/.git
-          --head "$HEAD" --destination "$RUNNER_TEMP/subject"
-      - name: ${{ matrix.name }}
-        env:
-          CHECK: ${{ matrix.check }}
-        run: |
-          set -- --trusted trusted --tools "$RUNNER_TEMP/engsys-checks/bin" --subject "$RUNNER_TEMP/subject"
-          if [ "$CHECK" = secret-scan ]; then
-            set -- "$@" --git-dir trusted/.git --range=--all
-          fi
-          python3 -I trusted/ci/data_lane.py "$CHECK" "$@"
-
-  code:
-    name: ${{ matrix.name }}
-    needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.code-runner) }}
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Type check (mypy), check: type }
-          - { name: Example configuration check, check: config --example }
-    steps:
-      - *job-home
       - &subject
         name: Check out the commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -412,7 +347,7 @@ jobs:
 
   gate:
     name: Tests and quality gate
-    needs: [route, data, code, unit, coverage, plan, mutation, score]
+    needs: [route, code, unit, coverage, plan, mutation, score]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -427,16 +362,14 @@ jobs:
           persist-credentials: false
           sparse-checkout: ci/gate.py
           sparse-checkout-cone-mode: false
-      # Every needed job must succeed. Data checks are skipped on pull requests into main,
-      # mutation on a push to main, and mutation jobs when the verified plan has none.
+      # Every needed job must succeed. Mutation is skipped on a push to main, and mutation
+      # jobs when the verified plan has none.
       - env:
           ENGSYS_NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
-          BASE: ${{ github.base_ref }}
           JOBS: ${{ needs.plan.outputs.jobs }}
         run: |
           set -- --name "Tests and quality gate"
-          if [ "$EVENT" = pull_request ] && [ "$BASE" != prod ]; then set -- "$@" --may-skip data; fi
           if [ "$EVENT" = push ]; then set -- "$@" --may-skip plan --may-skip score; fi
           if [ "$EVENT" = push ] || [ "$JOBS" = "[]" ]; then set -- "$@" --may-skip mutation; fi
           python3 -I trusted/ci/gate.py "$@"

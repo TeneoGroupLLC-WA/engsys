@@ -15,18 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml"]
 GATES = [
-    ("ci.yml", "Tests and quality gate", {"data", "plan", "mutation", "score"}),
-    ("data-checks.yml", "File checks gate", set()),
+    ("ci.yml", "Tests and quality gate", {"plan", "mutation", "score"}),
+    ("data-checks.yml", "File checks gate", {"thresholds"}),
 ]
 
 MATRICES = {
-    ("ci.yml", "data"): [
-        "Lint (Ruff)",
-        "Format (Ruff)",
-        "Security lint (Bandit)",
-        "Dependency vulnerabilities (pip-audit)",
-        "Secret scan (Gitleaks)",
-    ],
     ("ci.yml", "code"): ["Type check (mypy)", "Example configuration check"],
 }
 
@@ -99,8 +92,7 @@ def test_gates_need_every_job_and_use_the_gate_script(name, check, may_skip):
     assert f"name: {check}" in gate and "if: ${{ always() }}" in gate
     assert "python3 -I trusted/ci/gate.py" in gate and "expected" not in gate
     assert set(re.findall(r"--may-skip (\w+)", gate)) == may_skip
-    # ci.yml still needs data until File checks covers every event; then they are equal.
-    assert gate_script().REQUIRED[check] <= set(needs)
+    assert set(needs) == gate_script().REQUIRED[check]
     # The key the workflow passes may be an older name, which the default branch knows.
     key = re.search(r'--name "([^"]+)"', gate).group(1)
     assert gate_script().REQUIRED[key] == gate_script().REQUIRED[check]
@@ -133,9 +125,6 @@ def test_ci_keeps_rerun_evidence_and_fails_pipelines():
         "github.event.pull_request.number, github.event.pull_request.base.sha)"
     ) in name
     assert name.startswith("${{ github.base_ref == 'prod'") and name.endswith("|| ' ' }}")
-    data = job_text("ci.yml", "data")
-    assert "github.base_ref == 'prod'" in data
-    assert "format('refs/heads/{0}', github.event.repository.default_branch)" in data
 
 
 MAIN_EVENTS = ("push:", "schedule:", "workflow_dispatch:")
@@ -239,24 +228,13 @@ def test_ci_concurrency_keeps_push_runs_apart_from_other_events():
     }
 
 
-def test_ci_runs_data_checks_on_every_main_event_and_the_gate_requires_them():
+def test_ci_skips_mutation_only_on_a_push():
     found = jobs("ci.yml")
-    assert found["data"]["if"] == (
-        "${{ github.event_name == 'pull_request' && github.base_ref == 'prod'"
-        " || github.event_name != 'pull_request'"
-        " && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
-    )
+    assert "data" not in found
     gate = found["gate"]["steps"][1]
     assert gate["env"]["EVENT"] == "${{ github.event_name }}"
-    assert gate["env"]["BASE"] == "${{ github.base_ref }}"
     assert 'set -- --name "Tests and quality gate"\n' in gate["run"]
-    # Only a pull request into main may skip the data checks, and only a push may skip
-    # mutation.
-    assert gate["run"].count("--may-skip data") == 1
-    assert (
-        'if [ "$EVENT" = pull_request ] && [ "$BASE" != prod ]; then '
-        'set -- "$@" --may-skip data; fi\n' in gate["run"]
-    )
+    assert "--may-skip data" not in gate["run"]
     assert (
         'if [ "$EVENT" = push ]; then set -- "$@" --may-skip plan --may-skip score; fi\n'
         in gate["run"]

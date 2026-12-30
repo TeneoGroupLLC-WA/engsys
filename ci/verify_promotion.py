@@ -57,11 +57,6 @@ BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,254}", re.ASCII)
 EXPECTED = frozenset(
     {
         "Choose runners",
-        "Lint (Ruff)",
-        "Format (Ruff)",
-        "Security lint (Bandit)",
-        "Dependency vulnerabilities (pip-audit)",
-        "Secret scan (Gitleaks)",
         "Type check (mypy)",
         "Example configuration check",
         "Unit tests",

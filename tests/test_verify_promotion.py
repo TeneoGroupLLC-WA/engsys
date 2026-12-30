@@ -277,9 +277,13 @@ def test_run_numbers_must_be_positive_integers(field, value):
 
 def test_every_job_must_succeed_and_every_expected_job_exist():
     problems = vp.job_problems(
-        all_jobs(**{"Coverage threshold": "failure", "Lint (Ruff)": None, "Extra": "skipped"})
+        all_jobs(**{"Coverage threshold": "failure", "Type check (mypy)": None, "Extra": "skipped"})
     )
-    assert problems == ["Coverage threshold: failure", "Extra: skipped", "Lint (Ruff): missing"]
+    assert problems == [
+        "Coverage threshold: failure",
+        "Extra: skipped",
+        "Type check (mypy): missing",
+    ]
     assert vp.job_problems(all_jobs(**{"Unit tests": ""})) == ["Unit tests: unfinished"]
     assert vp.job_problems([job("", "failure")] + all_jobs()) == ["(unnamed): failure"]
     with pytest.raises(vp.VerifyError, match="attempt 2: Coverage threshold: failure"):
@@ -306,11 +310,6 @@ def test_only_a_mutation_job_may_be_skipped():
 def test_the_expected_jobs_are_ci_ymls():
     assert vp.EXPECTED == {
         "Choose runners",
-        "Lint (Ruff)",
-        "Format (Ruff)",
-        "Security lint (Bandit)",
-        "Dependency vulnerabilities (pip-audit)",
-        "Secret scan (Gitleaks)",
         "Type check (mypy)",
         "Example configuration check",
         "Unit tests",
@@ -641,9 +640,9 @@ def test_the_verifiers_messages_are_whole():
     assert message(github(runs=[run(status="in_progress", conclusion=None)])) == (
         "ci.yml run 7 is in_progress, no result."
     )
-    two = all_jobs(**{"Unit tests": "failure", "Lint (Ruff)": None})
+    two = all_jobs(**{"Unit tests": "failure", "Type check (mypy)": None})
     assert message(github(jobs=two)) == (
-        "ci.yml run 7 attempt 2: Unit tests: failure; Lint (Ruff): missing"
+        "ci.yml run 7 attempt 2: Unit tests: failure; Type check (mypy): missing"
     )
     no_target = {key: value for key, value in RUN_ENV.items() if key != "ENGSYS_DEPLOYMENT_BRANCH"}
     assert message(github(), no_target) == "Missing or invalid ENGSYS_DEPLOYMENT_BRANCH."
