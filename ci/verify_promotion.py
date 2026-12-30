@@ -10,21 +10,18 @@ passes only if all of these hold:
 
 - the pull request's head is a branch of this repository named after the default branch;
 - its head commit is the default branch's current tip;
-- the latest ``push`` run of ``ci.yml`` on the default branch for that exact commit
-  finished with success on its latest attempt, every job of that attempt succeeded, and
-  the expected jobs are all present, except the mutation jobs, which a push skips;
-- the latest ``workflow_dispatch`` run of ``ci.yml`` for that commit, the release's full
-  mutation run, did the same with every expected job present and none skipped. It
-  scores the whole package and compares it with the last release.
-
-``dispatch`` starts that run for a release pull request whose head is the default
-branch's tip, unless a run for the commit already exists. It uses the promotion App's
-token, so the run's completion starts this workflow again.
+- the latest ``pull_request`` run of ``ci.yml`` for that exact commit, from this
+  repository's default branch, finished with success on its latest attempt. That is the
+  release pull request's own run: it checks the merge commit that the deployment branch
+  would get, with every job, the data checks and full mutation included. No earlier run,
+  such as the default branch's push run, counts;
+- every job of that attempt succeeded, the expected jobs are all present, and only a
+  mutation job may be skipped.
 
 It writes the result as JSON. It never fails silently: any error becomes a failing result.
 
-The workflow also runs it on ``workflow_run``, when a rerun of the default branch's push
-run of ``ci.yml`` starts and when such a run finishes, with that run's commit as the head.
+The workflow also runs it on ``workflow_run``, when a rerun of that pull request run of
+``ci.yml`` starts and when such a run finishes, with that run's commit as the head.
 It reads the latest attempt each time, so a rerun that is still running or that failed
 turns an earlier success on the commit into a failure. On any event but
 ``pull_request_target``, a success counts only while an open pull request from the
@@ -55,8 +52,8 @@ PAGE = 100
 SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", re.ASCII)
 BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,254}", re.ASCII)
-# The jobs of a run of ci.yml that must all succeed. Its gate checks the run's jobs too,
-# but a gate's name can be imitated, so the verifier checks each job itself.
+# The jobs of a release's run of ci.yml that must all succeed. Its gate checks the run's jobs
+# too, but a gate's name can be imitated, so the verifier checks each job itself.
 EXPECTED = frozenset(
     {
         "Choose runners",
@@ -69,18 +66,14 @@ EXPECTED = frozenset(
         "Example configuration check",
         "Unit tests",
         "Coverage threshold",
-        "Mutation test plan",
+        "Full mutation test plan",
         "Mutation score threshold",
-        "Mutation regression",
         "Tests and quality gate",
     }
 )
-# A push to the default branch runs no mutation: the release's full run does it.
-PUSH_SKIPS = re.compile(r"Mutation (test plan|tests( \(.*\))?|score threshold|regression)")
-# The full run has mutants in every part and compares with the last release.
-FULL_SKIPS = re.compile(r"(?!)")
+# A mutation job is skipped when the plan has no mutants. Mutation score still runs.
+MAY_SKIP = re.compile(r"Mutation tests( \(.*\))?")
 Fetch = Callable[[str, Mapping[str, str]], object]
-Send = Callable[[str, Mapping[str, object], str], None]
 
 
 class VerifyError(Exception):
@@ -181,32 +174,30 @@ def candidate(environ: Mapping[str, str]) -> tuple[str, str, str]:
     return repository, head, default
 
 
-def runs_for(
-    fetch: Fetch, repository: str, head: str, default: str, event: str
-) -> list[dict[str, object]]:
+def latest_run(fetch: Fetch, repository: str, head: str, default: str) -> dict[str, object]:
     runs = pages(
         fetch,
         f"/repos/{repository}/actions/workflows/ci.yml/runs",
         "workflow_runs",
-        {"event": event, "branch": default, "head_sha": head},
+        {"event": "pull_request", "branch": default, "head_sha": head},
     )
-    return [
+    matching = [
         run
         for run in runs
         if run.get("head_sha") == head
-        and run.get("event") == event
+        and run.get("event") == "pull_request"
         and run.get("head_branch") == default
+        # A fork's branch may also be named after the default branch.
+        and isinstance(source := run.get("head_repository"), dict)
+        and str(source.get("full_name", "")).lower() == repository.lower()
         # The workflow runs endpoint may give the path with a ref suffix, such as "@main".
         and str(run.get("path", "")).split("@", 1)[0] == WORKFLOW
     ]
-
-
-def latest_run(
-    fetch: Fetch, repository: str, head: str, default: str, event: str = "push"
-) -> dict[str, object]:
-    matching = runs_for(fetch, repository, head, default, event)
     if not matching:
-        raise VerifyError(f"No {event} run of ci.yml on {default} for {head[:12]}.")
+        raise VerifyError(
+            f"No pull request run of ci.yml from {default} for {head[:12]}. The release "
+            "pull request starts one when it opens or its head changes."
+        )
     return max(matching, key=lambda run: (str(run.get("created_at", "")), number(run, "id")))
 
 
@@ -217,28 +208,27 @@ def number(item: Mapping[str, object], key: str) -> int:
     return value
 
 
-def job_problems(
-    jobs: Sequence[Mapping[str, object]], skips: re.Pattern[str] = PUSH_SKIPS
-) -> list[str]:
+def job_problems(jobs: Sequence[Mapping[str, object]]) -> list[str]:
     """What keeps an attempt's jobs from proving the commit, in a stable order."""
     problems = []
     seen = set()
     for job in jobs:
         name, conclusion = str(job.get("name") or ""), str(job.get("conclusion") or "")
         seen.add(name)
-        if conclusion == "success" or (conclusion == "skipped" and skips.fullmatch(name)):
+        if conclusion == "success" or (conclusion == "skipped" and MAY_SKIP.fullmatch(name)):
             continue
         problems.append(f"{name or '(unnamed)'}: {conclusion or 'unfinished'}")
-    problems.extend(
-        f"{name}: missing" for name in sorted(EXPECTED - seen) if not skips.fullmatch(name)
-    )
+    problems.extend(f"{name}: missing" for name in sorted(EXPECTED - seen))
     return problems
 
 
-def check_run_jobs(
-    fetch: Fetch, repository: str, run: Mapping[str, object], skips: re.Pattern[str]
-) -> tuple[int, int, int]:
-    """Raise unless the run and every job of its latest attempt succeeded."""
+def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
+    repository, head, default = candidate(environ)
+    branch = mapping(fetch(f"/repos/{repository}/branches/{default}", {}), "branch")
+    tip = mapping(branch.get("commit"), "branch").get("sha")
+    if tip != head:
+        raise VerifyError(f"{head[:12]} is not the tip of {default}. Promote the current tip.")
+    run = latest_run(fetch, repository, head, default)
     run_id, attempt = number(run, "id"), number(run, "run_attempt")
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         raise VerifyError(
@@ -250,29 +240,9 @@ def check_run_jobs(
         "jobs",
         {},
     )
-    problems = job_problems(jobs, skips)
+    problems = job_problems(jobs)
     if problems:
         raise VerifyError(f"ci.yml run {run_id} attempt {attempt}: " + "; ".join(problems))
-    return run_id, attempt, len(jobs)
-
-
-def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
-    repository, head, default = candidate(environ)
-    branch = mapping(fetch(f"/repos/{repository}/branches/{default}", {}), "branch")
-    tip = mapping(branch.get("commit"), "branch").get("sha")
-    if tip != head:
-        raise VerifyError(f"{head[:12]} is not the tip of {default}. Promote the current tip.")
-    push = check_run_jobs(
-        fetch, repository, latest_run(fetch, repository, head, default), PUSH_SKIPS
-    )
-    try:
-        manual = latest_run(fetch, repository, head, default, "workflow_dispatch")
-    except VerifyError as error:
-        raise VerifyError(
-            f"No full mutation run of ci.yml for {head[:12]} yet. The release pull request "
-            "starts one when it opens or its head changes."
-        ) from error
-    full = check_run_jobs(fetch, repository, manual, FULL_SKIPS)
     if environ.get("GITHUB_EVENT_NAME", "") != "pull_request_target":
         target = environ.get("ENGSYS_DEPLOYMENT_BRANCH", "")
         if not BRANCH.fullmatch(target):
@@ -289,8 +259,8 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
         "conclusion": "success",
         "head_sha": head,
         "title": f"{default} at {head[:12]} passed ci.yml",
-        "summary": f"Verified ci.yml push run {push[0]}, attempt {push[1]}: {push[2]} jobs, "
-        f"and full mutation run {full[0]}, attempt {full[1]}: {full[2]} jobs.",
+        "summary": f"Verified the release's ci.yml run {run_id}, attempt {attempt}: "
+        f"{len(jobs)} jobs.",
     }
 
 
@@ -339,37 +309,6 @@ def check_run(result: object, head: str) -> dict[str, object]:
     }
 
 
-def start_full_run(fetch: Fetch, environ: Mapping[str, str], send: Send) -> str:
-    """Start the release's full run of ci.yml, unless the head has one or is not the tip."""
-    repository, head, default = candidate(environ)
-    branch = mapping(fetch(f"/repos/{repository}/branches/{default}", {}), "branch")
-    if mapping(branch.get("commit"), "branch").get("sha") != head:
-        return f"{head[:12]} is not the tip of {default}, so no full run is started."
-    if runs_for(fetch, repository, head, default, "workflow_dispatch"):
-        return f"A full run of ci.yml for {head[:12]} exists already. Rerun it to retry."
-    token = environ.get("ENGSYS_PROMOTION_TOKEN", "")
-    if not token:
-        raise VerifyError("ENGSYS_PROMOTION_TOKEN is required to start the full run.")
-    send(f"/repos/{repository}/actions/workflows/ci.yml/dispatches", {"ref": default}, token)
-    return f"Started the full run of ci.yml on {default} for {head[:12]}."
-
-
-def send_request(path: str, body: Mapping[str, object], token: str) -> None:
-    request = urllib.request.Request(
-        f"{API}{path}",
-        data=json.dumps(body).encode(),
-        method="POST",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=30):  # nosec B310
-        pass
-
-
 def post(body: Mapping[str, object], repository: str, token: str) -> None:
     request = urllib.request.Request(
         f"{API}/repos/{repository}/check-runs",
@@ -391,24 +330,12 @@ def main(
     environ: Mapping[str, str] | None = None,
     fetch: Fetch | None = None,
     send: Callable[[Mapping[str, object], str, str], None] = post,
-    request: Send = send_request,
 ) -> int:
     parser = argparse.ArgumentParser(prog="verify_promotion")
-    parser.add_argument("action", choices=["verify", "post", "dispatch"])
-    parser.add_argument("--result", type=Path, help="the result JSON file")
+    parser.add_argument("action", choices=["verify", "post"])
+    parser.add_argument("--result", type=Path, required=True, help="the result JSON file")
     args = parser.parse_args(argv)
     environ = os.environ if environ is None else environ
-    if args.action == "dispatch":
-        try:
-            if fetch is None:
-                fetch = github(environ.get("ENGSYS_PROMOTION_TOKEN", ""))
-            print(start_full_run(fetch, environ, request))
-        except (VerifyError, OSError, ValueError) as error:
-            print(f"Starting the full run failed: {error}", file=sys.stderr)
-            return 1
-        return 0
-    if args.result is None:
-        parser.error("--result is required")
     if args.action == "verify":
         verified = result_for(fetch, environ)
         args.result.write_text(json.dumps(verified), encoding="utf-8")

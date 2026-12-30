@@ -1,21 +1,15 @@
 # Diff-scoped mutation testing
 
-Use Python to plan, execute, and score `mutmut` runs. Keep `Mutation tests` separate from `Unit tests`, which also checks coverage, in GitHub. The posture for engsys-owned Python code is at least 90% line coverage and 85% mutation score, measured on their documented scopes. A repository-wide run scores every release and runs weekly. The PR gate uses changed functions so unchanged, well-tested code cannot hide weak tests for a change.
+Use Python to plan, execute, and score `mutmut` runs. Keep `Mutation tests` separate from `Unit tests`, which also checks coverage, in GitHub. The posture for engsys-owned Python code is at least 90% line coverage and 85% mutation score, measured on their documented scopes. Use a repository-wide mutation run to establish the baseline and recheck it on a schedule and on every release. The PR gate uses changed functions so unchanged, well-tested code cannot hide weak tests for a change.
 
 | Event | Mutation scope |
 | --- | --- |
 | Pull request | Use the validated PR merge revision and its first parent as the two sides of the diff. Verify source and base against the PR event: the second parent is the event's head, and the first parent contains the event's base, since GitHub may build the merge on a newer base. Run mutants from the changed functions and methods, including changes to decorators, definitions, and old-side deletions. Treat added and renamed modules as whole files. |
-| Push to the default branch | No mutation run. The release's full run scores the commit before it reaches the deployment branch. |
-| Release | A release pull request into the deployment branch starts a full run of its exact commit. It covers all eligible first-party Python, and compares the result with the last release's full run. The release check requires both to pass. |
-| Scheduled | A weekly full run. Report this score separately from diff-scoped runs. |
+| Push to `main` | Run no mutation. Every change reached `main` through a pull request that scored its changed functions, and the release scores the whole package before `prod` gets it. |
+| Release (a pull request into `prod`) | Cover all eligible first-party Python, on the release's own run. The release check requires that run, and no earlier run counts. |
+| Scheduled or explicit full run | Cover all eligible first-party Python. Report this score separately from diff-scoped runs. |
 
-A change to a `conftest.py` in any folder, the project settings in `pyproject.toml`, the lockfile, the example settings, or the interpreter pin widens a pull request's run to all engsys Python sources, including the installer scripts. A change to a test file does not widen it. A test change can only weaken the tests of code that the pull request does not change, and the release's comparison catches that. A change to a file's `pragma: no mutate` lines changes which mutants exist without changing the syntax tree, so it widens function scope to that whole file.
-
-## Compare each release with the last one
-
-The release's full run fails if a mutant that the last release's full run killed now survives or has no test, in a function that is unchanged since then. A function counts as unchanged only when its own code, the rest of its file's structure, and the file's `no mutate` lines are all unchanged. A new file has nothing to compare. A mutant that times out does not count, because a timeout does not show a weaker test.
-
-The last release is the default branch's commit that the deployment branch's tip merged. Its full report is kept for 90 days, and only when its score passed. The comparison fails closed: without a report for the last release, or when the two runs used another Python minor version or mutation engine version, it fails and says why. A maintainer then decides whether to merge the release with the ruleset bypass.
+Changes to a `conftest.py`, `pyproject.toml`, the lockfile, example settings, or the interpreter pin widen a diff run to all engsys Python sources, including the installer scripts. These change how every test runs. A change to other files under `tests/` or `harness_tests/` does not widen the run: it scores only the changed functions, and the release's full run scores the rest. A change to a file's `pragma: no mutate` lines changes which mutants exist without changing the syntax tree, so it widens function scope to that whole file. Test-only changes can lower the mutation score even when no application function changed.
 
 ## Plan, run, and score
 

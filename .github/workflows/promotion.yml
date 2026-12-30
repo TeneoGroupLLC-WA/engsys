@@ -2,12 +2,11 @@
 # GitHub runs the default branch's copy of this file on pull_request_target, even for a
 # pull request into prod, so a pull request cannot change it. The run's ref is main, so the
 # promotion environment, which holds the App's key, is limited to main. Nothing from the
-# pull request runs: the job reads GitHub's records of main's CI run.
-# It also runs when a rerun of main's push or manual run of ci.yml starts and when any
-# such run finishes (workflow_run, which GitHub also runs from the default branch), so a
-# later rerun cannot leave an earlier result on the commit. A release needs both: the push
-# run, and the manual run that the start job below starts, which scores mutation over the
-# whole package and compares it with the last release. The check belongs to the commit, so
+# pull request runs here: the job reads GitHub's records of the release pull request's own
+# run of ci.yml, which checks the merge commit with every job and full mutation.
+# It also runs when a rerun of that run starts and when any such run finishes
+# (workflow_run, which GitHub also runs from the default branch), so a later rerun cannot
+# leave an earlier result on the commit. The check belongs to the commit, so
 # it reaches every release pull request whose head is that commit. On workflow_run, a
 # success is posted only while an open pull request from main into prod has that commit
 # as its head. A failure is always posted.
@@ -40,8 +39,7 @@ concurrency:
     promotion-${{ github.event_name == 'pull_request_target'
     && github.event.pull_request.head.repo.full_name == github.repository
     && github.event.pull_request.head.sha
-    || github.event_name == 'workflow_run'
-    && contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event)
+    || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
     && (github.event.workflow_run.path == '.github/workflows/ci.yml'
     || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@'))
     && github.event.workflow_run.head_branch == github.event.repository.default_branch
@@ -68,59 +66,19 @@ jobs:
           echo "A promotion must come from a branch of this repository, not a fork." >&2
           exit 1
 
-  # The release's full run: a manual run of ci.yml on main, for the pull request's head if
-  # it is main's tip. The promotion App starts it, because a run that the job's own token
-  # starts may not start this workflow again when it finishes.
-  start:
-    name: Start the full mutation run
-    if: >-
-      ${{ vars.ENGSYS_PROMOTION_VERIFIER == 'true'
-      && github.event_name == 'pull_request_target'
-      && github.event.action != 'edited'
-      && github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    environment: promotion
-    permissions: {}
-    steps:
-      - name: Check out the verifier into trusted/
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: trusted
-          persist-credentials: false
-          sparse-checkout: ci/verify_promotion.py
-          sparse-checkout-cone-mode: false
-      - name: Get a short-lived token for the promotion App
-        id: token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          app-id: ${{ vars.PROMOTION_APP_ID }}
-          private-key: ${{ secrets.PROMOTION_APP_KEY }}
-          repositories: ${{ github.event.repository.name }}
-          permission-actions: write
-          permission-contents: read
-      - name: Start the full run for the head commit
-        env:
-          ENGSYS_PROMOTION_TOKEN: ${{ steps.token.outputs.token }}
-          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          ENGSYS_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          ENGSYS_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: python3 -I trusted/ci/verify_promotion.py dispatch
-
   verify:
     name: Make sure that main's CI passed
-    # Off until ci.yml runs on push to main: before then no candidate could pass.
+    # Off until the verifier is set up: before then no candidate could pass.
     # Never for a fork's pull request, because this job holds the promotion App's key.
-    # On workflow_run, only for main's own push and manual runs of ci.yml: when a rerun
-    # starts (a first attempt has no earlier result to replace) and when a run finishes.
+    # On workflow_run, only for ci.yml's runs of a pull request from main, which is a
+    # release: when a rerun starts (a first attempt has no earlier result to replace) and
+    # when a run finishes.
     if: >-
       ${{ vars.ENGSYS_PROMOTION_VERIFIER == 'true'
       && (github.event_name == 'pull_request_target'
       && github.event.pull_request.head.repo.full_name == github.repository
       || github.event_name == 'workflow_run'
-      && contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event)
+      && github.event.workflow_run.event == 'pull_request'
       && (github.event.workflow_run.path == '.github/workflows/ci.yml'
       || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@'))
       && github.event.workflow_run.head_branch == github.event.repository.default_branch

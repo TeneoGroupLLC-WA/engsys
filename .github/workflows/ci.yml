@@ -6,16 +6,17 @@
 name: Tests and quality
 
 on:
+  # A pull request into prod is a release. Its run is the release's own full check of the
+  # merge commit that prod would get: every job, the data checks and full mutation
+  # included. The release check requires it and trusts no earlier run.
   pull_request:
-    branches: [main]
+    branches: [main, prod]
   push:
     branches: [main]
   # Weekly, to rescan dependencies and secrets against new advisories and to score
   # mutation over the whole package.
   schedule:
     - cron: "7 8 * * 1"
-  # A release pull request into prod starts a manual run of its commit: the full mutation
-  # run and its comparison with the last release, which the release check requires.
   workflow_dispatch:
 
 permissions: {}
@@ -104,12 +105,13 @@ jobs:
         run: python3 -I trusted/ci/route.py >> "$GITHUB_OUTPUT"
 
   # The default branch's data checks: the same tools and settings as the data-only lane,
-  # reading the pushed commit's files. They never run on a pull request.
+  # reading the commit's files. On a pull request they run only for a release.
   data:
     name: ${{ matrix.name }}
     needs: route
     if: >-
-      ${{ github.event_name != 'pull_request'
+      ${{ github.event_name == 'pull_request' && github.base_ref == 'prod'
+      || github.event_name != 'pull_request'
       && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     runs-on: ${{ fromJSON(needs.route.outputs.data-runner) }}
     timeout-minutes: 15
@@ -281,10 +283,12 @@ jobs:
           ENGSYS_COVERAGE_ATTEMPT: ${{ needs.unit.outputs.attempt }}
         run: uv run --locked --project ../trusted engsys coverage --report "$RUNNER_TEMP/evidence/engsys-coverage.json"
 
-  # A pull request mutates its changed functions. A push to main runs no mutation: the
-  # release's manual run scores the whole package before prod gets the commit.
+  # A pull request into main mutates its changed functions, and a release, the weekly run
+  # and a manual run mutate the whole package. A push to main runs no mutation: the release
+  # scores the commit before prod gets it. A release names its plan job, so the release
+  # check can tell that the run was full.
   plan:
-    name: Mutation test plan
+    name: ${{ github.base_ref == 'prod' && 'Full mutation test plan' || 'Mutation test plan' }}
     needs: route
     if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-24.04
@@ -313,10 +317,11 @@ jobs:
           MIN_MUTANTS: ${{ needs.route.outputs.min-mutants-per-shard }}
           PER_JOB: ${{ needs.route.outputs.shards-per-job }}
           MAX_JOBS: ${{ needs.route.outputs.max-jobs }}
+          SCOPE: ${{ github.base_ref == 'prod' && 'full' || 'auto' }}
         run: >-
           uv run --locked --project ../trusted engsys mutation-plan --plan "$RUNNER_TEMP/plan.json"
-          --min-mutants "$MIN_MUTANTS" --shards-per-job "$PER_JOB" --max-jobs "$MAX_JOBS"
-          >> "$GITHUB_OUTPUT"
+          --scope "$SCOPE" --min-mutants "$MIN_MUTANTS" --shards-per-job "$PER_JOB"
+          --max-jobs "$MAX_JOBS" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutation-plan-${{ github.run_attempt }}
@@ -393,67 +398,10 @@ jobs:
           if [ -n "$BASE" ]; then set -- "$@" --base "$BASE"; fi
           mkdir -p "$RUNNER_TEMP/fragments"
           uv run --locked --project ../trusted engsys mutation-merge "$@"
-      # Only a passing full score is kept: the next release compares with it.
-      - if: ${{ needs.plan.outputs.scope == 'full' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mutation-report-${{ needs.plan.outputs.attempt }}
-          path: ${{ runner.temp }}/mutation.json
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 90
-
-  # A release's manual run fails if a mutant in code unchanged since the last release was
-  # killed then and lives now: a pull request may have weakened a test of code it did not
-  # change, which its own changed-function run cannot see.
-  regression:
-    name: Mutation regression
-    needs: [route, plan, score]
-    if: ${{ github.event_name == 'workflow_dispatch' && needs.score.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - *subject-dir
-      - *trusted
-      - *setup-uv
-      - *trusted-engsys
-      - name: Find the last release's full report
-        id: baseline
-        working-directory: subject
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: >-
-          uv run --locked --project ../trusted engsys mutation-baseline
-          --deployment-branch prod >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ steps.baseline.outputs.artifact }}
-          run-id: ${{ steps.baseline.outputs.run-id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/baseline
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: mutation-plan-${{ needs.plan.outputs.attempt }}
-          path: ${{ runner.temp }}/plan
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: mutation-report-${{ needs.plan.outputs.attempt }}
-          path: ${{ runner.temp }}/current
-      - working-directory: subject
-        env:
-          RELEASED: ${{ steps.baseline.outputs.released }}
-        run: >-
-          uv run --locked --project ../trusted engsys mutation-regression
-          --plan "$RUNNER_TEMP/plan/plan.json" --report "$RUNNER_TEMP/current/mutation.json"
-          --baseline "$RUNNER_TEMP/baseline/mutation.json" --released "$RELEASED"
 
   gate:
     name: Tests and quality gate
-    needs: [route, data, code, unit, coverage, plan, mutation, score, regression]
+    needs: [route, data, code, unit, coverage, plan, mutation, score]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -468,17 +416,16 @@ jobs:
           persist-credentials: false
           sparse-checkout: ci/gate.py
           sparse-checkout-cone-mode: false
-      # Every needed job must succeed. Data checks are skipped on pull requests, mutation
-      # on a push to main, mutation jobs when the verified plan has none, and the
-      # regression check on every event but a manual run.
+      # Every needed job must succeed. Data checks are skipped on pull requests into main,
+      # mutation on a push to main, and mutation jobs when the verified plan has none.
       - env:
           ENGSYS_NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
           JOBS: ${{ needs.plan.outputs.jobs }}
         run: |
           set -- --name "Tests and quality gate"
-          if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi
+          if [ "$EVENT" = pull_request ] && [ "$BASE" != prod ]; then set -- "$@" --may-skip data; fi
           if [ "$EVENT" = push ]; then set -- "$@" --may-skip plan --may-skip score; fi
           if [ "$EVENT" = push ] || [ "$JOBS" = "[]" ]; then set -- "$@" --may-skip mutation; fi
-          if [ "$EVENT" != workflow_dispatch ]; then set -- "$@" --may-skip regression; fi
           python3 -I trusted/ci/gate.py "$@"

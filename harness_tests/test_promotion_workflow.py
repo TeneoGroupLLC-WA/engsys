@@ -20,17 +20,12 @@ def flat(text):
     return " ".join(text.split())
 
 
-# engsys's release also needs the full mutation run, a manual run of ci.yml. The starter
-# needs only the push run.
-BOTH = 'contains(fromJSON(\'["push", "workflow_dispatch"]\'), github.event.workflow_run.event)'
-
-
 def ci_run(workflow):
-    """The clauses that admit only main's own push run of the named workflow, or for
-    engsys's ci.yml its push or manual run."""
-    event = BOTH if workflow == "ci.yml" else f"{RUN}.event == 'push'"
+    """The clauses that admit only the run of the named workflow that a release checks:
+    for engsys, the release pull request's own run; for the starter, main's push run."""
+    event = "pull_request" if workflow == "ci.yml" else "push"
     return (
-        f"{event} && ({RUN}.path == '.github/workflows/{workflow}' "
+        f"{RUN}.event == '{event}' && ({RUN}.path == '.github/workflows/{workflow}' "
         f"|| startsWith({RUN}.path, '.github/workflows/{workflow}@'))"
     )
 
@@ -114,28 +109,6 @@ def test_engsys_rechecks_when_mains_ci_is_rerun_or_finishes():
     assert post["env"]["ENGSYS_PROMOTION_TOKEN"] == "${{ steps.token.outputs.token }}"
     assert post["env"]["ENGSYS_HEAD_SHA"] == EITHER_SHA
     assert "verify_promotion.py post" in post["run"]
-
-
-def test_engsys_starts_the_full_run_for_a_release():
-    job = load(ENGSYS)["jobs"]["start"]
-    assert flat(job["if"]) == (
-        "${{ vars.ENGSYS_PROMOTION_VERIFIER == 'true' "
-        "&& github.event_name == 'pull_request_target' "
-        "&& github.event.action != 'edited' "
-        "&& github.event.pull_request.head.repo.full_name == github.repository }}"
-    )
-    assert job["environment"] == "promotion"
-    assert job["permissions"] == {}
-    checkout, token, start = job["steps"]
-    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
-    assert checkout["with"]["sparse-checkout"] == "ci/verify_promotion.py"
-    assert token["with"]["permission-actions"] == "write"
-    assert token["with"]["permission-contents"] == "read"
-    assert "permission-checks" not in token["with"]
-    assert start["env"]["ENGSYS_PROMOTION_TOKEN"] == "${{ steps.token.outputs.token }}"
-    assert start["env"]["ENGSYS_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
-    assert start["env"]["ENGSYS_HEAD_REF"] == "${{ github.event.pull_request.head.ref }}"
-    assert start["run"] == "python3 -I trusted/ci/verify_promotion.py dispatch"
 
 
 def test_the_starter_rechecks_the_same_way():
