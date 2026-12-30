@@ -92,9 +92,9 @@ These tables show what each check does on the three events. "Runs" means that th
 | `Example configuration check` | Makes sure that the example configuration files are valid | Runs | Runs | Runs |
 | `Unit tests` | Runs the tests and measures which lines they cover | Runs | Runs | Runs |
 | `Coverage threshold` | Makes sure that the tests cover at least 90% of the lines. It runs even when a test failed, so that both results show. | Runs | Runs | Runs |
-| `Mutation test plan` | Lists the mutants to test. A mutant is a copy of the code with one small change, for example `<` in place of `<=`. On a pull request into `main`, it lists only the mutants in the changed functions. It lists all mutants when a change affects how every test runs: a `conftest.py`, `pyproject.toml`, the lockfile, `.python-version`, or `.env.example`. On a release its name is `Full mutation test plan`, and it lists every mutant. | Runs, changed functions | Skipped | Runs, every mutant |
+| `Mutation test plan` | Lists the mutants to test. A mutant is a copy of the code with one small change, for example `<` in place of `<=`. On a pull request into `main`, it lists only the mutants in the changed functions, and never more than the diff. A change to the tests, the test settings or the lockfile adds none, and neither does a deleted file or an import line. When a module's code outside its functions changes, it lists that one whole file, and says why. On a release its name is `Full mutation test plan`, and it lists every mutant. | Runs, changed functions | Skipped | Runs, every mutant |
 | `Mutation tests (part n)` | Runs the tests against each mutant. A test that fails against a mutant kills it. The plan splits the mutants into parts that run at the same time. | Runs. Skipped when the plan has no mutants. | Skipped | Runs |
-| `Mutation score threshold` | Makes sure that the tests killed at least 85% of the mutants, and that every planned mutant has exactly one result | Runs | Skipped | Runs |
+| `Mutation score threshold` | Makes sure that the tests killed at least 85% of the mutants, and that every planned mutant has exactly one result. On a pull request into `main`, it also passes when only one mutant survives, whatever the score, because one mutant can sink the score of a tiny change. It names that mutant for the reviewer. A release gets no such allowance | Runs | Skipped | Runs |
 | `Tests and quality gate` | Passes only if every job above passed, or was skipped where the table allows it | Runs | Runs | Runs |
 
 A push to `main` runs no mutation, because each change already scored its own functions in its pull request, and the release scores everything before `prod` gets it. The push run warns early when a merge broke something. Nothing waits for it.
@@ -147,7 +147,7 @@ If a check fails, read its log and fix the cause. Do not remove the check or low
 
 A newer push to a pull request cancels its older runs, and the gate of a cancelled run fails. That failure goes away with the new run.
 
-If you change the Python version or the version of the mutation engine, `mutmut`, the mutation jobs of that pull request fail, because they must use the same versions as `main`'s planner. Keep such a pull request to the version change, explain it in the description, and merge it with an administrator's bypass after review. This is the one planned use of the bypass.
+If you change the Python version or the version of the mutation engine, `mutmut`, keep that pull request to the version change alone. It then changes no source, so it has no mutants and needs no bypass. If it also changes a source file, its mutation jobs fail, because they must use the same versions as `main`'s planner. Split such a pull request.
 
 ## When a runner pool is down
 

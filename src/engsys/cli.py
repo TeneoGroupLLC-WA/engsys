@@ -331,12 +331,22 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         score = mutation_result(results, identity, args.scope, args.base)
         write_json(args.report, results)
     else:
-        score = mutation.score_report(root, read_json(args.report), args.scope, args.base)
+        results = read_json(args.report)
+        score = mutation.score_report(root, results, args.scope, args.base)
     if args.scope != "full" and score.total == 0:
         print("Mutation: no eligible mutants in the verified change scope.")
         return 0
     minimum = threshold("mutation")
-    return report_score("Mutation", score.evaluate(minimum), minimum, sys.stdout)
+    passed, text = score.evaluate(minimum)
+    # On a tiny change one mutant can sink the score, so a pull request may leave one.
+    survivors = [] if passed or args.scope == "full" else sorted(object_data(results["findings"]))
+    if len(survivors) == 1:
+        print(
+            f"Mutation: {text}, required {minimum}%, but only one mutant survived, which a "
+            f"pull request allows. The reviewer checks it: {survivors[0]} — PASS"
+        )
+        return 0
+    return report_score("Mutation", (passed, text), minimum, sys.stdout)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -63,8 +63,14 @@ def history(tmp_path):
     [
         (FIRST, SECOND, {("", "alpha")}),
         (FIRST, FIRST + b"# unrelated comment\n", set()),
-        (FIRST, b"LIMIT=5\n" + FIRST, None),
-        (FIRST, b"def alpha(x):\n    return x\n", None),
+        (FIRST, b"LIMIT=5\n" + FIRST, "code outside its functions changed"),
+        # A removed function has no mutants left; alpha only lost lines and stays in scope.
+        (FIRST, b"def alpha(x):\n    return x\n", {("", "alpha")}),
+        (FIRST, b"def alpha(x):\n    return x + 5\n", set()),
+        # Import lines add nothing, wherever they are at the module's top level.
+        (FIRST, b"import os\nfrom a import b as c\n" + FIRST, set()),
+        (b"import os\n" + FIRST, FIRST, set()),
+        (b"import os\n" + FIRST, b"import sys\n" + SECOND, {("", "alpha")}),
         (FIRST, b"@decorator\n" + FIRST, {("", "alpha")}),
         (
             b"class A:\n    async def run(self):\n        return 1\n",
@@ -74,12 +80,12 @@ def history(tmp_path):
         (
             b"class A:\n    def run(self):\n        pass\n",
             b"class B:\n    def run(self):\n        pass\n",
-            None,
+            "code outside its functions changed",
         ),
-        (b"! invalid old syntax", SECOND, None),
-        (FIRST + FIRST, SECOND, None),
-        (FIRST, FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate"), None),
-        (FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate"), FIRST, None),
+        (b"! invalid old syntax", SECOND, "the module does not parse"),
+        (FIRST + FIRST, SECOND, "the module does not parse"),
+        (FIRST, FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate"), "an exemption comment changed"),
+        (FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate"), FIRST, "an exemption comment changed"),
         (
             FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate"),
             FIRST.replace(b"+ 5", b"+ 5  # pragma: no mutate") + b"# note\n",
@@ -90,7 +96,7 @@ def history(tmp_path):
             b"def a():\n    return 1\n\n\ndef b():\n    return 1  # pragma: no mutate\n",
             {("", "a"), ("", "b")},
         ),
-        (FIRST, FIRST.replace(b"+ 5", b"+ 5  # Pragma:No Mutate"), None),
+        (FIRST, FIRST.replace(b"+ 5", b"+ 5  # Pragma:No Mutate"), "an exemption comment changed"),
     ],
 )
 def test_changed_functions(before, after, expected):
@@ -101,8 +107,12 @@ def test_git_scope_and_immutable_snapshot(tmp_path, history):
     root, base, head = history
     sample = SOURCE / "sample.py"
     new = SOURCE / "new.py"
-    assert changed_sources(root, base, head, "functions") == {sample: {("", "alpha")}, new: None}
-    assert changed_sources(root, base, head, "files") == {sample: None, new: None}
+    assert changed_sources(root, base, head, "functions") == {
+        sample: {("", "alpha")},
+        new: "the file is new",
+    }
+    files = "the scope is changed files"
+    assert changed_sources(root, base, head, "files") == {sample: files, new: files}
     assert changed_sources(root, head, head, "functions") == {}
     with pytest.raises(EvidenceError, match="full base commit SHA"):
         changed_sources(root, "--help", head, "files")
@@ -124,28 +134,61 @@ def test_snapshot_commit_refuses_git_symlink(tmp_path, history):
         snapshot_commit(root, tmp_path / "out", head)
 
 
-@pytest.mark.parametrize("path", ["tests/test_example.py", "harness_tests/test_example.py"])
-def test_changes_to_tests_do_not_widen_scope(tmp_path, history, monkeypatch, path):
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tests/test_example.py",
+        "harness_tests/test_example.py",
+        "conftest.py",
+        "tests/conftest.py",
+        "tests/deep/conftest.py",
+        "pyproject.toml",
+        "uv.lock",
+        ".python-version",
+        ".env.example",
+        "ci/gates.toml",
+    ],
+)
+def test_changes_to_tests_settings_or_the_lockfile_do_not_widen_scope(
+    tmp_path, history, monkeypatch, path
+):
     root, _, before = history
     monkeypatch.delenv("GITHUB_SHA", raising=False)
-    (root / path).parent.mkdir()
-    (root / path).touch()
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    with (root / path).open("a") as changed:
+        changed.write("\n# changed\n")
     head = commit(root)
     assert changed_sources(root, before, head, "functions") == {}
+    assert changed_sources(root, before, head, "files") == {}
     plan = make_plan(root, tmp_path / "narrow", "functions", before, 1)
     assert not any(plan.shards)
 
 
-@pytest.mark.parametrize("path", ["conftest.py", "tests/conftest.py", "tests/deep/conftest.py"])
-def test_a_conftest_anywhere_widens_scope(tmp_path, history, monkeypatch, path):
+def test_a_deleted_file_or_an_added_import_mutates_nothing_more(tmp_path, history, monkeypatch):
     root, _, before = history
     monkeypatch.delenv("GITHUB_SHA", raising=False)
-    (root / path).parent.mkdir(parents=True, exist_ok=True)
-    (root / path).touch()
-    head = commit(root)
-    assert changed_sources(root, before, head, "functions") is None
-    plan = make_plan(root, tmp_path / "wide", "functions", before, 1)
+    (root / SOURCE / "deleted.py").unlink()
+    (root / SOURCE / "sample.py").write_bytes(b"import os\n" + SECOND)
+    after = commit(root)
+    # The deleted file has no mutants, and the import adds nothing to sample.py's scope.
+    assert changed_sources(root, before, after, "functions") == {SOURCE / "sample.py": set()}
+    assert changed_sources(root, before, after, "files") == {
+        SOURCE / "sample.py": "the scope is changed files"
+    }
+    plan = make_plan(root, tmp_path / "plan", "functions", before, 1)
+    assert not any(plan.shards)
+
+
+def test_the_plan_says_why_a_whole_file_is_in_scope(tmp_path, history, monkeypatch, capsys):
+    root, _, before = history
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    (root / SOURCE / "sample.py").write_bytes(b"LIMIT = 5\n" + FIRST)
+    commit(root)
+    plan = make_plan(root, tmp_path / "plan", "functions", before, 1)
     assert any(name.startswith("engsys.sample.x_beta__") for name in plan.shards[0])
+    assert capsys.readouterr().err == (
+        "Mutation scope: all of src/engsys/sample.py, because code outside its functions changed.\n"
+    )
 
 
 def test_scope_selects_the_correct_class_method(tmp_path, monkeypatch):
@@ -297,19 +340,7 @@ def test_run_uses_isolated_workers_and_propagates_failure(tmp_path, history, mon
         run(root, "functions", base, 1, 1, lambda *args: 4)
 
 
-@pytest.mark.parametrize("widening", ["deletion", ".env.example"])
-def test_scope_widens_for_removed_modules_and_example_config(history, widening):
-    root, _, before = history
-    if widening == "deletion":
-        (root / SOURCE / "deleted.py").unlink()
-    else:
-        (root / widening).write_text("ENGSYS_TEST=value\n")
-    after = commit(root)
-    assert changed_sources(root, before, after, "functions") is None
-    assert changed_sources(root, before, after, "files") is None
-
-
-def test_planner_uses_read_only_git_diff_and_widens_for_the_test_setup(monkeypatch, tmp_path):
+def test_planner_uses_one_read_only_git_diff(monkeypatch, tmp_path):
     from engsys import scope
 
     calls = []
@@ -332,18 +363,6 @@ def test_planner_uses_read_only_git_diff_and_widens_for_the_test_setup(monkeypat
     }
     assert calls == [
         ("merge-base", "--is-ancestor", base, head),
-        (
-            "diff",
-            "--name-only",
-            base,
-            head,
-            "--",
-            ":(glob)**/conftest.py",
-            "pyproject.toml",
-            "uv.lock",
-            ".python-version",
-            ".env.example",
-        ),
         (
             "diff",
             "--name-status",

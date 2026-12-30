@@ -122,13 +122,15 @@ def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards:
 
     check_test_sources(workspace)
     check_engine_settings(workspace)
-    selected = None if base is None else changed_sources(root, base, revision, scope)
-    if selected is None:
+    selected: dict[Path, set[tuple[str, str]] | str | None]
+    if base is None:
         selected = {
             path.relative_to(workspace): None
             for directory in SOURCE_DIRS
             for path in (workspace / directory).rglob("*.py")
         }
+    else:
+        selected = dict(changed_sources(root, base, revision, scope))
 
     catalog: dict[str, tuple[str, ...]] = {}
     mutants: list[str] = []
@@ -140,11 +142,20 @@ def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards:
             raise EvidenceError("The mutation engine generated duplicate names.")
         if functions is None:
             mutants.extend(qualified.values())
+        elif isinstance(functions, str):
+            whole = f"Mutation scope: all of {path.as_posix()}, because {functions}."
+            print(whole, file=sys.stderr)
+            mutants.extend(qualified.values())
         else:
             wanted = {make_mutant_key(name, owner or None) for owner, name in functions}
             available = {raw.rpartition("__mutmut_")[0] for raw in qualified}
             if not wanted <= available:
                 # Unsupported or unrecognizable units must not narrow the scope.
+                print(
+                    f"Mutation scope: all of {path.as_posix()}, because the engine names "
+                    "no mutants for a changed function.",
+                    file=sys.stderr,
+                )
                 mutants.extend(qualified.values())
             else:
                 mutants.extend(

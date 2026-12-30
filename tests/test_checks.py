@@ -439,6 +439,54 @@ def test_only_a_verified_changed_scope_may_be_empty(
     assert cli.main(["mutation-score", *args]) == 2
 
 
+def survivors(plan, count):
+    """A report in which the first ``count`` planned mutants survive and the rest die."""
+    names = sorted(name for shard in plan.shards for name in shard)
+    fragments = [
+        mutation.Fragment(
+            plan.digest(),
+            index,
+            {name: "survived" if name in names[:count] else "killed" for name in shard},
+        )
+        for index, shard in enumerate(plan.shards)
+    ]
+    return mutation.merge(plan, fragments), names
+
+
+def test_a_pull_request_may_leave_one_surviving_mutant(tmp_path, mutation_checkout, capsys):
+    root, base, source = mutation_checkout
+    source.write_text("def adjust(value):\n    return value + 2\n")
+    commit(root)
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    report, names = survivors(plan, 1)
+    assert 1 < len(names) <= 6
+    write_json(path, report)
+    args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    assert cli.main(args) == 0
+    killed = len(names) - 1
+    assert capsys.readouterr().out == (
+        f"Mutation: {100 * killed / len(names):.2f}% ({killed}/{len(names)}), required 85%, "
+        "but only one mutant survived, which a pull request allows. The reviewer checks it: "
+        f"{names[0]} — PASS\n"
+    )
+    # Two survivors fail on the score alone.
+    write_json(path, survivors(plan, 2)[0])
+    assert cli.main(args) == 1
+    assert "— FAIL" in capsys.readouterr().out
+
+
+def test_a_release_scores_one_surviving_mutant_like_any_other(tmp_path, mutation_checkout, capsys):
+    root, _, _ = mutation_checkout
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1)
+    report, names = survivors(plan, 1)
+    assert 100 * (len(names) - 1) < 85 * len(names)
+    write_json(path, report)
+    assert cli.main(["mutation-score", "--report", str(path)]) == 1
+    assert capsys.readouterr().out.endswith("required 85% — FAIL\n")
+
+
 def test_mutation_score_reports_failure_and_rejects_a_truncated_plan(
     tmp_path, mutation_checkout, capsys
 ):

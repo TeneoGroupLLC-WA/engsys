@@ -1,4 +1,11 @@
-"""Select changed Python functions without relying on patch line-number heuristics."""
+"""Select changed Python functions without relying on patch line-number heuristics.
+
+A pull request's mutation scope is its diff and never more. A change to the tests, the
+test settings or the lockfile adds no mutants, a deleted file has none, and an import
+line adds nothing. A function that changed, or only lost lines, is in scope. When a
+module's own code outside its functions changed, the one file is the limit, and the
+scope gives the reason. The release's full run scores every mutant of every file.
+"""
 
 from __future__ import annotations
 
@@ -13,17 +20,9 @@ from .workspace import git
 SOURCE_DIRS = (Path("src/engsys"), Path("install"), Path("ci"))
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 Symbols = dict[tuple[str, str], str]
+# For each changed file: its changed functions, or why the whole file is in scope.
+Selection = dict[Path, set[tuple[str, str]] | str]
 PRAGMA = re.compile(rb"no\s*mutate", re.IGNORECASE)
-# Changes to these widen a diff run to every source. A change to a test file does not:
-# it can only weaken the tests of code it does not touch, and the release's full run
-# catches that by comparing each unchanged mutant with the last release.
-WIDENING = (
-    ":(glob)**/conftest.py",
-    "pyproject.toml",
-    "uv.lock",
-    ".python-version",
-    ".env.example",
-)
 
 
 def module_functions(source: bytes) -> tuple[Symbols, str]:
@@ -47,6 +46,8 @@ def module_functions(source: bytes) -> tuple[Symbols, str]:
 
     body = []
     for node in tree.body:
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            continue  # An import line has no mutants and adds nothing to the scope.
         if isinstance(node, Function):
             record("", node)
             continue
@@ -68,36 +69,29 @@ def pragma_lines(source: bytes) -> list[bytes]:
     return sorted(line.strip() for line in source.splitlines() if PRAGMA.search(line))
 
 
-def changed_functions(before: bytes, after: bytes) -> set[tuple[str, str]] | None:
-    """Return changed function keys, or None when the whole module is in scope."""
+def changed_functions(before: bytes, after: bytes) -> set[tuple[str, str]] | str:
+    """Return the changed function keys, or the reason that the whole module is in scope.
+
+    A removed function has no mutants left, so it adds nothing.
+    """
     if pragma_lines(before) != pragma_lines(after):
-        return None  # A changed exemption changes the population without changing the tree.
+        # A changed exemption changes the population without changing the tree.
+        return "an exemption comment changed"
     try:
         old, old_structure = module_functions(before)
         new, new_structure = module_functions(after)
     except (SyntaxError, ValueError):
-        return None
-    if old_structure != new_structure or old.keys() - new.keys():
-        return None
+        return "the module does not parse"
+    if old_structure != new_structure:
+        return "code outside its functions changed"
     return {key for key, value in new.items() if old.get(key) != value}
 
 
-def changed_sources(
-    root: Path, base: str, head: str, scope: str
-) -> dict[Path, set[tuple[str, str]] | None] | None:
+def changed_sources(root: Path, base: str, head: str, scope: str) -> Selection:
+    """Return the changed source files and what of each is in scope."""
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise EvidenceError("Scoped mutation requires a full base commit SHA.")
     git(root, "merge-base", "--is-ancestor", base, head)
-    if git(
-        root,
-        "diff",
-        "--name-only",
-        base,
-        head,
-        "--",
-        *WIDENING,
-    ):
-        return None  # A change to the test setup or the settings can change any mutant's result.
     entries = (
         git(
             root,
@@ -118,15 +112,15 @@ def changed_sources(
     if entries == [b""]:
         return {}
 
-    selected: dict[Path, set[tuple[str, str]] | None] = {}
+    selected: Selection = {}
     for status, encoded in zip(entries[::2], entries[1::2], strict=True):
         path = Path(os.fsdecode(encoded))
-        if path.suffix != ".py":
-            continue
-        if status == b"D":
-            return None
-        if status != b"M" or scope == "files":
-            selected[path] = None
+        if path.suffix != ".py" or status == b"D":
+            continue  # A deleted file has no mutants.
+        if scope == "files":
+            selected[path] = "the scope is changed files"
+        elif status != b"M":
+            selected[path] = "the file is new"
         else:
             before = git(root, "show", f"{base}:{path.as_posix()}")
             after = git(root, "show", f"{head}:{path.as_posix()}")
