@@ -19,7 +19,6 @@ ENV = {
 # The env the workflow gives the verifier on workflow_run, for the release's run.
 RUN_ENV = ENV | {"GITHUB_EVENT_NAME": "workflow_run"}
 # When prod's tip was committed: before the release's run started.
-DEPLOYED = "2026-12-24T09:00:00Z"
 
 
 def job(name, conclusion="success"):
@@ -45,6 +44,7 @@ def run(**changes):
         "status": "completed",
         "conclusion": "success",
         "created_at": "2026-12-25T10:00:00Z",
+        "display_title": f"Release test against prod {OTHER}",
     }
     base.update(changes)
     return base
@@ -61,7 +61,7 @@ def release(**changes):
     return pull
 
 
-def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None, deployed=DEPLOYED):
+def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None, deployed=OTHER):
     """A fake GitHub. jobs is one attempt's list, or a mapping of attempt to list."""
     runs = [run()] if runs is None else runs
     jobs = all_jobs() if jobs is None else jobs
@@ -73,7 +73,7 @@ def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None, deployed
         if path == f"/repos/{REPO}/branches/main":
             return {"commit": {"sha": tip}}
         if path == f"/repos/{REPO}/branches/prod":
-            return {"commit": {"sha": OTHER, "commit": {"committer": {"date": deployed}}}}
+            return {"commit": {"sha": deployed}}
         if path == f"/repos/{REPO}/actions/workflows/ci.yml/runs":
             assert query["event"] == "pull_request" and query["branch"] == "main"
             assert query["head_sha"] == HEAD
@@ -326,7 +326,7 @@ def test_lists_are_read_page_by_page():
         if path.endswith("/branches/main"):
             return {"commit": {"sha": HEAD}}
         if path.endswith("/branches/prod"):
-            return {"commit": {"commit": {"committer": {"date": DEPLOYED}}}}
+            return {"commit": {"sha": OTHER}}
         if path.endswith("/runs"):
             return {
                 "workflow_runs": first
@@ -355,26 +355,23 @@ def test_unexpected_replies_fail(reply):
         vp.verify(lambda path, query: {"commit": "x"}, ENV)
 
 
-def test_a_run_from_before_the_deployment_branch_moved_fails():
-    # The run started before prod's tip was committed, so it tested another merge.
+def test_a_run_that_merged_with_an_older_deployment_branch_fails():
+    # prod moved after the run started, or a rerun repeats an older event: either way the
+    # run tested another merge.
     for env in (ENV, RUN_ENV):
         with pytest.raises(vp.VerifyError) as raised:
-            vp.verify(github(deployed="2026-12-25T10:00:01Z"), env)
+            vp.verify(github(deployed="c" * 40), env)
         assert str(raised.value) == (
-            "prod changed after ci.yml run 7 started. Push to main, or close and reopen "
-            "the release pull request, to start a new run."
+            "ci.yml run 7 did not test a merge with prod's current commit. Push to main, or "
+            "close and reopen the release pull request, to start a new run."
         )
-    # A run that started at the same second as prod's tip counts.
-    assert vp.verify(github(deployed="2026-12-25T10:00:00Z"), ENV)["conclusion"] == "success"
-    assert vp.verify(github(deployed="2026-12-25T11:00:00+01:00"), ENV)["conclusion"] == "success"
-
-
-@pytest.mark.parametrize("value", [None, "", "yesterday", "2026-12-25T10:00:00"])
-def test_an_unexpected_time_fails(value):
-    with pytest.raises(vp.VerifyError, match="unexpected time"):
-        vp.verify(github(deployed=value), ENV)
-    with pytest.raises(vp.VerifyError, match="unexpected time"):
-        vp.verify(github(runs=[run(created_at=value)]), ENV)
+    for bad in (None, "", "short"):
+        with pytest.raises(vp.VerifyError, match="unexpected commit for prod"):
+            vp.verify(github(deployed=bad), ENV)
+    # A run with no release name, such as one into main, never counts.
+    for title in (" ", "", None, f"Release test against prod {OTHER} "):
+        with pytest.raises(vp.VerifyError, match="current commit"):
+            vp.verify(github(runs=[run(display_title=title)]), ENV)
 
 
 def test_the_deployment_branch_is_required_on_every_event():
