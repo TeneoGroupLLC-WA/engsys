@@ -4,11 +4,13 @@
 # runners with one pinned commit of the default branch. See docs/ci-cd.md and
 # docs/ci-cd-engsys.md.
 name: Tests and quality
-# A release's run names the deployment branch commit that it merged with, so the release
-# check can tell whether that branch moved since. A blank name keeps GitHub's own name.
+# A release's run names its pull request and the deployment branch commit that it merged
+# with, so the release check accepts only the current release's test of the current merge.
+# A blank name keeps GitHub's own name.
 run-name: >-
   ${{ github.base_ref == 'prod'
-  && format('Release test against prod {0}', github.event.pull_request.base.sha)
+  && format('Release test of #{0} against prod {1}',
+  github.event.pull_request.number, github.event.pull_request.base.sha)
   || ' ' }}
 
 on:
