@@ -1363,7 +1363,8 @@ def test_install_tool_names_the_tool_in_errors(tmp_path, monkeypatch, capsys):
         install_tool.binary(big, install_tool.tools()["uv"])
 
 
-def test_gate_help_names_its_options(capsys):
+def test_gate_help_names_its_options(capsys, monkeypatch):
+    monkeypatch.setenv("PYTHON_COLORS", "0")  # Python 3.14 argparse colors its output.
     with pytest.raises(SystemExit) as raised:
         gate.main(["--help"], {})
     assert raised.value.code == 0
@@ -1373,7 +1374,8 @@ def test_gate_help_names_its_options(capsys):
     assert "--may-skip MAY_SKIP a job allowed to be skipped this run" in text
 
 
-def test_gate_requires_a_name(capsys):
+def test_gate_requires_a_name(capsys, monkeypatch):
+    monkeypatch.setenv("PYTHON_COLORS", "0")  # Python 3.14 argparse colors its output.
     with pytest.raises(SystemExit) as raised:
         gate.main([], {})
     assert raised.value.code == 2
