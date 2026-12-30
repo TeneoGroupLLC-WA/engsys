@@ -15,13 +15,14 @@ You can give this guide to a coding agent in another repository and ask it to se
 5. Never ask the maintainer to paste a private key, a token, or a secret into the conversation. The maintainer puts each secret in GitHub or on the host directly.
 6. Never give an App or a bot a bypass on a ruleset.
 7. When a check fails, read its log and fix the cause. Do not remove the check or lower a threshold to make it pass.
+8. Follow the [recommended test plan](ci-cd.md#test-plan-by-event): changed functions on a pull request, no mutation on a push to `main`, and the full suite on the release pull request's own commit. Tell the maintainer where the starter files differ from it.
 
 ## What the pipeline does
 
 A change reaches production in two steps, and each step has its own checks:
 
 1. A pull request into `main`. Two workflows test it. `PR file checks` reads the pull request's files without running them. `Tests and quality` runs the pull request's code and measures its tests. The `main` ruleset requires each workflow's gate, so a pull request merges only when both gates pass.
-2. A pull request from `main` into `prod`, which is a release. It runs no tests, because `Tests and quality` already ran on `main` for the same commit. `Release check` makes sure that this run passed and posts one check as an App. The `prod` ruleset requires that check, and a maintainer approves the release.
+2. A pull request from `main` into `prod`, which is a release. The starter files run no tests on it, because `Tests and quality` already ran on `main` for the same commit, and `Release check` makes sure that this run passed and posts one check as an App. We recommend instead that the release pull request runs every check, mutation over all of the code included, on its own merge commit, and that `Release check` accepts only that run. The [test plan by event](ci-cd.md#test-plan-by-event) explains why. [#180](https://github.com/TeneoGroupLLC-WA/engsys/issues/180) changes the starter files to do this. The `prod` ruleset requires that check, and a maintainer approves the release.
 
 ## Job names and definitions
 
@@ -156,17 +157,20 @@ GitHub cannot make one gate for two workflows, because a job can wait only for j
 
 The `File checks gate` uses its own `needs` list, because a pull request cannot change that file. The `Tests and quality gate` reads its list of required jobs from the default branch's `ci/required-jobs.json`. If a pull request removes a job from its copy of the workflow, the gate fails, because the default branch's list still names that job. A job that the list does not name yet may pass too, so one pull request can add a job to the workflow, to its `needs`, and to the list.
 
+A gate is pass or fail, so it does not show a slow decline, for example a mutation score that falls from release to release while it stays above the threshold. We recommend that you also record each gate's result and each job's time as [gate metrics](ci-cd.md#gate-metrics), and watch them on a dashboard. To keep a higher bar, raise a threshold in a pull request when the score leaves room. Do not block a release on a comparison with the last one.
+
 ## Run the full mutation tests every week
 
 Mutation tests on every pull request can take long. A faster plan tests only what changed, and adds one full run each week:
 
 | Event | What the mutation tests cover |
 | --- | --- |
-| A pull request | The functions that the pull request changes. A change to the tests, the test configuration, or the lockfile widens it to all of the code, because such a change can lower the score of code that did not change. |
-| A push to `main` | The files that the push changes. |
+| A pull request into `main` | The functions that the pull request changes. A change to a `conftest.py`, the project file, or the lockfile widens it to all of the code, because such a change affects how every test runs. A change to other test files does not. |
+| A push to `main` | Nothing. The release scores all of the code before `prod` gets it. |
+| A release, the pull request into `prod` | All of the code, on the release's own merge commit. |
 | The weekly schedule, or a manual run from `main` | All of the code. |
 
-The [mutation contract](mutation.md) defines each scope, including the other changes that widen a run. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
+This is the [recommended test plan](ci-cd.md#test-plan-by-event). The [mutation contract](mutation.md) defines each scope, including the other changes that widen a run. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
 
 The starter workflow tests all of the code on every run, so it needs no weekly run. To test only what changed, you need more than a new trigger. The plan, the score check, the gate, and the release check must accept a run that selects no mutants, which the starter's score check refuses. engsys's `ci/` scripts and its mutation commands do this, so start from them.
 
@@ -174,7 +178,7 @@ To add the weekly run:
 
 1. Add a `schedule` trigger with a cron line, for example `- cron: "23 7 * * 1"` for each Monday at 07:23 UTC. GitHub runs a schedule only from the default branch.
 2. Add `workflow_dispatch`, so that a maintainer can start a full run by hand. Refuse a manual run from any branch except the default branch, because GitHub runs the copy of the workflow on the branch that the run starts from.
-3. Give each event its own concurrency group. The starter's group uses the commit for every event except a pull request, so a manual run on the same commit would replace a waiting scheduled or push run. engsys uses `format('{0}-{1}', github.event_name, github.ref)` for every event except a pull request. A group holds one waiting run, so a third push replaces a second push run that is still waiting. The replaced push gets no mutation run on its changed files, only its pull request's narrower run. If a push run was replaced, start a manual full run from `main`, and release only after it passes.
+3. Give each event its own concurrency group. The starter's group uses the commit for every event except a pull request, so a manual run on the same commit would replace a waiting scheduled or push run. engsys uses `format('{0}-{1}', github.event_name, github.ref)` for every event except a pull request. A group holds one waiting run, so a third push replaces a second push run that is still waiting. The replaced push gets no mutation run on its changed files, only its pull request's narrower run. A release runs its own full run, so a replaced push run does not weaken a release.
 4. Watch the run. GitHub can start a scheduled run late or skip it at busy times, and it turns off the schedules of a public repository after 60 days without activity. A failed scheduled run blocks nothing. GitHub notifies only the person who last changed the cron line, or who last turned the workflow back on, and only if that person's notification settings allow it. That person may be a bot. engsys's [monitor](ci-cd.md#the-monitor) warns when a workflow has no successful scheduled run within a set age. The monitor covers public, private, and internal repositories in an organization, and its App must be installed on the repository with the permissions that the monitor section lists. Add the workflow to `ENGSYS_MONITOR_SCHEDULED`, for example `example-org/example-repo:tests-and-quality.yml`. Its default age, 14 days, warns after two missed weeks. Set `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC` lower to warn after one.
 
 ## Setup
@@ -263,7 +267,7 @@ If the repository already has CI, move to this pipeline in two main pull request
 4. Open the second pull request, which removes the old workflows and adds the push trigger, and the schedule and manual triggers if you use them.
 5. Before it merges, make sure that the host pool's runner group allows the new workflow files at `refs/heads/main`, and that the Actions policy allows `workflow_run` for `release-check.yml`. Without the policy, the release check fails to start when `main`'s CI finishes, with the result `startup_failure`.
 6. When both gates pass on the second pull request, and it has every approval and code owner review that the ruleset requires, an administrator merges it with the ruleset bypass, because its old required checks can no longer run. Then remove the old checks from the `main` ruleset at once. Until then, every pull request waits for checks that never come, which blocks merges but lets nothing through.
-7. Make sure that the first push run on `main` passes, and that the release check then runs without `startup_failure`.
+7. Make sure that the first push run on `main` passes. Open a release pull request, and make sure that the release check runs without `startup_failure` when that pull request's run finishes.
 8. Open a release pull request from `main` into `prod` as a draft, which GitHub cannot merge, and make sure that the release App's check passes on it. The release check posts its passing check for a commit that an open release pull request names, so this is the first proof that the App, its key, and the environment work. Mark it ready for review only after the next step.
 9. Switch each `prod` ruleset to require only the release App's check. Do not release anything between the merge and this switch.
 10. Remove the old workflow files from the host pool's runner group, and add the weekly workflow to the monitor.
