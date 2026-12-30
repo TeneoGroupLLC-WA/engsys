@@ -1,0 +1,17 @@
+# Throwaway test: does a job from another workflow that reuses a required check's name
+# satisfy that required check? This pull request is closed without merging.
+name: Name test
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  fake:
+    name: File checks gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: sleep 600
