@@ -124,6 +124,11 @@ def test_ci_keeps_rerun_evidence_and_fails_pipelines():
     # A release into prod trusts main's tip, never prod's older copy of the trusted code.
     trusted = "(github.base_ref == 'prod' && github.event.repository.default_branch)"
     assert route.index(trusted) < route.index("github.event.pull_request.base.sha")
+    # A release's run is named after the prod commit that it merged with, and the release
+    # check compares that name with prod's current commit.
+    name = yaml.safe_load(text)["run-name"]
+    assert "format('Release test against prod {0}', github.event.pull_request.base.sha)" in name
+    assert name.startswith("${{ github.base_ref == 'prod'") and name.endswith("|| ' ' }}")
     data = job_text("ci.yml", "data")
     assert "github.base_ref == 'prod'" in data
     assert "format('refs/heads/{0}', github.event.repository.default_branch)" in data
