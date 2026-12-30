@@ -1156,7 +1156,6 @@ def test_gate_names_both_gates():
             "plan",
             "mutation",
             "score",
-            "regression",
         },
         "File checks gate": {
             "route",
