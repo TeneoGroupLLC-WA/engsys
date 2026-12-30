@@ -129,9 +129,9 @@ def pulls(fetch: Fetch, path: str, query: Mapping[str, str]) -> list[dict[str, o
         page += 1
 
 
-def released(fetch: Fetch, repository: str, head: str, default: str, target: str) -> bool:
-    """Whether an open pull request from this repository's default branch into the
-    deployment branch has this commit as its head."""
+def released(fetch: Fetch, repository: str, head: str, default: str, target: str) -> int | None:
+    """The number of the open pull request from this repository's default branch into the
+    deployment branch with this commit as its head. GitHub allows only one."""
     owner = repository.split("/", 1)[0]
     for pull in pulls(
         fetch,
@@ -147,8 +147,8 @@ def released(fetch: Fetch, repository: str, head: str, default: str, target: str
             and str(repo.get("full_name", "")).lower() == repository.lower()
             and base.get("ref") == target
         ):
-            return True
-    return False
+            return number(pull, "number")
+    return None
 
 
 def candidate(environ: Mapping[str, str]) -> tuple[str, str, str]:
@@ -226,19 +226,29 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     target = environ.get("ENGSYS_DEPLOYMENT_BRANCH", "")
     if not BRANCH.fullmatch(target):
         raise VerifyError("Missing or invalid ENGSYS_DEPLOYMENT_BRANCH.")
+    pull = released(fetch, repository, head, default, target)
+    if pull is None:
+        return {
+            "conclusion": "skipped",
+            "head_sha": head,
+            "title": "No release names this commit",
+            "summary": f"No open pull request from {default} into {target} has "
+            f"{head[:12]} as its head, so no success is posted.",
+        }
     run = latest_run(fetch, repository, head, default)
     run_id, attempt = number(run, "id"), number(run, "run_attempt")
-    # A run tests the merge with the deployment branch as it was when the run started, and
-    # its name gives that commit. If the deployment branch moved since, the run no longer
-    # tests the merge that the release would make.
+    # A run tests the merge with the deployment branch as it was when the run started. Its
+    # name gives the release pull request and that commit, so a closed release's run, or a
+    # run from before the deployment branch moved, never counts.
     deployed = mapping(fetch(f"/repos/{repository}/branches/{target}", {}), "branch")
     commit = mapping(deployed.get("commit"), "branch").get("sha")
     if not isinstance(commit, str) or not SHA.fullmatch(commit):
         raise VerifyError(f"GitHub returned an unexpected commit for {target}.")
-    if run.get("display_title") != f"Release test against {target} {commit}":
+    if run.get("display_title") != f"Release test of #{pull} against {target} {commit}":
         raise VerifyError(
-            f"ci.yml run {run_id} did not test a merge with {target}'s current commit. Push "
-            f"to {default}, or close and reopen the release pull request, to start a new run."
+            f"ci.yml run {run_id} is not pull request #{pull}'s test of a merge with "
+            f"{target}'s current commit. Push to {default}, or close and reopen the release "
+            "pull request, to start a new run."
         )
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         raise VerifyError(
@@ -253,15 +263,6 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     problems = job_problems(jobs)
     if problems:
         raise VerifyError(f"ci.yml run {run_id} attempt {attempt}: " + "; ".join(problems))
-    if environ.get("GITHUB_EVENT_NAME", "") != "pull_request_target":
-        if not released(fetch, repository, head, default, target):
-            return {
-                "conclusion": "skipped",
-                "head_sha": head,
-                "title": "No release names this commit",
-                "summary": f"No open pull request from {default} into {target} has "
-                f"{head[:12]} as its head, so no success is posted.",
-            }
     return {
         "conclusion": "success",
         "head_sha": head,

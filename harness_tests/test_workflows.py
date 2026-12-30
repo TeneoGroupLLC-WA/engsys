@@ -120,7 +120,10 @@ def test_ci_keeps_rerun_evidence_and_fails_pipelines():
     # A release's run is named after the prod commit that it merged with, and the release
     # check compares that name with prod's current commit.
     name = yaml.safe_load(text)["run-name"]
-    assert "format('Release test against prod {0}', github.event.pull_request.base.sha)" in name
+    assert (
+        "format('Release test of #{0} against prod {1}', "
+        "github.event.pull_request.number, github.event.pull_request.base.sha)"
+    ) in name
     assert name.startswith("${{ github.base_ref == 'prod'") and name.endswith("|| ' ' }}")
 
 

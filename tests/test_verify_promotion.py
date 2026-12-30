@@ -44,7 +44,7 @@ def run(**changes):
         "status": "completed",
         "conclusion": "success",
         "created_at": "2026-12-25T10:00:00Z",
-        "display_title": f"Release test against prod {OTHER}",
+        "display_title": f"Release test of #12 against prod {OTHER}",
     }
     base.update(changes)
     return base
@@ -52,6 +52,7 @@ def run(**changes):
 
 def release(**changes):
     pull = {
+        "number": 12,
         "head": {"sha": HEAD, "ref": "main", "repo": {"full_name": "Example-Org/Example"}},
         "base": {"ref": "prod"},
     }
@@ -200,10 +201,13 @@ def test_each_attempt_is_judged_by_its_own_jobs():
         vp.verify(github(runs=[run(run_attempt=1)], jobs=attempts), ENV)
 
 
-def test_a_pull_request_event_needs_no_lookup():
-    calls = []
-    assert vp.verify(github(calls=calls, open_pulls=[]), ENV)["conclusion"] == "success"
-    assert not any(path.endswith("/pulls") for path, _ in calls)
+def test_every_event_needs_the_open_release():
+    # A closed release's pull request event still runs the verifier, which posts nothing.
+    result = vp.verify(github(open_pulls=[]), ENV)
+    assert result["conclusion"] == "skipped"
+    for bad in (0, None, "12", True):
+        with pytest.raises(vp.VerifyError, match="unexpected number"):
+            vp.verify(github(open_pulls=[release() | {"number": bad}]), ENV)
 
 
 @pytest.mark.parametrize("event", ["workflow_run", "", "push"])
@@ -326,6 +330,8 @@ def test_lists_are_read_page_by_page():
             return {"commit": {"sha": HEAD}}
         if path.endswith("/branches/prod"):
             return {"commit": {"sha": OTHER}}
+        if path.endswith("/pulls"):
+            return [release()] if query["page"] == "1" else []
         if path.endswith("/runs"):
             return {
                 "workflow_runs": first
@@ -346,6 +352,8 @@ def test_unexpected_replies_fail(reply):
     def fetch(path, query):
         if path.endswith("/branches/main"):
             return {"commit": {"sha": HEAD}}
+        if path.endswith("/pulls"):
+            return [release()] if query["page"] == "1" else []
         return reply
 
     with pytest.raises(vp.VerifyError, match="unexpected"):
@@ -361,15 +369,24 @@ def test_a_run_that_merged_with_an_older_deployment_branch_fails():
         with pytest.raises(vp.VerifyError) as raised:
             vp.verify(github(deployed="c" * 40), env)
         assert str(raised.value) == (
-            "ci.yml run 7 did not test a merge with prod's current commit. Push to main, or "
-            "close and reopen the release pull request, to start a new run."
+            "ci.yml run 7 is not pull request #12's test of a merge with prod's current "
+            "commit. Push to main, or close and reopen the release pull request, to start a "
+            "new run."
         )
     for bad in (None, "", "short"):
         with pytest.raises(vp.VerifyError, match="unexpected commit for prod"):
             vp.verify(github(deployed=bad), ENV)
     # A run with no release name, such as one into main, never counts.
-    for title in (" ", "", None, f"Release test against prod {OTHER} "):
-        with pytest.raises(vp.VerifyError, match="current commit"):
+    # A run of an earlier, closed release of the same commits never counts either.
+    for title in (
+        " ",
+        "",
+        None,
+        f"Release test of #12 against prod {OTHER} ",
+        f"Release test of #11 against prod {OTHER}",
+        f"Release test against prod {OTHER}",
+    ):
+        with pytest.raises(vp.VerifyError, match="current "):
             vp.verify(github(runs=[run(display_title=title)]), ENV)
 
 
