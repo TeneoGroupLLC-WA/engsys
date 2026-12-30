@@ -14,9 +14,11 @@ ENV = {
     "ENGSYS_HEAD_REPOSITORY": "Example-Org/Example",
     "ENGSYS_DEFAULT_BRANCH": "main",
     "GITHUB_EVENT_NAME": "pull_request_target",
+    "ENGSYS_DEPLOYMENT_BRANCH": "prod",
 }
-# The env the workflow gives the verifier on workflow_run, for main's push run.
-RUN_ENV = ENV | {"GITHUB_EVENT_NAME": "workflow_run", "ENGSYS_DEPLOYMENT_BRANCH": "prod"}
+# The env the workflow gives the verifier on workflow_run, for the release's run.
+RUN_ENV = ENV | {"GITHUB_EVENT_NAME": "workflow_run"}
+# When prod's tip was committed: before the release's run started.
 
 
 def job(name, conclusion="success"):
@@ -42,6 +44,7 @@ def run(**changes):
         "status": "completed",
         "conclusion": "success",
         "created_at": "2026-12-25T10:00:00Z",
+        "display_title": f"Release test against prod {OTHER}",
     }
     base.update(changes)
     return base
@@ -58,7 +61,7 @@ def release(**changes):
     return pull
 
 
-def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None):
+def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None, deployed=OTHER):
     """A fake GitHub. jobs is one attempt's list, or a mapping of attempt to list."""
     runs = [run()] if runs is None else runs
     jobs = all_jobs() if jobs is None else jobs
@@ -69,6 +72,8 @@ def github(runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None):
             calls.append((path, dict(query)))
         if path == f"/repos/{REPO}/branches/main":
             return {"commit": {"sha": tip}}
+        if path == f"/repos/{REPO}/branches/prod":
+            return {"commit": {"sha": deployed}}
         if path == f"/repos/{REPO}/actions/workflows/ci.yml/runs":
             assert query["event"] == "pull_request" and query["branch"] == "main"
             assert query["head_sha"] == HEAD
@@ -319,11 +324,13 @@ def test_lists_are_read_page_by_page():
         seen.append(query.get("page"))
         if path.endswith("/branches/main"):
             return {"commit": {"sha": HEAD}}
+        if path.endswith("/branches/prod"):
+            return {"commit": {"sha": OTHER}}
         if path.endswith("/runs"):
             return {
                 "workflow_runs": first
                 if query["page"] == "1"
-                else [run(id=200, created_at="2026-12-26")]
+                else [run(id=200, created_at="2026-12-26T00:00:00Z")]
             }
         return {"jobs": all_jobs()}
 
@@ -345,6 +352,32 @@ def test_unexpected_replies_fail(reply):
         vp.verify(fetch, ENV)
     with pytest.raises(vp.VerifyError, match="unexpected branch"):
         vp.verify(lambda path, query: {"commit": "x"}, ENV)
+
+
+def test_a_run_that_merged_with_an_older_deployment_branch_fails():
+    # prod moved after the run started, or a rerun repeats an older event: either way the
+    # run tested another merge.
+    for env in (ENV, RUN_ENV):
+        with pytest.raises(vp.VerifyError) as raised:
+            vp.verify(github(deployed="c" * 40), env)
+        assert str(raised.value) == (
+            "ci.yml run 7 did not test a merge with prod's current commit. Push to main, or "
+            "close and reopen the release pull request, to start a new run."
+        )
+    for bad in (None, "", "short"):
+        with pytest.raises(vp.VerifyError, match="unexpected commit for prod"):
+            vp.verify(github(deployed=bad), ENV)
+    # A run with no release name, such as one into main, never counts.
+    for title in (" ", "", None, f"Release test against prod {OTHER} "):
+        with pytest.raises(vp.VerifyError, match="current commit"):
+            vp.verify(github(runs=[run(display_title=title)]), ENV)
+
+
+def test_the_deployment_branch_is_required_on_every_event():
+    for env in (ENV, RUN_ENV):
+        for value in ("", "bad branch"):
+            with pytest.raises(vp.VerifyError, match="invalid ENGSYS_DEPLOYMENT_BRANCH"):
+                vp.verify(github(), env | {"ENGSYS_DEPLOYMENT_BRANCH": value})
 
 
 def test_any_error_becomes_a_failing_result():

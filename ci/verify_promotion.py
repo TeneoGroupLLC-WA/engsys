@@ -223,8 +223,23 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     tip = mapping(branch.get("commit"), "branch").get("sha")
     if tip != head:
         raise VerifyError(f"{head[:12]} is not the tip of {default}. Promote the current tip.")
+    target = environ.get("ENGSYS_DEPLOYMENT_BRANCH", "")
+    if not BRANCH.fullmatch(target):
+        raise VerifyError("Missing or invalid ENGSYS_DEPLOYMENT_BRANCH.")
     run = latest_run(fetch, repository, head, default)
     run_id, attempt = number(run, "id"), number(run, "run_attempt")
+    # A run tests the merge with the deployment branch as it was when the run started, and
+    # its name gives that commit. If the deployment branch moved since, the run no longer
+    # tests the merge that the release would make.
+    deployed = mapping(fetch(f"/repos/{repository}/branches/{target}", {}), "branch")
+    commit = mapping(deployed.get("commit"), "branch").get("sha")
+    if not isinstance(commit, str) or not SHA.fullmatch(commit):
+        raise VerifyError(f"GitHub returned an unexpected commit for {target}.")
+    if run.get("display_title") != f"Release test against {target} {commit}":
+        raise VerifyError(
+            f"ci.yml run {run_id} did not test a merge with {target}'s current commit. Push "
+            f"to {default}, or close and reopen the release pull request, to start a new run."
+        )
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         raise VerifyError(
             f"ci.yml run {run_id} is {run.get('status')}, {run.get('conclusion') or 'no result'}."
@@ -239,9 +254,6 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     if problems:
         raise VerifyError(f"ci.yml run {run_id} attempt {attempt}: " + "; ".join(problems))
     if environ.get("GITHUB_EVENT_NAME", "") != "pull_request_target":
-        target = environ.get("ENGSYS_DEPLOYMENT_BRANCH", "")
-        if not BRANCH.fullmatch(target):
-            raise VerifyError("Missing or invalid ENGSYS_DEPLOYMENT_BRANCH.")
         if not released(fetch, repository, head, default, target):
             return {
                 "conclusion": "skipped",

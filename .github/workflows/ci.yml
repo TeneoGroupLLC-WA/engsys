@@ -3,6 +3,12 @@
 # on GitHub-hosted runners with one pinned commit of the default branch. See docs/ci-cd.md and
 # docs/ci-cd-engsys.md.
 name: Tests and quality
+# A release's run names the deployment branch commit that it merged with, so the release
+# check can tell whether that branch moved since. A blank name keeps GitHub's own name.
+run-name: >-
+  ${{ github.base_ref == 'prod'
+  && format('Release test against prod {0}', github.event.pull_request.base.sha)
+  || ' ' }}
 
 on:
   # A pull request into prod is a release. Its run is the release's own full check of the
@@ -63,12 +69,15 @@ jobs:
               raise SystemExit("Start this run from the default branch.")
           PYTHON
       # A pull request's base commit, or a default-branch event's own commit, is fixed for
-      # the run, so a full rerun pins the same trusted commit.
+      # the run, so a full rerun pins the same trusted commit. A release pull request into
+      # prod trusts the default branch's tip, not its base: prod holds the last release, so
+      # its planner, thresholds and gate list may be older than main's.
       - name: Check out the default branch into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: >-
-            ${{ github.event.pull_request.base.sha
+            ${{ (github.base_ref == 'prod' && github.event.repository.default_branch)
+            || github.event.pull_request.base.sha
             || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
             && github.sha)
             || github.event.repository.default_branch }}
