@@ -77,10 +77,8 @@ def selector(chosen: tuple[str, str] | None, names: tuple[str, str]) -> str:
     return json.dumps({"group": group, "labels": label})
 
 
-def hosted(values: Mapping[str, str], *, required: bool) -> str | None:
+def hosted(values: Mapping[str, str]) -> str:
     label = values.get("ENGSYS_HOSTED_LABEL", "")
-    if not label and not required:
-        return None
     if not HOSTED.fullmatch(label):
         raise RouteError("ENGSYS_HOSTED_LABEL must name a pinned x86-64 Ubuntu image.")
     return json.dumps(label)
@@ -146,9 +144,6 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
         f"refs/heads/{default_branch(values)}"
     ):
         raise RouteError("Start a manual run from the default branch.")
-    visibility = values.get("ENGSYS_REPOSITORY_VISIBILITY", "")
-    if visibility not in {"public", "private", "internal"}:
-        raise RouteError("Missing or invalid ENGSYS_REPOSITORY_VISIBILITY.")
     owner = values.get("ENGSYS_OWNER_TYPE", "")
     if owner not in {"Organization", "User"}:
         raise RouteError("Missing or invalid ENGSYS_OWNER_TYPE.")
@@ -160,11 +155,10 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
     hosted_shards = count(values, "ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB")
     max_jobs = count(values, "ENGSYS_MUTATION_MAX_JOBS", limit=MATRIX_LIMIT)
     min_mutants = count(values, "ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD")
-    # A fallback sends every job to GitHub-hosted runners, whatever the visibility, so it
-    # needs the hosted label. Without it the run fails rather than wait for a down pool.
-    github = hosted(
-        values, required=owner == "User" or visibility == "public" or fallback or forced
-    )
+    # A fallback and a fork's pull request send every job to GitHub-hosted runners, so
+    # every run needs the hosted label. Without it the run fails rather than wait for a
+    # down pool or put a fork's jobs on our runners.
+    github = hosted(values)
     host = pool(values, HOST)
     vm = pool(values, VM)
     if host and vm and (host[0] == vm[0] or host[1] == vm[1]):
@@ -176,12 +170,8 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
     # pull requests cannot take the host or VM pools' capacity. A pull request from a
     # branch of the repository needs write access, so it is ours.
     outsider = event in PULL_REQUEST_EVENTS and pull_request_source(values) == "fork"
-    if outsider and github is None:
-        # A private repository's persistent listeners must never run a fork's jobs, and
-        # fork workflows should be off there. Refuse rather than use the host pool.
-        raise RouteError("A fork's pull request needs ENGSYS_HOSTED_LABEL.")
     outputs: dict[str, str] = {}
-    if github is not None and (owner == "User" or outsider or fallback or forced):
+    if owner == "User" or outsider or fallback or forced:
         outputs["data-runner"] = github
         if event != "pull_request_target":
             outputs["code-runner"] = github
@@ -189,16 +179,10 @@ def route(values: Mapping[str, str]) -> dict[str, str]:
         shards = hosted_shards
     elif event == "pull_request_target":
         outputs["data-runner"] = selector(host, HOST)
-    elif visibility != "public":
-        # Only trusted writers can open a pull request here, so code executes on the
-        # host pool. Jobs that need root-like privileges still use a VM.
-        outputs["data-runner"] = selector(host, HOST)
-        outputs["code-runner"] = outputs["data-runner"]
-        if vm is not None:
-            outputs["privileged-runner"] = selector(vm, VM)
     else:
-        # A public repository executes code only on a VM, on every event. Its data
-        # checks read files on the host pool when they run from the default branch.
+        # A repository executes code only on a VM, on every event, whatever its
+        # visibility. Its data checks read files on the host pool when they run from the
+        # default branch.
         code = selector(vm, VM)
         outputs["data-runner"] = selector(host, HOST) if is_reviewed else code
         outputs["code-runner"] = code

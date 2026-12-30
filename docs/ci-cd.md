@@ -4,18 +4,16 @@ Status: proposed. This page sets the rules every repository that engsys serves f
 
 ## The rule
 
-| Repository | Job | Runner |
-| --- | --- | --- |
-| Public | Executes repository code: a pull request's, or after merge the repository's own tests and builds | Single-use VM |
-| Public | Only reads the code, such as a linter or scanner, with trusted tools from the default branch | Persistent host runner |
-| Private | Needs root-like privileges, such as building a container image | Single-use VM |
-| Private | Everything else, executing code included | Persistent host runner |
+| Job | Runner |
+| --- | --- |
+| Executes repository code: a pull request's, or after merge the repository's own tests and builds | Single-use VM |
+| Only reads the code, such as a linter or scanner, with trusted tools from the default branch | Persistent host runner |
 
-Anyone can open a pull request to a public repository, and its code may be malicious, so **a pull request's code never executes on a persistent runner**. In a private repository only its writers can open one, so its code may execute on the host pool.
+The rule is the same in public, private, and internal repositories. Anyone can open a pull request to a public repository, and its code may be malicious, so **a repository's code never executes on a persistent runner**. In a private repository only its writers can open one, but the same rule applies: one rule is simpler to configure and review, and a job cannot leave residue on a persistent runner for the next one.
 
 A job executes code when it runs tests, scripts, or a build, installs a project, or runs a tool that loads code its configuration names, such as a type checker's plugins. Installing a package counts too: a package can run code when it is built or installed, and a pull request chooses its own dependencies. Prevetted packages are the exception: a persistent runner may install a package pinned by hash in the default branch's lockfile. Reading a pull request's lockfile as data, for example to audit its dependencies, installs nothing and is allowed.
 
-Trusted tooling does execute on a public repository's persistent runners. That means the workflows, scripts, and tools from the default branch that the data checks use. Every change to them is on a [restricted path](#human-oversight), so a person approves it before it can run there. A public repository's own tests and builds run on VMs even after merge. That is stricter than the rule needs, and keeps the line simple.
+Trusted tooling does execute on a repository's persistent runners. That means the workflows, scripts, and tools from the default branch that the data checks use. Every change to them is on a [restricted path](#human-oversight), so a person approves it before it can run there. A repository's own tests and builds run on VMs even after merge. That is stricter than the rule needs, and keeps the line simple.
 
 A pull request controls its own workflow file. A job in a `pull_request` workflow can therefore run anything, whatever the default branch's version of that job does. That is why the data-only lane uses workflows the pull request cannot edit.
 
@@ -68,15 +66,15 @@ To remove the layer, undo the steps in the opposite order. Restore the approval 
 
 *Proposed, pending the pilot:* these GitHub settings (the App-sourced check, review dismissal restrictions, and code owner review on restricted paths alongside it) are being piloted, in engsys and another repository. Treat them as proposed until the pilot's tests pass. The approval rule itself is settled. During the pilot, a repository may keep `CODEOWNERS` covering every file: that is a rollout step, not a conflict with this guidance.
 
-This is safe because a pull request's code executes only on single-use runners, during review and in a public repository after merge too. The trusted tooling that does execute on persistent runners is restricted. The other mechanical controls: gates fail when a threshold is lowered, and a release needs a check that only an App can post.
+This is safe because a pull request's code executes only on single-use runners, during review and after merge too. The trusted tooling that does execute on persistent runners is restricted. The other mechanical controls: gates fail when a threshold is lowered, and a release needs a check that only an App can post.
 
 ## Runners
 
 | Runner | Lifetime | Use |
 | --- | --- | --- |
 | GitHub-hosted | One job, then destroyed | Control jobs, report readers, Windows and macOS jobs, repositories outside an organization, every job of a pull request from a fork, and every job during a [fallback](#fallback), in a public, private, or internal repository. |
-| VM pool | One job, then destroyed | Every job of a public repository that executes repository code, on every event except a fork's pull request, and any job that needs root, a container engine, or netlink, which the host sandbox blocks. |
-| Host pool | Persistent | A public repository's data checks, which read files with trusted tools, and a private repository's jobs that need no root-like privileges. |
+| VM pool | One job, then destroyed | Every job that executes repository code, in a public, private, or internal repository, on every event except a fork's pull request, and any job that needs root, a container engine, or netlink, which the host sandbox blocks. |
+| Host pool | Persistent | Data checks, which read files with trusted tools from the default branch, in a public, private, or internal repository. |
 
 On the host pool, never share a runner account across organizations, and keep public and private repositories on separate listeners. A listener registered to an organization serves every repository its runner group allows, under one account, so those repositories' jobs may reach each other's leftover files. One account per repository is a later improvement.
 
@@ -107,7 +105,6 @@ A guard job runs first, on a GitHub-hosted runner, and picks the runner for each
 | A pull request from a fork, on any pull request event ([decision 7](architecture.md#decision-7--run-outsiders-pull-requests-on-github-hosted-runners)) | GitHub-hosted |
 | A repository outside an organization | GitHub-hosted |
 | The job needs root, a container engine, or netlink | VM pool |
-| A private or internal repository | Host pool |
 | A data check: on `pull_request_target`, or on `push`, `schedule`, or `workflow_dispatch` on the protected default branch | Host pool |
 | Any job that executes repository code, on any event | VM pool |
 
@@ -116,7 +113,7 @@ A guard job runs first, on a GitHub-hosted runner, and picks the runner for each
 The guard is one job at the start of every workflow that has lane jobs. engsys names it `Choose runners` in each workflow. A ruleset matches a required check by its job name alone, so two workflows' jobs with one name would satisfy one required check. That is safe for the guard only because no ruleset requires it. Give every required job a name that no other workflow uses.
 
 - **Its code** is one standalone Python script that uses only the standard library, so it needs no `uv sync` and no import path. On a pull request, the guard checks out the default branch into its own directory and runs the script from there with `python3 -I`. It never runs code from the pull request.
-- **Its inputs** are the event context and Actions variables: the repository's visibility and owner type, the event name, the ref and whether it is protected, the labels and runner groups of each pool, the fallback variables, and the mutation settings. Event fields reach the script through `env:`, never through `${{ }}` inside a `run:` step, because a branch name can carry shell commands.
+- **Its inputs** are the event context and Actions variables: the repository's owner type, the event name, the ref and whether it is protected, the labels and runner groups of each pool, the fallback variables, and the mutation settings. Event fields reach the script through `env:`, never through `${{ }}` inside a `run:` step, because a branch name can carry shell commands.
 - **Its outputs** are `runs-on` values, each a JSON string, and the mutation settings:
 
   | Output | Value | Present |
@@ -130,11 +127,11 @@ The guard is one job at the start of every workflow that has lane jobs. engsys n
 
   A job that needs an output its run does not publish fails, so a misrouted job never runs. Windows and macOS jobs name their GitHub-hosted image directly.
 - **Jobs read the answer** with `runs-on: ${{ fromJSON(needs.guard.outputs.code-runner) }}`, or `data-runner` in the data-only lane.
-- **It fails closed.** It validates every setting on every run, not only those the run uses, so a bad value shows at once. A missing or invalid label, group, or mutation setting fails the guard, and every job that needs it fails with it. The fallback image must be a pinned GitHub-hosted image, never a floating or self-hosted label, and the two pools must not share a label or group. An absent `ENGSYS_FALLBACK` or `ENGSYS_FALLBACK_FORCE` is normal and means no fallback. Any value other than `true` fails.
+- **It fails closed.** It validates every setting on every run, not only those the run uses, so a bad value shows at once. A missing or invalid label, group, or mutation setting fails the guard, and every job that needs it fails with it. The fallback image must be a pinned GitHub-hosted image, never a floating or self-hosted label, and the two pools must not share a label or group. `ENGSYS_HOSTED_LABEL` is required on every run, because a fallback or a fork's pull request can need it at any time. An absent `ENGSYS_FALLBACK` or `ENGSYS_FALLBACK_FORCE` is normal and means no fallback. Any value other than `true` fails.
 
 Runner groups enforce the routing on GitHub's side, apart from the guard:
 
-- The host pool's group for public repositories lists each allowed workflow exactly, as `organization/repository/.github/workflows/file.yml@refs/heads/<default branch>`, with no patterns. A `pull_request` workflow runs from a merge ref, so it never matches. A pull request that edits its own `runs-on` cannot get a persistent runner to execute its code.
+- The host pool's group lists each allowed workflow exactly, as `organization/repository/.github/workflows/file.yml@refs/heads/<default branch>`, with no patterns. A `pull_request` workflow runs from a merge ref, so it never matches. A pull request that edits its own `runs-on` cannot get a persistent runner to execute its code.
 - Host-pool workflows are never reusable. Each host-pool job also fails at once unless `github.event_name` is one its workflow allows, so a call from another workflow cannot use it.
 - The VM pool's group lists its enrolled repositories and allows all of their workflows, because pull request runs use merge refs that a workflow restriction would not match. Release jobs never use it.
 
@@ -274,7 +271,7 @@ An operator can set or clear `ENGSYS_FALLBACK_FORCE` in every covered repository
 **Each repository provides:**
 
 1. The App installed on it. Its visibility may be public, private, or internal.
-2. A guard that reads `ENGSYS_FALLBACK` and `ENGSYS_FALLBACK_FORCE` and routes to GitHub-hosted runners when either is `true`, with `ENGSYS_HOSTED_LABEL` and `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` set. A private or internal repository needs `ENGSYS_HOSTED_LABEL` too, or the guard fails its runs during a fallback.
+2. A guard that reads `ENGSYS_FALLBACK` and `ENGSYS_FALLBACK_FORCE` and routes to GitHub-hosted runners when either is `true`, with `ENGSYS_HOSTED_LABEL` and `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` set. Without `ENGSYS_HOSTED_LABEL` the guard fails every run, in a public, private, or internal repository.
 3. Jobs that pass on GitHub-hosted runners, as described below.
 4. A list of its check workflows that the monitor may restart. Release, deployment, and promotion workflows are never on it.
 
@@ -311,8 +308,8 @@ Each repository sets these up itself, and its CI/CD document records them. Organ
 | Item | Setting |
 | --- | --- |
 | Actions variables | `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` for the host pool; `ENGSYS_VM_LABEL` and `ENGSYS_VM_RUNNER_GROUP` for the VM pool; `ENGSYS_HOSTED_LABEL`, an exact GitHub-hosted image; the mutation variables. `ENGSYS_FALLBACK` belongs to the monitor and `ENGSYS_FALLBACK_FORCE` to operators. |
-| Runner groups | The host pool's public group: selected public repositories, each allowed workflow listed exactly. A separate host pool group for private repositories, which may run all their workflows. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
-| VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings: every public repository, and a private one that has privileged jobs. |
+| Runner groups | The host pool's group: selected repositories, each allowed workflow listed exactly. Public and private repositories use separate host pool groups and listeners. The VM pool's group: public repositories allowed, the enrolled repositories selected, all workflows. |
+| VM pool enrollment | The host operator adds the repository, as `organization/name`, to the VM pool's settings: every repository that the pools serve. |
 | Apps | One App per duty, each with its own key: the VM pool's registrar, installed on the organization; the promotion App; the deployment App, with contents read on the deployed repository only; the monitor App. |
 | Rulesets | *Proposed, pending the pilot.* The default branch requires a pull request, one approval, code owner review, `File checks gate`, the code lane's gate, and the threshold check. It dismisses stale approvals on a new push and requires approval of the most recent push. Only the maintainers may dismiss reviews. A repository that adds an automated reviewer changes this as [Human oversight](#human-oversight) describes. A deployment branch requires what [Promotion and deployment](#promotion-and-deployment) lists, with the maintainers as required reviewers for every file, stale approvals dismissed, and approval of the most recent push required. All block force pushes and deletion. |
 | Code owners | `CODEOWNERS` lists the [restricted paths](#human-oversight) only. Keep gate settings in their own file, apart from ordinary project settings, so that a routine change to the latter needs no person. |
