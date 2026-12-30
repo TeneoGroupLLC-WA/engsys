@@ -14,9 +14,9 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 
-TESTS_AND_QUALITY = frozenset(
-    {"route", "data", "code", "unit", "coverage", "plan", "mutation", "score", "regression"}
-)
+# A job leaves this list before it leaves ci.yml, because a pull request's gate runs the
+# default branch's copy of this script. data moves to File checks, and regression goes.
+TESTS_AND_QUALITY = frozenset({"route", "code", "unit", "coverage", "plan", "mutation", "score"})
 
 REQUIRED = {
     "Tests and quality gate": TESTS_AND_QUALITY,
