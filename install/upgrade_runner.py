@@ -1,9 +1,10 @@
 """Upgrade registered host runner listeners in place, after their running jobs finish.
 
 The deploy service runs this for each listener settings file. A listener whose installed files
-already match this release and its settings is left alone. Otherwise the upgrade waits until
-GitHub and the host show no job for the listener, stops it, replaces its files, checks its
-sandbox again, and starts it if it was running. The GitHub registration is kept: the upgrade
+already match this release and its settings is left alone. Otherwise the upgrade records that it
+is pending, waits until GitHub and the host show no job for the listener, stops it, replaces its
+files, checks its sandbox again, and starts it if its unit is enabled. A step that fails stops
+the upgrade and leaves it pending for the next run. The GitHub registration is kept: the upgrade
 never reads, copies or replaces the registration files, and never registers a runner.
 Preparing and registering a listener stay with the operator.
 """
@@ -25,7 +26,7 @@ from tempfile import TemporaryDirectory
 from engsys.host_config import HostSettings, host_settings
 
 from . import firewall, install_job_slots, install_metrics, loopback, runner_status, runtime, units
-from .install_common import InstallError, command, setting
+from .install_common import InstallError, command, journal_config, setting
 from .install_runner import (
     CONTROL,
     GITLEAKS_SHA256,
@@ -54,12 +55,19 @@ CGROUP = Path("/sys/fs/cgroup")
 PROC = Path("/proc")
 WORKER = "Runner.Worker"
 RECORD = "release.json"
-# Written before an upgrade stops anything and removed once every listener is checked and
-# started, so a retry after a failure finishes the upgrade and starts what was running.
-UNFINISHED = "upgrade.json"
-# The same for a host admission refresh. GitHub logins hold no dot, so no listener's control
-# folder can have this name.
-ADMISSION_UNFINISHED = CONTROL / "admission-upgrade.json"
+# The records that earlier releases wrote for an unfinished upgrade. This release records it in
+# RECORD, so a leftover file is refused rather than ignored.
+OLD_RECORD = "upgrade.json"
+OLD_ADMISSION_RECORD = CONTROL / "admission-upgrade.json"
+# Keys that mark RECORD as a pending upgrade, and whether host admission was changing.
+PENDING = "pending"
+ADMISSION = "admission"
+# A drop-in that lasts until the reboot. It keeps systemd from restarting a killed listener.
+RUNTIME_UNITS = Path("/run/systemd/system")
+HOLD = "90-engsys-upgrade.conf"
+STOP_POLL_SEC = 1
+# How long a killed listener may take to stop.
+STOP_SEC = 90
 DRAIN_POLL_SEC = 15
 # How long a paused listener waits before the last checks. It is longer than GitHub's job
 # poll, so a job that GitHub was handing over when the pause began shows as busy.
@@ -83,6 +91,10 @@ FIXED = (
 # which start with a dot, or the runner's own folders, which start with an underscore.
 ENTRY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
 ACTIVE = ("active", "activating", "reloading")
+
+
+class DrainTimeout(InstallError):
+    """A listener kept its job for longer than the upgrade waits."""
 
 
 @dataclass(frozen=True)
@@ -146,23 +158,10 @@ def record(data: Path) -> dict[str, object]:
     return saved if isinstance(saved, dict) else {}
 
 
-def unfinished(item: Listener) -> dict[str, object] | None:
-    """The record of this listener's interrupted upgrade, if one was interrupted."""
-    text = installed_text(item.data / UNFINISHED)
-    if not text:
-        return None
-    try:
-        saved = json.loads(text)
-    except ValueError:
-        saved = None
-    # A damaged record still marks the upgrade unfinished, and assumes the listener ran.
-    return saved if isinstance(saved, dict) else {"running": True}
-
-
-def mark(path: Path, value: dict[str, object], stage: Path) -> None:
-    source = stage / path.name
+def mark(item: Listener, value: dict[str, object], stage: Path) -> None:
+    source = stage / f"{item.spec.unit}-{RECORD}"
     source.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
-    put(source, path, "0600")
+    put(source, item.data / RECORD, "0640", item.spec.group)
 
 
 def account(spec: HostSettings) -> pwd.struct_passwd:
@@ -173,7 +172,7 @@ def account(spec: HostSettings) -> pwd.struct_passwd:
 
 
 def journal(spec: HostSettings) -> Path:
-    return Path(f"/etc/systemd/journald@{spec.journal_namespace}.conf.d")
+    return journal_config(spec.journal_namespace)
 
 
 def placed(item: Listener) -> dict[Path, tuple[str, str, str]]:
@@ -187,7 +186,7 @@ def placed(item: Listener) -> dict[Path, tuple[str, str, str]]:
         if name.endswith((".service", ".timer")):
             result[SYSTEMD / name] = (value, "0644", "root")
         elif name == "retention.conf":
-            result[journal(spec) / name] = (value, "0644", "root")
+            result[journal(spec)] = (value, "0644", "root")
         elif name == "reserve.sh":
             result[data / name] = (value, "0750", spec.group)
         else:
@@ -213,13 +212,17 @@ def loopback_files(item: Listener) -> dict[Path, str]:
     return {drop_in: units.LOOPBACK_DROP_IN, item.data / loopback.LAUNCHER: launcher}
 
 
+def installed_release(saved: dict[str, object]) -> dict[str, object]:
+    return {key: saved[key] for key in release() if key in saved}
+
+
 def changes(item: Listener) -> list[str]:
     """What differs between the installed listener and this release: none means current."""
     found = []
-    if unfinished(item) is not None:
-        found.append("an unfinished upgrade")
     saved = record(item.data)
-    if {key: value for key, value in saved.items() if key != "entries"} != release():
+    if saved.get(PENDING):
+        found.append("an unfinished upgrade")
+    if installed_release(saved) != release():
         found.append("the runner release")
     expected = {path: text for path, (text, _, _) in placed(item).items()}
     expected[item.data / "egress.nft"] = egress(item)
@@ -270,11 +273,12 @@ def active(service: str) -> bool:
 
 
 def busy(service: str) -> bool:
-    """Whether the listener runs a job: a job runs under a worker process in its cgroup."""
+    """Whether the listener runs a job: a job runs under a worker process in its cgroup. A unit
+    whose cgroup systemd does not name counts as busy, since nothing shows that it is idle."""
     group = command("systemctl", "show", "-p", "ControlGroup", "--value", service, capture=True)
     group = group.strip().removeprefix("/")
     if not group:
-        return False
+        return True
     for procs in sorted((CGROUP / group).rglob("cgroup.procs")):
         for pid in procs.read_text(encoding="ascii").split():
             try:
@@ -296,6 +300,72 @@ def github_busy(item: Listener) -> bool:
     if item.status is None:
         raise InstallError(item.status_error)
     return runner_status.busy(item.status, item.spec)
+
+
+def hold_path(service: str) -> Path:
+    return RUNTIME_UNITS / f"{service}.d" / HOLD
+
+
+def hold(service: str) -> None:
+    """Turn off the listener's automatic restart until the drop-in is released."""
+    path = hold_path(service)
+    with TemporaryDirectory(prefix="engsys-runner-hold-") as folder:
+        source = Path(folder) / HOLD
+        source.write_text("[Service]\nRestart=no\n", encoding="utf-8")
+        directory(path.parent)
+        put(source, path)
+    command("systemctl", "daemon-reload", sudo=True)
+
+
+def release_hold(service: str) -> None:
+    command("rm", "-f", "--", str(hold_path(service)), sudo=True)
+    command("systemctl", "daemon-reload", sudo=True)
+
+
+def settle(service: str, sleep: Callable[[float], None], clock: Callable[[], float]) -> None:
+    """Wait until systemd shows the killed listener stopped, then release the drop-in. It stays
+    if the listener does not stop, so it cannot start again and take a job."""
+    deadline = clock() + STOP_SEC
+    while state(service) not in ("inactive", "failed"):
+        if clock() >= deadline:
+            raise InstallError(
+                f"{service} did not stop after it was killed. Inspect it with `systemctl "
+                f"status {service}`. Once it has stopped, run `systemctl reset-failed "
+                f"{service}` and retry. {hold_path(service)} keeps it from restarting."
+            )
+        sleep(STOP_POLL_SEC)
+    command("systemctl", "reset-failed", service, sudo=True)
+    if state(service) != "inactive":
+        raise InstallError(f"{service} is not inactive after it was stopped. Inspect its journal.")
+    release_hold(service)
+
+
+def pause_and_stop(
+    item: Listener,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+    remote: Callable[[Listener], bool],
+) -> bool:
+    """Pause the listener and stop it if it has no job. Unless it was killed, it is resumed
+    and restarts as before, whatever failed."""
+    service = item.service
+    killed = False
+    try:
+        hold(service)
+        value = command("systemctl", "show", "-p", "Restart", "--value", service, capture=True)
+        if value.strip() != "no":
+            raise InstallError(f"Could not turn off the automatic restart of {service}.")
+        command("systemctl", "freeze", service, sudo=True)
+        sleep(item.quiet_sec)
+        if not busy(service) and not remote(item):
+            command("systemctl", "kill", "--signal=SIGKILL", service, sudo=True)
+            killed = True
+            settle(service, sleep, clock)
+    finally:
+        if not killed:
+            command("systemctl", "thaw", service, sudo=True)
+            release_hold(service)
+    return killed
 
 
 def drain(
@@ -321,25 +391,12 @@ def drain(
     while True:
         # A listener that systemd is starting or reloading cannot be paused yet.
         if state(item.service) == "active" and not busy(item.service):
-            command("systemctl", "freeze", item.service, sudo=True)
-            killed = False
-            try:
-                sleep(item.quiet_sec)
-                if not busy(item.service) and not remote(item):
-                    command("systemctl", "kill", "--signal=SIGKILL", item.service, sudo=True)
-                    killed = True
-            finally:
-                if not killed:
-                    command("systemctl", "thaw", item.service, sudo=True)
-            if killed:
-                # The kill counts as a failure, so stop also cancels the automatic restart.
-                command("systemctl", "stop", item.service, sudo=True)
-                command("systemctl", "reset-failed", item.service, sudo=True)
+            if pause_and_stop(item, sleep, clock, remote):
                 return
         if clock() + DRAIN_POLL_SEC > deadline:
-            raise InstallError(
+            raise DrainTimeout(
                 f"{item.service} still has a job after {item.drain_sec} s. It keeps running "
-                "and nothing changed. Raise ENGSYS_RUNNER_DRAIN_SEC or retry later."
+                "and nothing changed for it. Raise ENGSYS_RUNNER_DRAIN_SEC or retry later."
             )
         print(f"Draining: waiting for {item.service} to finish its job.", flush=True)
         sleep(DRAIN_POLL_SEC)
@@ -367,24 +424,26 @@ def replace_bundle(spec: HostSettings, bundle: Path, previous: list[str]) -> lis
     return entries
 
 
-def publish_files(item: Listener, stage: Path) -> None:
-    """Publish the listener's files while it is stopped. The record is written last, so an
-    interrupted upgrade is found and repeated by the next one."""
+def publish_files(item: Listener, stage: Path, admission: bool) -> dict[str, object]:
+    """Publish the listener's files while it is stopped, and return the record of them. The
+    record stays pending until the listener is checked and started."""
     spec, data = item.spec, item.data
     saved = record(data)
     folder = stage / spec.unit
     folder.mkdir()
     previous = saved.get("entries")
     entries = [str(name) for name in previous] if isinstance(previous, list) else []
-    if {key: value for key, value in saved.items() if key != "entries"} != release():
+    if installed_release(saved) != release():
         bundle = packages(folder)
         # Keep the tree unreachable by the runner UID during privileged writes.
         command("chmod", "0700", str(spec.home), sudo=True)
         entries = replace_bundle(spec, bundle, entries)
         put(folder / "gitleaks", data / "gitleaks", "0750", spec.group)
         command("chmod", "0750", str(spec.home), sudo=True)
-    directory(journal(spec))
     for path, (text, mode, group) in placed(item).items():
+        if path == journal(spec):
+            install_job_slots.publish_journal(spec.journal_namespace, text, folder)
+            continue
         source = folder / path.name
         source.write_text(text, encoding="utf-8")
         put(source, path, mode, group)
@@ -395,9 +454,50 @@ def publish_files(item: Listener, stage: Path) -> None:
     # Load the new policy, so the watch checks the table against it.
     command("systemctl", "restart", f"{spec.unit}-egress.service", sudo=True)
     publish_loopback(spec, data, folder)
-    saved_record = folder / RECORD
-    saved_record.write_text(json.dumps(release() | {"entries": entries}) + "\n", "utf-8")
-    put(saved_record, data / RECORD, "0640", spec.group)
+    installed: dict[str, object] = release() | {"entries": entries}
+    mark(item, installed | {PENDING: True, ADMISSION: admission}, folder)
+    return installed
+
+
+def enabled(service: str) -> bool:
+    value = command("systemctl", "show", "-p", "UnitFileState", "--value", service, capture=True)
+    return value.strip().startswith("enabled")
+
+
+def refuse(group: list[Listener]) -> dict[str, str]:
+    """Raise for anything that stops these listeners from upgrading, before anything changes.
+    Return the state of each."""
+    for item in group:
+        check(item)
+    states = {item.service: state(item.service) for item in group}
+    halted = [service for service, value in states.items() if value not in (*ACTIVE, "inactive")]
+    if halted:
+        raise InstallError(
+            f"{', '.join(halted)} stopped on an error. Inspect the journal, run `systemctl "
+            f"reset-failed {' '.join(halted)}`, then retry."
+        )
+    for item in group:
+        if states[item.service] in ACTIVE:
+            if os.geteuid() != 0:
+                raise InstallError(
+                    f"{item.service} is running. Upgrade it through the deploy service, which "
+                    "asks GitHub whether it has a job, or stop it by hand first."
+                )
+            if item.status is None:
+                raise InstallError(item.status_error)
+    return states
+
+
+def start(listeners: list[Listener]) -> list[str]:
+    """Try to start each listener, and return the ones that did not start."""
+    failed = []
+    for item in listeners:
+        try:
+            command("systemctl", "start", item.service, sudo=True)
+            command("systemctl", "is-active", item.service, sudo=True)
+        except subprocess.CalledProcessError:
+            failed.append(item.service)
+    return failed
 
 
 def upgrade(
@@ -407,81 +507,99 @@ def upgrade(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Drain and stop the listeners, publish their files, check them, and start the ones that
-    were running. A failed drain starts the listeners it stopped again, unchanged."""
+    """Record the upgrade as pending, drain and stop the listeners, publish their files, check
+    them, and start the enabled ones."""
+    states = refuse(group)
     for item in group:
-        check(item)
-        # An upgrade interrupted during its quiet period leaves the listener paused.
+        # An upgrade that was killed during its quiet period leaves the listener paused.
         if paused(item.service):
             command("systemctl", "thaw", item.service, sudo=True)
-    states = {item.service: state(item.service) for item in group}
-    halted = [service for service, value in states.items() if value not in (*ACTIVE, "inactive")]
-    if halted:
-        raise InstallError(
-            f"{', '.join(halted)} stopped on an error. Inspect its journal and start or stop it "
-            "by hand before the next deploy."
-        )
-    # A listener an interrupted upgrade stopped counts as running, so it starts again.
-    earlier = {item.service: unfinished(item) for item in group}
-
-    def was_running(item: Listener) -> bool:
-        saved = earlier[item.service]
-        return states[item.service] in ACTIVE or (
-            saved is not None and saved.get("running") is not False
-        )
-
-    running = [item for item in group if was_running(item)]
-    # Refuse before recording anything when a running listener cannot be drained.
-    for item in running:
-        if states[item.service] in ACTIVE:
-            if os.geteuid() != 0:
-                raise InstallError(
-                    f"{item.service} is running. Upgrade it through the deploy service, which "
-                    "asks GitHub whether it has a job, or stop it by hand first."
-                )
-            if item.status is None:
-                raise InstallError(item.status_error)
+        if installed_text(hold_path(item.service)):
+            release_hold(item.service)
+    running = [item for item in group if states[item.service] in ACTIVE]
     with TemporaryDirectory(prefix="engsys-runner-upgrade-") as folder:
         stage = Path(folder)
-        # An existing record is kept as it is: rewriting it would briefly remove it.
+        earlier = {item.service: record(item.data) for item in group}
+        # Recorded before anything stops, so a run that dies here is finished by the next.
         for item in group:
-            if earlier[item.service] is None:
-                mark(item.data / UNFINISHED, {"running": item in running}, stage)
-        if admission and not installed_text(ADMISSION_UNFINISHED):
-            mark(ADMISSION_UNFINISHED, {"started": True}, stage)
+            mark(item, earlier[item.service] | {PENDING: True, ADMISSION: admission}, stage)
         stopped: list[Listener] = []
         try:
             for item in running:
-                if states[item.service] in ACTIVE:
-                    drain(item, sleep, clock)
-                    # Only a listener this attempt stopped is started again on a failure:
-                    # one that was already stopped may still need its files repaired.
-                    stopped.append(item)
+                drain(item, sleep, clock)
+                stopped.append(item)
+        except DrainTimeout:
+            # Nothing changed, so the earlier records come back, except for a listener that
+            # does not start again.
+            failed = start(stopped)
+            for item in group:
+                if item.service not in failed:
+                    mark(item, earlier[item.service], stage)
+            raise
         except BaseException:
             for item in stopped:
                 with suppress(subprocess.CalledProcessError):
                     command("systemctl", "start", item.service, sudo=True)
             raise
-        for item in group:
-            publish_files(item, stage)
+        installed = {item.service: publish_files(item, stage, admission) for item in group}
         if admission:
             install_job_slots.refresh_admission(stage, install_job_slots.installed_runners())
-    for item in group:
-        verify_sandbox(item.spec, item.data)
-        if item.exporter is not None:
-            install_metrics.install(item.spec, item.exporter, apply=True)
-    for item in running:
-        command("systemctl", "start", item.service, sudo=True)
-        command("systemctl", "is-active", item.service, sudo=True)
-    # Only now is the upgrade finished: the next deploy finds these listeners current.
-    command(
-        "rm",
-        "-f",
-        "--",
-        *(str(item.data / UNFINISHED) for item in group),
-        *((str(ADMISSION_UNFINISHED),) if admission else ()),
-        sudo=True,
+        for item in group:
+            verify_sandbox(item.spec, item.data)
+            if item.exporter is not None:
+                install_metrics.install(item.spec, item.exporter, apply=True)
+        starting = [item for item in group if enabled(item.service)]
+        for item in running:
+            if item not in starting:
+                print(f"{item.service} was running but is disabled, so it stays stopped.")
+        failed = start(starting)
+        for item in group:
+            if item.service not in failed:
+                mark(item, installed[item.service], stage)
+    if failed:
+        raise InstallError(
+            f"Did not start: {', '.join(failed)}. Inspect the journal, run `systemctl "
+            f"reset-failed {' '.join(failed)}`, then retry."
+        )
+
+
+@dataclass(frozen=True)
+class Upgrade:
+    listeners: list[Listener]
+    pending: dict[str, list[str]]
+    admission: bool
+
+
+def preflight(settings: list[dict[str, str]]) -> Upgrade:
+    """Work out what to upgrade, and refuse what cannot be, without changing anything."""
+    listeners = [listener(values) for values in settings]
+    services = [item.service for item in listeners]
+    if len(set(services)) != len(services):
+        raise InstallError("Two runner settings files name the same listener.")
+    leftovers = [OLD_ADMISSION_RECORD, *(item.data / OLD_RECORD for item in listeners)]
+    for path in leftovers:
+        if installed_text(path):
+            raise InstallError(
+                f"An earlier release left an unfinished upgrade in {path}. Check that the "
+                "listeners are started, remove the file, then retry."
+            )
+    pending = {item.service: changes(item) for item in listeners}
+    admission = install_job_slots.pending() or any(
+        record(item.data).get(ADMISSION) for item in listeners
     )
+    if admission:
+        others = [
+            spec.unit
+            for spec in install_job_slots.installed_runners().values()
+            if f"{spec.unit}.service" not in services
+        ]
+        if others:
+            raise InstallError(
+                "New host job admission code upgrades every listener, and these have no deploy "
+                f"settings: {', '.join(others)}. Add their settings."
+            )
+    refuse([item for item in listeners if admission or pending[item.service]])
+    return Upgrade(listeners, pending, admission)
 
 
 def apply(
@@ -493,28 +611,14 @@ def apply(
     """Upgrade each listener whose files differ from this release, one at a time. New host
     admission code needs every listener stopped at once, so then all of them upgrade together.
     """
-    listeners = [listener(values) for values in settings]
-    services = [item.service for item in listeners]
-    if len(set(services)) != len(services):
-        raise InstallError("Two runner settings files name the same listener.")
-    pending = {item.service: changes(item) for item in listeners}
-    for item in listeners:
-        print(f"Runner listener {item.service}: {', '.join(pending[item.service]) or 'current'}.")
-    if install_job_slots.pending() or installed_text(ADMISSION_UNFINISHED):
+    found = preflight(settings)
+    for item in found.listeners:
+        differences = ", ".join(found.pending[item.service]) or "current"
+        print(f"Runner listener {item.service}: {differences}.")
+    if found.admission:
         print("Host job admission: refresh.")
-        # Admission refuses any listener that is not inactive, a failed one included.
-        others = [
-            spec.unit
-            for spec in install_job_slots.installed_runners().values()
-            if spec.unit not in services and state(spec.unit) != "inactive"
-        ]
-        if others:
-            raise InstallError(
-                "New host job admission code needs every listener stopped, and these have no "
-                f"deploy settings: {', '.join(others)}. Add their settings or stop them."
-            )
-        upgrade(listeners, admission=True, sleep=sleep, clock=clock)
-        return
-    for item in listeners:
-        if pending[item.service]:
-            upgrade([item], admission=False, sleep=sleep, clock=clock)
+        upgrade(found.listeners, admission=True, sleep=sleep, clock=clock)
+    else:
+        for item in found.listeners:
+            if found.pending[item.service]:
+                upgrade([item], admission=False, sleep=sleep, clock=clock)

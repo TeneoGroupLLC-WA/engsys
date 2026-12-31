@@ -41,6 +41,10 @@ from .install_common import InstallError, require_ubuntu
 def apply(folder: Path, source: Path) -> None:
     """Apply each enabled component, then the deploy service. `source` is the install folder."""
     deploy_values = read_env(folder / "deploy.env")
+    runners = [name for name in deploy.components(folder) if deploy.RUNNERS.fullmatch(name)]
+    if runners:
+        # Refuse a listener upgrade that cannot run before any component changes.
+        upgrade_runner.preflight([read_env(folder / name) for name in runners])
     governor = folder / "pressure.env"
     if governor.exists():
         values = read_env(governor)
@@ -75,7 +79,6 @@ def apply(folder: Path, source: Path) -> None:
         install_monitor.install(
             values, Path(values.get("ENGSYS_METRICS_TEXTFILE_DIR", "")), apply=True
         )
-    runners = [name for name in deploy.components(folder) if deploy.RUNNERS.fullmatch(name)]
     if runners:
         print("Runner listeners: check.")
         upgrade_runner.apply([read_env(folder / name) for name in runners])

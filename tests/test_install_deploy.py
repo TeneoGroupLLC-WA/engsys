@@ -353,10 +353,17 @@ def test_apply_upgrades_the_runner_listeners_before_the_deploy_service(
         "apply",
         lambda settings: components.calls.append(("runners", settings)),
     )
+    monkeypatch.setattr(
+        deploy_apply.upgrade_runner,
+        "preflight",
+        lambda settings: components.calls.append(("preflight", settings)),
+    )
+    (components.folder / "monitor.env").write_text("")
     deploy_apply.apply(components.folder, Path("/releases/x/install"))
-    assert capsys.readouterr().out == "Runner listeners: check.\nDeploy service: apply.\n"
-    assert [call[0] for call in components.calls] == ["runners", "deploy"]
-    assert components.calls[0][1] == [{"FILE": "runner-a.env"}, {"FILE": "runner-b.env"}]
+    assert "Runner listeners: check.\nDeploy service: apply.\n" in capsys.readouterr().out
+    assert [call[0] for call in components.calls] == ["preflight", "monitor", "runners", "deploy"]
+    assert components.calls[0][1] == components.calls[2][1]
+    assert components.calls[2][1] == [{"FILE": "runner-a.env"}, {"FILE": "runner-b.env"}]
 
 
 def test_apply_skips_the_runner_step_without_listener_settings(components, monkeypatch, capsys):
@@ -458,6 +465,7 @@ def test_apply_main_checks_the_release_and_needs_its_settings(monkeypatch, capsy
 
 
 def test_apply_installs_the_monitor_then_upgrades_listeners(components, monkeypatch, capsys):
+    monkeypatch.setattr(deploy_apply.upgrade_runner, "preflight", lambda settings: None)
     for name in ("monitor.env", "runner-a.env"):
         (components.folder / name).write_text("")
     monkeypatch.setattr(
