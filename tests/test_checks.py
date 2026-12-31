@@ -508,6 +508,21 @@ def test_one_exempted_mutant_and_no_survivor_passes_and_is_named(
     assert out.endswith("PASS\n")
 
 
+def test_exemptions_are_read_from_the_scored_commit_not_the_files_on_disk(
+    tmp_path, mutation_checkout, capsys
+):
+    root, base, source = mutation_checkout
+    exempting(root, source, "    return scaled + 2\n")
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    write_json(path, survivors(plan, 0)[0])
+    # An uncommitted edit removes the exemption on disk. The scored commit still has it.
+    source.write_text("def adjust(value):\n    scaled = value * 2\n    return scaled + 2\n")
+    args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    assert cli.main(args) == 0
+    assert EXEMPTED.search(capsys.readouterr().out)
+
+
 def test_an_exempted_mutant_uses_up_the_one_survivor_allowance(tmp_path, mutation_checkout, capsys):
     root, base, source = mutation_checkout
     exempting(root, source, "    return scaled + 2\n")
