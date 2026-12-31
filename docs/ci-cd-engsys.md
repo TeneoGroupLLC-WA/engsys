@@ -133,6 +133,22 @@ engsys promotes `main` to `prod` and deploys by pull, as the [deployment contrac
 | Actions settings | Fork approval for all external contributors; the data-only lane's Actions policy; no secrets or write tokens for fork workflows |
 | Secrets | One: the promotion App's key, as `PROMOTION_APP_KEY` in the `promotion` environment, limited to `main`. `promotion.yml` reads it, with the variable `PROMOTION_APP_ID`, to get a token that can only write checks. GitHub runs the default branch's copy of a `pull_request_target` or `workflow_run` workflow, even for a pull request into `prod`, and the run's ref is `main`, so the environment must allow `main`. Any workflow that runs on `main` could then use the environment if it named it. Only `promotion.yml` names it, and a change to any workflow needs a code owner's approval before it reaches `main`. A pull request's own workflow runs on its merge ref, which the environment refuses. This is the recorded exception that the [CI/CD guidance](ci-cd.md) requires for a secret in a `pull_request_target` job. The deployment and monitor keys stay on their hosts. |
 
+## Gates that apply only to some repositories
+
+The [pipeline standard](pipeline.md#only-if-the-repository-has-it) has nine gates that apply only when a repository has that kind of code. A maintainer approved this list (#259). If engsys later adds that kind of code, the gate applies from then on.
+
+| Gate | Applies to engsys | Reason |
+| --- | --- | --- |
+| End-to-end tests | Yes | The main tasks cross several parts: install a runner, take a job from GitHub, run it in a VM and report the result. |
+| Supported platforms | Yes | The install guide supports more than one Ubuntu release, and the package supports more than one Python version. |
+| Breaking changes | Yes | Other repositories rely on the `engsys` command, its settings and the threshold file. |
+| Database changes | No | The only database is the job queue under `/run`. It holds only waiting and running jobs, and a reboot of the host empties it, so there is no lasting data to migrate. |
+| Container and deployment scan | Yes, for the VM image and the installed services | engsys has no containers, but it builds a VM image and installs services. |
+| Scan of the running app | No | engsys has no web app or API. Its only service socket is local to the host. |
+| Accessibility | No | engsys has no web pages. |
+| Performance | Yes, after #253 | Users wait for their checks, so the time that a check takes matters. The gate compares with earlier measurements, which #253 adds. |
+| Parts list and signature | Yes | Other people install engsys from its install guide. |
+
 ## Exceptions
 
 None. Every host component, the host runner listeners included, is deployed by pull.
