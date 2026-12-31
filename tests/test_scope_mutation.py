@@ -507,3 +507,19 @@ def test_one_exempted_mutant_is_counted(tmp_path):
     assert exemptions(root, "functions", base, head) == [
         "src/engsys/sample.py x_a: 1 mutants; reason: one"
     ]
+
+
+def test_exemptions_in_a_function_scope_leave_out_unchanged_functions(tmp_path):
+    # n keeps its exemption, and c is wholly exempted; only m changed.
+    keep = b"        z = x or y  # pragma: no mutate - kept\n"
+    n = (
+        b"    def n(self, x, y):\n"
+        b"        q = x or y  # pragma: no mutate - other\n        return q\n"
+    )
+    c = b"\n\ndef c(x, y):\n    return x or y  # pragma: no mutate - all of c\n"
+    before = b"class K:\n    def m(self, x, y):\n" + keep + b"        return z + 1\n\n" + n + c
+    after = b"class K:\n    def m(self, x, y):\n" + keep + b"        return z + 2\n\n" + n + c
+    root, base, head = exempting_history(tmp_path, before, after)
+    found = exemptions(root, "functions", base, head)
+    assert len(found) == 1 and found[0].endswith("m: 2 mutants; reason: kept")
+    assert len(exemptions(root, "files", base, head)) == 3
