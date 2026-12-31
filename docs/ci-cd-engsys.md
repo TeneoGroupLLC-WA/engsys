@@ -142,11 +142,11 @@ The [pipeline standard](pipeline.md#only-if-the-repository-has-it) has nine gate
 | End-to-end tests | Yes | The main tasks cross several parts: install a runner, take a job from GitHub, run it in a VM and report the result. |
 | Supported platforms | Yes | The install guide supports more than one Ubuntu release, and the package supports more than one Python version. |
 | Breaking changes | Yes | Other repositories rely on the `engsys` command, its settings and the threshold file. |
-| Database changes | No | engsys has no database. Its only store is the job queue under `/run`, which is empty again after a restart, so there is no data to migrate. |
+| Database changes | No | The only database is the job queue under `/run`. It holds only waiting and running jobs, and a reboot of the host empties it, so there is no lasting data to migrate. |
 | Container and deployment scan | Yes, for the VM image and the installed services | engsys has no containers, but it builds a VM image and installs services. |
 | Scan of the running app | No | engsys has no web app or API. Its only service socket is local to the host. |
 | Accessibility | No | engsys has no web pages. |
-| Performance | Yes | Users wait for their checks, so the time that a check takes matters. |
+| Performance | Yes, after #253 | Users wait for their checks, so the time that a check takes matters. The gate compares with earlier measurements, which #253 adds. |
 | Parts list and signature | Yes | Other people install engsys from its install guide. |
 
 ## Exceptions
