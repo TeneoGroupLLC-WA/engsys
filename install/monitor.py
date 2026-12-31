@@ -44,7 +44,7 @@ SCRAPE_TIMEOUT = 10
 SCRAPE_BYTES = 16 << 20
 OPENSSL = "/usr/bin/openssl"
 PAGE = 100
-MAX_PAGES = 10
+MAX_PAGES = 100
 # Restarted runs are remembered, so a rerun that waits again is not cancelled again.
 REMEMBER = 500
 VARIABLE = "ENGSYS_FALLBACK"
@@ -397,32 +397,22 @@ class GitHub:
         return self.send(method, path, self.token(owner), body)
 
     def pages(self, path: str, key: str) -> list[Any]:
-        items: list[Any] = []
-        for page in range(1, MAX_PAGES + 1):
-            joiner = "&" if "?" in path else "?"
-            batch = self.call("GET", f"{path}{joiner}per_page={PAGE}&page={page}")[key]
-            items.extend(batch)
-            if len(batch) < PAGE:
-                break
-        return items
+        return every_page(lambda page: self.call("GET", page)[key], path)
 
     def owners(self) -> list[str]:
         """The accounts the App is installed on."""
-        found = self.send("GET", f"/app/installations?per_page={PAGE}", self.jwt())
+        app = self.jwt()
+        found = every_page(lambda page: self.send("GET", page, app), "/app/installations")
         return [str(item["account"]["login"]) for item in found]
 
     def installed(self, owner: str) -> list[str]:
         """Every repository of OWNER the App can reach: public, private or internal."""
         token = self.token(owner)
-        names = []
-        for page in range(1, MAX_PAGES + 1):
-            batch = self.send(
-                "GET", f"/installation/repositories?per_page={PAGE}&page={page}", token
-            )["repositories"]
-            names += [str(item["full_name"]) for item in batch]
-            if len(batch) < PAGE:
-                break
-        return names
+        found = every_page(
+            lambda page: self.send("GET", page, token)["repositories"],
+            "/installation/repositories",
+        )
+        return [str(item["full_name"]) for item in found]
 
     def variable(self, repository: str, name: str = VARIABLE) -> str | None:
         try:
@@ -432,6 +422,22 @@ class GitHub:
                 return None
             raise
         return str(found["value"])
+
+
+def every_page(fetch: Callable[[str], list[Any]], path: str) -> list[Any]:
+    """Every item of the list at PATH.
+
+    A list that is still going after MAX_PAGES pages raises ApiError, so no caller takes
+    part of a list for the whole of it.
+    """
+    joiner = "&" if "?" in path else "?"
+    items: list[Any] = []
+    for page in range(1, MAX_PAGES + 1):
+        batch = fetch(f"{path}{joiner}per_page={PAGE}&page={page}")
+        items.extend(batch)
+        if len(batch) < PAGE:
+            return items
+    raise ApiError(f"GitHub's list at {path} is longer than {MAX_PAGES * PAGE} entries.")
 
 
 def log(message: str) -> None:
