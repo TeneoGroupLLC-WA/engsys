@@ -644,25 +644,73 @@ def test_threshold_git_environment_drops_inherited_settings(monkeypatch):
     assert thresholds.git_environment()["PATH"] == "/usr/bin:/bin"
 
 
+NEEDS = "--protected, --git-dir and --merge-base are required"
+GATES_PATH = "ci/gates.toml"
+HELP = """\
+usage: thresholds [-h] [--protected PROTECTED] [--merge-base SHA] [--trusted TRUSTED]
+                  [--subject SUBJECT] [--base BASE] [--extract-base SHA] [--git-dir GIT_DIR]
+                  [--output OUTPUT]
+
+options:
+  -h, --help            show this help message and exit
+  --protected PROTECTED
+                        default branch protected.toml
+  --merge-base SHA      the pull request's merge base
+  --trusted TRUSTED     default branch gates.toml
+  --subject SUBJECT     pull request gates.toml
+  --base BASE           merge base gates.toml, absent if it had none
+  --extract-base SHA    write the merge base's copy
+  --git-dir GIT_DIR     the fetched pull request's Git directory
+  --output OUTPUT       where --extract-base writes the copy
+"""
+
+
 @pytest.mark.parametrize(
     ("args", "message"),
     [
         (["--extract-base", "a" * 40], "--extract-base needs --git-dir and --output"),
-        (["--extract-base", "a" * 40, "--git-dir", "g"], "--extract-base needs --git-dir"),
+        (
+            ["--extract-base", "a" * 40, "--git-dir", "g"],
+            "--extract-base needs --git-dir and --output",
+        ),
         (["--trusted", "t"], "--trusted and --subject are required"),
         ([], "--trusted and --subject are required"),
-        (["--trusted", "t", "--subject", "s"], "--protected, --git-dir and --merge-base"),
-        (
-            ["--trusted", "t", "--subject", "s", "--protected", "p", "--git-dir", "g"],
-            "--merge-base",
-        ),
+        (["--trusted", "t", "--subject", "s"], NEEDS),
+        (["--trusted", "t", "--subject", "s", "--protected", "p", "--git-dir", "g"], NEEDS),
+        (["--trusted", "t", "--subject", "s", "--git-dir", "g", "--merge-base", "b"], NEEDS),
     ],
 )
 def test_threshold_main_needs_its_arguments(args, message, capsys):
     with pytest.raises(SystemExit) as caught:
         thresholds.main(args, {})
     assert caught.value.code == 2
-    assert message in capsys.readouterr().err
+    assert capsys.readouterr().err.endswith(f"thresholds: error: {message}\n")
+
+
+def test_threshold_main_describes_its_arguments(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "100")
+    with pytest.raises(SystemExit):
+        thresholds.main(["--help"])
+    assert capsys.readouterr().out == HELP
+
+
+def test_extract_base_says_whether_the_base_had_gates(tmp_path, capsys):
+    for files, word in (({"README.md": b"x"}, "none"), ({GATES_PATH: b"[thresholds]\n"}, "found")):
+        git_dir, commit = git_repo(tmp_path / word, files)
+        output = tmp_path / word / "out.toml"
+        argv = ["--extract-base", commit, "--git-dir", str(git_dir), "--output", str(output)]
+        assert thresholds.main(argv, {}) == 0
+        assert capsys.readouterr().out == f"Merge base ci/gates.toml: {word}.\n"
+        assert output.exists() == (word == "found")
+
+
+def test_the_check_reads_the_head_from_the_environment(tmp_path):
+    trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\n")
+    extra, env = unchanged(tmp_path)
+    argv = [*extra, "--trusted", str(trusted), "--subject", str(trusted)]
+    assert thresholds.main(argv, env) == 0
+    # Without a head, the protected paths cannot be compared.
+    assert thresholds.main(argv, {}) == 1
 
 
 def test_lowered_counts_only_what_the_pull_request_changed():
@@ -866,6 +914,8 @@ def test_github_fetch_sends_the_token(monkeypatch):
     def urlopen(request, timeout):
         seen["url"] = request.full_url
         seen["auth"] = request.get_header("Authorization")
+        seen["accept"] = request.get_header("Accept")
+        seen["version"] = request.get_header("X-github-api-version")
         seen["timeout"] = timeout
         return Response()
 
@@ -874,8 +924,61 @@ def test_github_fetch_sends_the_token(monkeypatch):
     assert seen == {
         "url": "https://api.github.com/repos/o/r/pulls/1/reviews?page=1",
         "auth": "Bearer secret",
+        "accept": "application/vnd.github+json",
+        "version": "2022-11-28",
         "timeout": 30,
     }
+
+
+def test_the_check_names_each_change_and_reads_every_pull_request_detail(
+    tmp_path, monkeypatch, capsys
+):
+    trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\nmutation = 85\n")
+    lower = gates_file(tmp_path / "l.toml", "[thresholds]\ncoverage = 80\nmutation = 80\n")
+    environ = {
+        "GITHUB_REPOSITORY": "example-org/example",
+        "ENGSYS_HEAD_SHA": HEAD,
+        "ENGSYS_PULL_NUMBER": "7",
+        "ENGSYS_THRESHOLD_APPROVERS": "alice",
+        "GITHUB_TOKEN": "secret",
+    }
+    fetch, calls = pages([review("alice", "APPROVED")])
+    tokens = []
+    monkeypatch.setattr(thresholds, "github", lambda token: tokens.append(token) or fetch)
+    found = ["a/conftest.py", "uv.lock"]
+    assert thresholds.check(trusted, lower, environ, protected=found) == 0
+    assert capsys.readouterr().out == (
+        "Thresholds lowered or removed: coverage, mutation.\n"
+        "Protected changes: a/conftest.py, uv.lock.\n"
+        "A maintainer approved the current head: PASS.\n"
+    )
+    assert tokens == ["secret"]
+    assert calls == [("/repos/example-org/example/pulls/7/reviews", "per_page=100&page=1")]
+    for name, message in (
+        ("GITHUB_REPOSITORY", "Missing or invalid pull request details."),
+        ("ENGSYS_HEAD_SHA", "Missing or invalid pull request details."),
+        ("ENGSYS_PULL_NUMBER", "Missing or invalid pull request details."),
+        ("ENGSYS_THRESHOLD_APPROVERS", "ENGSYS_THRESHOLD_APPROVERS must list maintainer logins."),
+        ("GITHUB_TOKEN", "GITHUB_TOKEN is required to read the reviews."),
+    ):
+        missing = {key: value for key, value in environ.items() if key != name}
+        with pytest.raises(thresholds.ThresholdError) as caught:
+            thresholds.check(trusted, lower, missing, protected=found)
+        assert str(caught.value) == message
+
+
+def test_approved_reads_every_review_and_reports_a_bad_list_exactly():
+    # A bot's review comes first on the page, and a person's approval after it still counts.
+    fetch, _ = pages([review("helper", "APPROVED", kind="Bot"), review("alice", "APPROVED")])
+    assert thresholds.approved(fetch, "example-org/example", 7, HEAD, {"alice"})
+    for batch, message in (
+        ({}, "GitHub returned an unexpected review list."),
+        ([{"user": "alice"}], "GitHub returned an unexpected review."),
+    ):
+        fetch, _ = pages(batch)
+        with pytest.raises(thresholds.ThresholdError) as caught:
+            thresholds.approved(fetch, "example-org/example", 7, HEAD, {"alice"})
+        assert str(caught.value) == message
 
 
 # data_lane
