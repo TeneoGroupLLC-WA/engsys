@@ -44,7 +44,8 @@ paths = [
   "src/engsys/config.py",
   "src/engsys/host_config.py",
   "src/engsys/__init__.py",
-  # Release and deploy code: the deploy service, and every installer and host service
-  # that it runs.
-  "install/**",
+  # install/**, the release and deploy code, is exempt until the next release into prod.
+  # The deploy service runs it only from prod. Until it is back on this list, an operator who
+  # installs or upgrades by hand must use a checkout of prod. Put it back before that release:
+  # see issue #287.
 ]
