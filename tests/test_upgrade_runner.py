@@ -443,19 +443,29 @@ def actions(calls):
 
 
 def test_drain_resumes_an_idle_listener_then_kills_it(monkeypatch, systemctl, root):
-    monkeypatch.setattr(upgrade, "busy", lambda service: idle(service, False))
-    asked = []
+    # One list for the waits, the checks and the commands, so their order is pinned.
+    events = systemctl
+    monkeypatch.setattr(
+        upgrade, "busy", lambda service: events.append("host") or idle(service, False)
+    )
     clock = Clock()
-    upgrade.drain(item(), clock.sleep, clock, lambda found: asked.append(found.service) or False)
-    assert systemctl == [
+
+    def sleep(seconds):
+        events.append(("wait", seconds))
+        clock.sleep(seconds)
+
+    upgrade.drain(item(), sleep, clock, lambda found: events.append(("github", found.service)))
+    assert events == [
+        "host",
         (("systemctl", "freeze", SERVICE), {"sudo": True}),
+        ("wait", int(upgrade.QUIET_SEC)),
+        "host",
+        ("github", SERVICE),
         (("systemctl", "thaw", SERVICE), {"sudo": True}),
         (("systemctl", "kill", "--signal=SIGKILL", SERVICE), {"sudo": True}),
         (("systemctl", "stop", SERVICE), {"sudo": True}),
         (("systemctl", "reset-failed", SERVICE), {"sudo": True}),
     ]
-    assert asked == [SERVICE]
-    assert clock.now == 100.0 + int(upgrade.QUIET_SEC)
 
 
 def test_drain_waits_while_github_or_the_host_shows_a_job(monkeypatch, systemctl, root, capsys):
