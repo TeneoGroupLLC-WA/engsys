@@ -597,6 +597,32 @@ def test_ranged_lines_cover_each_range_and_an_open_one_to_the_end():
     assert ranged_lines([b"a", b"b"]) == set()
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"x = 1  # pragma: no mutate start",  # inline: a line exemption to the engine
+        b"X  # pragma: no mutate start",  # inline after code that starts with X
+        b"# a note on no mutate start",  # not a pragma
+        b"# pragma: no mutate - keep start",  # start is not the first word
+        b"# pragma: no mutate Start",  # the engine's words are lowercase
+        b"# pragma: no mutate Xstart",  # only colons and spaces come before the word
+    ],
+)
+def test_ranged_lines_read_only_the_engine_s_range_markers(line):
+    end = b"    # pragma: no mutate end"
+    assert ranged_lines([b"a", line, b"b", end, b"c"]) == set()
+    start = b"  # pragma: no mutate: start, why not no mutate end"
+    assert ranged_lines([b"a", start, b"b", end]) == {2, 3, 4}
+    # The engine reads text: a nonbreaking space is a space, and a byte order mark is skipped.
+    spaced = "# pragma: no mutate\u00a0start".encode()
+    assert ranged_lines([b"a", spaced, b"b", end]) == {2, 3, 4}
+    assert ranged_lines(["\ufeff# pragma: no mutate start".encode(), b"b", end]) == {1, 2, 3}
+    assert ranged_lines([b"# pragma: no mutate start \xff", b"b", end]) == {1, 2, 3}
+    # A bare or reasoned exemption inside a range neither opens nor closes one.
+    bare = [b"# pragma: no mutate", b"# pragma: no mutate - why"]
+    assert ranged_lines([start, *bare, b"b", end, *bare]) == {1, 2, 3, 4, 5}
+
+
 def test_exemption_marks_give_each_function_its_comments_and_range_lines():
     source = (
         b"# pragma: no mutate start\n"
