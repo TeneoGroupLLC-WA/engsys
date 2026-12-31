@@ -22,6 +22,7 @@ from engsys import gates
 from engsys.evidence import EvidenceError
 
 ENV = fetch_subject.git_environment(os.environ)
+PR7 = "refs/pull/7/head"
 IDENTITY = ("-c", "user.name=CI Fixture", "-c", "user.email=ci@example.invalid")
 
 
@@ -99,7 +100,7 @@ def test_git_environment_drops_inherited_settings():
 def test_fetch_and_materialize_writes_regular_files_only(tmp_path, origin):
     root, base, head = origin
     git_dir = tmp_path / "subject.git"
-    merge_base = fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+    merge_base = fetch_subject.fetch(git_dir, str(root), PR7, head, "main", ENV)
     assert merge_base == base
     destination = tmp_path / "subject"
     assert fetch_subject.materialize(git_dir, head, destination, ENV) == 3
@@ -108,7 +109,7 @@ def test_fetch_and_materialize_writes_regular_files_only(tmp_path, origin):
     with pytest.raises(fetch_subject.FetchError, match="must not exist"):
         fetch_subject.materialize(git_dir, head, destination, ENV)
     with pytest.raises(fetch_subject.FetchError, match="must not exist"):
-        fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+        fetch_subject.fetch(git_dir, str(root), PR7, head, "main", ENV)
     with pytest.raises(fetch_subject.FetchError, match="exceed 5 bytes"):
         fetch_subject.materialize(git_dir, head, tmp_path / "small", ENV, limit=5)
     # The size check comes from the listing, before any file is written.
@@ -122,7 +123,7 @@ def test_fetch_and_materialize_writes_regular_files_only(tmp_path, origin):
 def test_materialize_removes_partial_output(tmp_path, origin, monkeypatch):
     root, _, head = origin
     git_dir = tmp_path / "subject.git"
-    fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+    fetch_subject.fetch(git_dir, str(root), PR7, head, "main", ENV)
 
     def fail(_root):
         raise fetch_subject.FetchError("late failure")
@@ -137,18 +138,18 @@ def test_fetch_reports_a_failed_init(tmp_path, origin):
     root, _, head = origin
     (tmp_path / "file").write_text("x")
     with pytest.raises(fetch_subject.FetchError, match="git init failed"):
-        fetch_subject.fetch(tmp_path / "file" / "a.git", str(root), 7, head, "main", ENV)
+        fetch_subject.fetch(tmp_path / "file" / "a.git", str(root), PR7, head, "main", ENV)
 
 
 def test_fetch_refuses_a_moved_head_and_bad_input(tmp_path, origin):
     root, base, head = origin
     with pytest.raises(fetch_subject.FetchError, match="moved"):
-        fetch_subject.fetch(tmp_path / "a.git", str(root), 7, base, "main", ENV)
-    for pull, sha, branch in ((0, head, "main"), (7, "abc", "main"), (7, head, "main branch")):
+        fetch_subject.fetch(tmp_path / "a.git", str(root), PR7, base, "main", ENV)
+    for sha, branch in (("abc", "main"), (head, "main branch")):
         with pytest.raises(fetch_subject.FetchError, match="Invalid"):
-            fetch_subject.fetch(tmp_path / "b.git", str(root), pull, sha, branch, ENV)
+            fetch_subject.fetch(tmp_path / "b.git", str(root), PR7, sha, branch, ENV)
     with pytest.raises(fetch_subject.FetchError, match="git fetch failed"):
-        fetch_subject.fetch(tmp_path / "c.git", str(root), 8, head, "main", ENV)
+        fetch_subject.fetch(tmp_path / "c.git", str(root), "refs/pull/8/head", head, "main", ENV)
 
 
 @pytest.mark.parametrize(
@@ -159,7 +160,7 @@ def test_materialize_refuses_links_and_submodules(tmp_path, origin, mode, messag
     root, _, _ = origin
     head = add_entry(root, mode, "trap")
     git_dir = tmp_path / "subject.git"
-    fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+    fetch_subject.fetch(git_dir, str(root), PR7, head, "main", ENV)
     with pytest.raises(fetch_subject.FetchError, match=message):
         fetch_subject.materialize(git_dir, head, tmp_path / "subject", ENV)
     assert not (tmp_path / "subject").exists()
@@ -182,7 +183,7 @@ def test_safe_path_accepts_ordinary_names():
 def test_entries_refuse_other_kinds_and_too_many_files(tmp_path, origin, monkeypatch):
     root, _, head = origin
     git_dir = tmp_path / "subject.git"
-    fetch_subject.fetch(git_dir, str(root), 7, head, "main", ENV)
+    fetch_subject.fetch(git_dir, str(root), PR7, head, "main", ENV)
     monkeypatch.setattr(fetch_subject, "MAX_FILES", 2)
     with pytest.raises(fetch_subject.FetchError, match="more than 2 files"):
         fetch_subject.entries(git_dir, head, ENV)
@@ -226,7 +227,55 @@ def test_fetch_main_prints_the_merge_base(tmp_path, origin, capsys):
     assert "Fetch failed" in capsys.readouterr().err
     bad = [*arguments[:1], "not a repository", *arguments[2:]]
     assert fetch_subject.main(bad) == 1
-    assert "Give --repository and --pull" in capsys.readouterr().err
+    assert "Give --repository and one of --pull or --queue-ref" in capsys.readouterr().err
+    both = [*arguments, "--queue-ref", QUEUE]
+    assert fetch_subject.main(both) == 1
+    assert "one of --pull or --queue-ref" in capsys.readouterr().err
+    zero = [*arguments[:3], "0", *arguments[4:]]
+    zero[zero.index("--git-dir") + 1] = str(tmp_path / "z.git")
+    assert fetch_subject.main(zero) == 1
+    assert "Invalid pull request number" in capsys.readouterr().err
+
+
+QUEUE = "refs/heads/gh-readonly-queue/main/pr-7-" + "a" * 40
+
+
+def test_fetch_main_reads_a_merge_queue_commit(tmp_path, origin, capsys):
+    root, base, head = origin
+    # A queue commit is its own merge commit, so its SHA differs from the pull request's head.
+    tree = run_git(root, "rev-parse", f"{head}^{{tree}}")
+    queued = run_git(root, "commit-tree", tree, "-p", base, "-p", head, "-m", "queue")
+    run_git(root, "update-ref", QUEUE, queued)
+    arguments = [
+        "--repository",
+        "example-org/example",
+        "--queue-ref",
+        QUEUE,
+        "--head",
+        queued,
+        "--base-branch",
+        "main",
+        "--git-dir",
+        str(tmp_path / "q.git"),
+        "--destination",
+        str(tmp_path / "q"),
+        "--remote",
+        str(root),
+    ]
+    assert fetch_subject.main(arguments) == 0
+    assert capsys.readouterr().out == f"merge-base={base}\n"
+    assert (tmp_path / "q" / "src" / "app.py").is_file()
+    # The pull request's ref does not hold the queue commit, so reading it in its place fails.
+    pull = [*arguments]
+    pull[2:4] = ["--pull", "7"]
+    pull[pull.index("--git-dir") + 1] = str(tmp_path / "p.git")
+    assert fetch_subject.main(pull) == 1
+    assert "The head moved" in capsys.readouterr().err
+    for ref in ("refs/heads/main", "refs/heads/gh-readonly-queue/../main", "refs/pull/7/head"):
+        bad = [*arguments]
+        bad[3] = ref
+        assert fetch_subject.main(bad) == 1
+        assert "Invalid merge queue branch" in capsys.readouterr().err
 
 
 def test_fetch_main_local_mode(tmp_path, origin, capsys):

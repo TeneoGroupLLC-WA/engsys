@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import replace
 
 import pytest
@@ -194,10 +195,18 @@ def test_event_scope_follows_the_contract(tmp_path, repo):
     assert event_scope(root, push | {"ENGSYS_PUSH_BEFORE": "0" * 40}) == ("full", None)
     assert event_scope(root, push | {"ENGSYS_PUSH_BEFORE": base}) == ("files", base)
     for before in ("", "abc", base.upper()):
-        with pytest.raises(EvidenceError, match="previous commit"):
+        with pytest.raises(
+            EvidenceError, match=r"^A push run needs the event's previous commit\.$"
+        ):
             event_scope(root, push | {"ENGSYS_PUSH_BEFORE": before})
-    with pytest.raises(EvidenceError, match="two-parent merge"):
+    with pytest.raises(
+        EvidenceError, match=r"^A pull request run must check out its two-parent merge commit\.$"
+    ):
         event_scope(root, {"GITHUB_EVENT_NAME": "pull_request"})
+    with pytest.raises(
+        EvidenceError, match=r"^A merge queue run must check out its two-parent queue commit\.$"
+    ):
+        event_scope(root, {"GITHUB_EVENT_NAME": "merge_group"})
     git(root, "checkout", "-q", "-b", "topic", base)
     (root / SOURCE / "other.py").write_bytes(FIRST)
     commit(root)
@@ -215,23 +224,31 @@ def test_event_scope_follows_the_contract(tmp_path, repo):
         head,
     )
     first_parent = git(root, "rev-parse", "HEAD^1").decode().strip()
+    # A queue commit is scored like a pull request's merge: its first parent is the base.
+    assert event_scope(root, {"GITHUB_EVENT_NAME": "merge_group"}) == ("functions", first_parent)
     pull = {"GITHUB_EVENT_NAME": "pull_request", "ENGSYS_PR_HEAD_SHA": head}
     # The event's base may be the first parent or, after a base update, one of its ancestors.
     for event_base in (first_parent, base):
         found = event_scope(root, pull | {"ENGSYS_PR_BASE_SHA": event_base})
         assert found == ("functions", first_parent)
+    source = "The merge commit's source is not the pull request's head."
+    contain = "The merge commit's base does not contain the event's base."
+    commits = "A pull request run needs the event's head and base commits."
     for env, message in (
-        (pull | {"ENGSYS_PR_BASE_SHA": base, "ENGSYS_PR_HEAD_SHA": base}, "source is not"),
-        (pull | {"ENGSYS_PR_BASE_SHA": head}, "does not contain"),
-        (pull, "head and base commits"),
-        (pull | {"ENGSYS_PR_BASE_SHA": "abc"}, "head and base commits"),
-        ({"GITHUB_EVENT_NAME": "pull_request", "ENGSYS_PR_BASE_SHA": base}, "head and base"),
+        (pull | {"ENGSYS_PR_BASE_SHA": base, "ENGSYS_PR_HEAD_SHA": base}, source),
+        (pull | {"ENGSYS_PR_BASE_SHA": head}, contain),
+        (pull, commits),
+        (pull | {"ENGSYS_PR_BASE_SHA": "abc"}, commits),
+        ({"GITHUB_EVENT_NAME": "pull_request", "ENGSYS_PR_BASE_SHA": base}, commits),
     ):
-        with pytest.raises(EvidenceError, match=message):
+        with pytest.raises(EvidenceError, match=f"^{re.escape(message)}$"):
             event_scope(root, env)
-    for event in ("", "pull_request_target", "release"):
-        with pytest.raises(EvidenceError, match="No mutation scope"):
+    for event, name in (("", "unknown"), ("pull_request_target", "pull_request_target")):
+        message = f"No mutation scope is defined for the {name} event."
+        with pytest.raises(EvidenceError, match=f"^{re.escape(message)}$"):
             event_scope(root, {"GITHUB_EVENT_NAME": event})
+    with pytest.raises(EvidenceError, match="^No mutation scope is defined for the unknown event"):
+        event_scope(root, {})
 
 
 def test_cli_plans_runs_and_merges(tmp_path, repo, monkeypatch, capsys):
