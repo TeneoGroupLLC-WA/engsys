@@ -494,7 +494,8 @@ def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
     from mutmut.utils.format_utils import make_mutant_key
 
     found = []
-    for path, functions in sorted(changed_sources(root, base, revision, scope).items()):
+    # A function whose exemption comments changed is in the scope, so the scope needs no filter.
+    for path in sorted(changed_sources(root, base, revision, scope)):
         name = path.as_posix()
         source = git(root, "show", f"{revision}:{name}").decode("utf-8")
         removed, kept, plain = exempted(name, source)
@@ -513,10 +514,6 @@ def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
             key = make_mutant_key(function, owner or None)
             if marks[(owner, function)] == earlier.get((owner, function)):
                 removed[key] = max(removed[key] - before[key], 0)
-        if isinstance(functions, set):
-            wanted = {make_mutant_key(function, owner or None) for owner, function in functions}
-            if wanted <= set(kept):  # Otherwise the planner takes the whole file.
-                removed = Counter({key: removed[key] for key in wanted})
         comments = reasons(source)
         for key in sorted(removed):
             if removed[key] > 0:

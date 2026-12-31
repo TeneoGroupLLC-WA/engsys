@@ -19,7 +19,7 @@ from engsys.mutation import (
     run,
     strip_exemptions,
 )
-from engsys.scope import changed_functions, changed_sources
+from engsys.scope import changed_functions, changed_sources, exemption_marks, ranged_lines
 from engsys.workspace import git, snapshot_commit
 
 SOURCE = Path("src/engsys")
@@ -552,4 +552,64 @@ def test_a_base_that_the_engine_cannot_read_counts_as_having_no_exemptions(tmp_p
     root, base, head = exempting_history(tmp_path, before, after)
     assert exemptions(root, "functions", base, head) == [
         "src/engsys/sample.py x_a: 1 mutants; reason: one"
+    ]
+
+
+def test_ranged_lines_cover_each_range_and_an_open_one_to_the_end():
+    lines = [b"a", b"# pragma: no mutate start", b"b", b"# pragma: no mutate end", b"c"]
+    assert ranged_lines(lines) == {2, 3, 4}
+    assert ranged_lines([b"a", b"# pragma: no mutate end", b"# pragma: no mutate start", b"b"]) == {
+        3,
+        4,
+    }
+    assert ranged_lines([b"a", b"b"]) == set()
+
+
+def test_exemption_marks_give_each_function_its_comments_and_range_lines():
+    source = (
+        b"# pragma: no mutate start\n"
+        b"def f(x):\n    return x\n"
+        b"# pragma: no mutate end\n"
+        b"class K:\n    size = 1\n\n"
+        b"    def m(self):\n        return 2  # pragma: no mutate - kept\n"
+    )
+    assert exemption_marks(source) == {
+        ("", "f"): "[][0, 1]",
+        ("K", "m"): "[(1, b'return 2  # pragma: no mutate - kept')][]",
+    }
+
+
+def test_two_functions_of_one_name_are_ambiguous():
+    with pytest.raises(EvidenceError) as caught:
+        exemption_marks(b"def f():\n    pass\n\n\ndef f():\n    pass\n")
+    assert str(caught.value) == "Ambiguous function identity."
+
+
+def test_a_change_to_a_class_attribute_is_code_outside_its_functions():
+    before = b"class K:\n    size = 1\n\n    def m(self):\n        return 2\n"
+    assert changed_functions(before, before.replace(b"size = 1", b"size = 3")) == (
+        "code outside its functions changed"
+    )
+
+
+def test_a_method_keeps_the_exemption_that_it_had(tmp_path):
+    keep = b"        z = x or y  # pragma: no mutate - kept\n"
+    before = b"class K:\n    def m(self, x, y):\n" + keep + b"        return z + 1\n"
+    after = b"class K:\n    def m(self, x, y):\n" + keep + b"        return z + 2\n"
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head) == []
+
+
+def test_a_new_file_counts_every_exemption_that_it_has(tmp_path):
+    root = tmp_path / "repository"
+    (root / SOURCE).mkdir(parents=True)
+    initialize_mutation_checkout(root)
+    (root / SOURCE / "kept.py").write_bytes(b"def k():\n    return 1\n")
+    base = commit(root)
+    (root / SOURCE / "fresh.py").write_bytes(
+        b"def a(x):\n    z = x  # pragma: no mutate - new\n    return z\n"
+    )
+    head = commit(root)
+    assert exemptions(root, "functions", base, head) == [
+        "src/engsys/fresh.py x_a: 1 mutants; reason: new"
     ]
