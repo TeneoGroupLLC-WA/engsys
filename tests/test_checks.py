@@ -504,6 +504,7 @@ def test_one_exempted_mutant_and_no_survivor_passes_and_is_named(
     assert cli.main(args) == 0
     out = capsys.readouterr().out
     assert EXEMPTED.search(out)
+    assert "x_adjust: 3 mutants; " in out  # the fixture's exemption covers three mutants
     assert "survived:" not in out
     assert out.endswith("PASS\n")
 
