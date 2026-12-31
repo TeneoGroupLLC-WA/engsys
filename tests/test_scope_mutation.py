@@ -555,6 +555,24 @@ def test_a_base_that_the_engine_cannot_read_counts_as_having_no_exemptions(tmp_p
     ]
 
 
+def test_a_file_with_overloads_counts_its_exemptions_in_full(tmp_path):
+    # Overload declarations give several functions one name, so the file has no function
+    # identities. Its exemptions count in full, even one that it had, and nothing crashes.
+    overloads = (
+        b"from typing import overload\n\n\n"
+        b"@overload\ndef f(x: int) -> int: ...\n\n\n"
+        b"@overload\ndef f(x: str) -> str: ...\n\n\n"
+        b"def f(x):\n    return x\n\n\n"
+    )
+    kept = b"def c(x, y):\n    q = x or y  # pragma: no mutate - old\n    return q + 1\n"
+    before = overloads + kept + b"\n\ndef a(x):\n    return x + 1\n"
+    after = overloads + kept + b"\n\ndef a(x):\n    return x + 2\n"
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head) == [
+        "src/engsys/sample.py x_c: 2 mutants; reason: old"
+    ]
+
+
 def test_ranged_lines_cover_each_range_and_an_open_one_to_the_end():
     lines = [b"a", b"# pragma: no mutate start", b"b", b"# pragma: no mutate end", b"c"]
     assert ranged_lines(lines) == {2, 3, 4}
