@@ -506,7 +506,12 @@ def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
         # engine cannot read counts as having none.
         had = git(root, "ls-tree", "--name-only", base, "--", name).strip()
         old = git(root, "show", f"{base}:{name}") if had else b""
-        marks = exemption_marks(source.encode("utf-8"))
+        try:
+            marks = exemption_marks(source.encode("utf-8"))
+        except EvidenceError:
+            # Several functions of one name, such as typing.overload declarations, have no
+            # identity to compare with the base, so every exemption in the file counts.
+            marks = {}
         try:
             earlier = exemption_marks(old) if old else {}
             before = exempted(name, old.decode("utf-8"))[0] if old else Counter()
