@@ -1,5 +1,6 @@
 import json
 import random
+import re
 import shutil
 import string
 import subprocess
@@ -437,6 +438,137 @@ def test_only_a_verified_changed_scope_may_be_empty(
     assert changed.shards
     write_json(path, empty | {"identity": asdict(changed.identity), "revision": changed.revision})
     assert cli.main(["mutation-score", *args]) == 2
+
+
+def survivors(plan, count):
+    """A report in which the first ``count`` planned mutants survive and the rest die."""
+    names = sorted(name for shard in plan.shards for name in shard)
+    fragments = [
+        mutation.Fragment(
+            plan.digest(),
+            index,
+            {name: "survived" if name in names[:count] else "killed" for name in shard},
+        )
+        for index, shard in enumerate(plan.shards)
+    ]
+    return mutation.merge(plan, fragments), names
+
+
+def test_a_pull_request_may_leave_one_surviving_mutant(tmp_path, mutation_checkout, capsys):
+    root, base, source = mutation_checkout
+    source.write_text("def adjust(value):\n    return value + 2\n")
+    commit(root)
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    report, names = survivors(plan, 1)
+    assert 1 < len(names) <= 6
+    write_json(path, report)
+    args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    assert cli.main(args) == 0
+    killed = len(names) - 1
+    assert capsys.readouterr().out == (
+        f"Mutation: survived: {names[0]}\n"
+        f"Mutation: {100 * killed / len(names):.2f}% ({killed}/{len(names)}), required 85%, "
+        "but only one mutant survived, which a pull request allows. The reviewer checks it: "
+        f"{names[0]} — PASS\n"
+    )
+    # Two survivors fail on the score alone.
+    write_json(path, survivors(plan, 2)[0])
+    assert cli.main(args) == 1
+    assert "— FAIL" in capsys.readouterr().out
+
+
+EXEMPT = "scaled = value * 3  # pragma: no mutate - only the sum is observable"
+EXEMPTED = re.compile(
+    r"^Mutation: exempted: src/engsys/example.py x_adjust: [1-9]\d* mutants; "
+    r"reason: only the sum is observable$",
+    re.M,
+)
+
+
+def exempting(root, source, body):
+    """Commit a change that adds one exemption, and plan its mutation run."""
+    source.write_text(f"def adjust(value):\n    {EXEMPT}\n{body}")
+    commit(root)
+
+
+def test_one_exempted_mutant_and_no_survivor_passes_and_is_named(
+    tmp_path, mutation_checkout, capsys
+):
+    root, base, source = mutation_checkout
+    exempting(root, source, "    return scaled + 2\n")
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    write_json(path, survivors(plan, 0)[0])
+    args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert EXEMPTED.search(out)
+    assert "survived:" not in out
+    assert out.endswith("PASS\n")
+
+
+def test_an_exempted_mutant_uses_up_the_one_survivor_allowance(tmp_path, mutation_checkout, capsys):
+    root, base, source = mutation_checkout
+    exempting(root, source, "    return scaled + 2\n")
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    report, names = survivors(plan, 1)
+    assert 100 * (len(names) - 1) < 85 * len(names)
+    write_json(path, report)
+    args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    assert cli.main(args) == 1
+    out = capsys.readouterr().out
+    assert f"Mutation: survived: {names[0]}\n" in out
+    assert EXEMPTED.search(out)
+    assert out.endswith("required 85% — FAIL\n")
+
+
+def test_an_exempted_mutant_and_a_survivor_pass_on_the_score_and_both_are_named(
+    tmp_path, mutation_checkout, capsys
+):
+    root, base, source = mutation_checkout
+    body = "".join(f"    scaled = scaled + {n} - {n} * {n}\n" for n in range(2, 7))
+    exempting(root, source, body + "    return scaled\n")
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    report, names = survivors(plan, 1)
+    assert 100 * (len(names) - 1) >= 85 * len(names)
+    write_json(path, report)
+    args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert f"Mutation: survived: {names[0]}\n" in out
+    assert EXEMPTED.search(out)
+    assert out.endswith("required 85% — PASS\n")
+
+
+def test_a_timeout_is_not_a_survivor_that_the_allowance_covers(tmp_path, mutation_checkout, capsys):
+    root, base, source = mutation_checkout
+    source.write_text("def adjust(value):\n    return value + 2\n")
+    commit(root)
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    report, names = survivors(plan, 1)
+    report["findings"] = {names[0]: "timeout"}
+    report["survived"], report["timeout"] = 0, 1
+    write_json(path, report)
+    args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    assert cli.main(args) == 1
+    out = capsys.readouterr().out
+    assert f"Mutation: timeout: {names[0]}\n" in out
+    assert out.endswith("required 85% — FAIL\n")
+
+
+def test_a_release_scores_one_surviving_mutant_like_any_other(tmp_path, mutation_checkout, capsys):
+    root, _, _ = mutation_checkout
+    path = tmp_path / "mutation.json"
+    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1)
+    report, names = survivors(plan, 1)
+    assert 100 * (len(names) - 1) < 85 * len(names)
+    write_json(path, report)
+    assert cli.main(["mutation-score", "--report", str(path)]) == 1
+    assert capsys.readouterr().out.endswith("required 85% — FAIL\n")
 
 
 def test_mutation_score_reports_failure_and_rejects_a_truncated_plan(

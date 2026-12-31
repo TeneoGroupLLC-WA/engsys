@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import shutil
 import subprocess
 import sys
+import tokenize
 import tomllib
 from collections import Counter
 from collections.abc import Callable
@@ -16,6 +18,7 @@ from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from .evidence import (
     MUTATION_STATES,
@@ -27,7 +30,7 @@ from .evidence import (
     object_data,
     read_json,
 )
-from .scope import SOURCE_DIRS, changed_sources
+from .scope import SOURCE_DIRS, changed_sources, exemption_marks
 from .workspace import checkout_identity, git, snapshot, snapshot_commit
 
 Invoke = Callable[[Path, tuple[str, ...]], int]
@@ -122,13 +125,15 @@ def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards:
 
     check_test_sources(workspace)
     check_engine_settings(workspace)
-    selected = None if base is None else changed_sources(root, base, revision, scope)
-    if selected is None:
+    selected: dict[Path, set[tuple[str, str]] | str | None]
+    if base is None:
         selected = {
             path.relative_to(workspace): None
             for directory in SOURCE_DIRS
             for path in (workspace / directory).rglob("*.py")
         }
+    else:
+        selected = dict(changed_sources(root, base, revision, scope))
 
     catalog: dict[str, tuple[str, ...]] = {}
     mutants: list[str] = []
@@ -140,11 +145,20 @@ def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards:
             raise EvidenceError("The mutation engine generated duplicate names.")
         if functions is None:
             mutants.extend(qualified.values())
+        elif isinstance(functions, str):
+            whole = f"Mutation scope: all of {path.as_posix()}, because {functions}."
+            print(whole, file=sys.stderr)
+            mutants.extend(qualified.values())
         else:
             wanted = {make_mutant_key(name, owner or None) for owner, name in functions}
             available = {raw.rpartition("__mutmut_")[0] for raw in qualified}
             if not wanted <= available:
                 # Unsupported or unrecognizable units must not narrow the scope.
+                print(
+                    f"Mutation scope: all of {path.as_posix()}, because the engine names "
+                    "no mutants for a changed function.",
+                    file=sys.stderr,
+                )
                 mutants.extend(qualified.values())
             else:
                 mutants.extend(
@@ -443,3 +457,95 @@ def event_scope(root: Path, environ: dict[str, str]) -> tuple[str, str | None]:
             raise EvidenceError("A push run needs the event's previous commit.")
         return "files", before
     raise EvidenceError(f"No mutation scope is defined for the {event or 'unknown'} event.")
+
+
+def strip_exemptions(source: str) -> str:
+    """Blank every exemption comment, as the engine reads them, keeping each line's length."""
+    lines = source.splitlines(keepends=True)
+    tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+    for token in tokens:
+        if token.type == tokenize.COMMENT and exemption_reason(token.string) is not None:
+            row, start = token.start
+            line = lines[row - 1]
+            lines[row - 1] = (
+                line[:start] + " " * len(token.string) + line[start + len(token.string) :]
+            )
+    return "".join(lines)
+
+
+def exemption_reason(comment: str) -> str | None:
+    """Return the reason that an exemption comment gives, or None if it is not one."""
+    if "# pragma:" not in comment or "no mutate" not in comment:
+        return None  # The engine's own test for an exemption comment.
+    tail = comment.partition("no mutate")[2].strip(" :-")
+    words = tail.split(maxsplit=1)
+    if words and words[0].rstrip(":,") in {"block", "start", "end"}:
+        tail = words[1] if len(words) > 1 else ""
+    return tail.strip(" :-,") or "no reason given"
+
+
+def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
+    """Name each function in a pull request's scope that gains exempted mutants.
+
+    The engine counts the mutants with and without the exemption comments, so the count is
+    the engine's own, whatever form the comment takes. An exemption that the function had
+    at the base does not count.
+    """
+    from mutmut.utils.format_utils import make_mutant_key
+
+    found = []
+    # A function whose exemption comments changed is in the scope, so the scope needs no filter.
+    for path in sorted(changed_sources(root, base, revision, scope)):
+        name = path.as_posix()
+        source = git(root, "show", f"{revision}:{name}").decode("utf-8")
+        removed, kept, plain = exempted(name, source)
+        # A function whose exemption comments did not change keeps the exemptions that it
+        # had. One whose comments changed in any way counts all of them. A base that the
+        # engine cannot read counts as having none.
+        had = git(root, "ls-tree", "--name-only", base, "--", name).strip()
+        old = git(root, "show", f"{base}:{name}") if had else b""
+        marks = exemption_marks(source.encode("utf-8"))
+        try:
+            earlier = exemption_marks(old) if old else {}
+            before = exempted(name, old.decode("utf-8"))[0] if old else Counter()
+        except Exception:  # noqa: BLE001 - any failure on the base counts it as none
+            earlier, before = {}, Counter()
+        for owner, function in marks:
+            key = make_mutant_key(function, owner or None)
+            if marks[(owner, function)] == earlier.get((owner, function)):
+                removed[key] = max(removed[key] - before[key], 0)
+        comments = reasons(source)
+        for key in sorted(removed):
+            if removed[key] > 0:
+                lines = [
+                    plain.source_span_by_mutant_name[mutant].start_line
+                    for mutant in plain.mutant_names
+                    if mutant.rpartition("__mutmut_")[0] == key
+                ]
+                why = [text for line, text in comments if min(lines) <= line <= max(lines)]
+                found.append(
+                    f"{name} {key}: {removed[key]} mutants; reason: "
+                    f"{'; '.join(why) or 'no reason given'}"
+                )
+    return found
+
+
+def exempted(name: str, source: str) -> tuple[Counter[str], Counter[str], Any]:
+    """Return each function's exempted mutants, its mutants, and the engine's plain result."""
+    from mutmut.mutation.file_mutation import mutate_file_contents
+
+    plain = mutate_file_contents(name, strip_exemptions(source))
+    kept = Counter(
+        m.rpartition("__mutmut_")[0] for m in mutate_file_contents(name, source).mutant_names
+    )
+    every = Counter(m.rpartition("__mutmut_")[0] for m in plain.mutant_names)
+    return every - kept, kept, plain
+
+
+def reasons(source: str) -> list[tuple[int, str]]:
+    """Return the line and reason of each exemption comment."""
+    return [
+        (token.start[0], reason)
+        for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type == tokenize.COMMENT and (reason := exemption_reason(token.string)) is not None
+    ]

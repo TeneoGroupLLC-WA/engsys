@@ -29,7 +29,7 @@ The pipeline works the same way for people only, for people with AI agents, and 
 | Release: pull request from the default branch to a deployment branch | A maintainer, always, whatever files it changes | The same |
 | Deployment after that merge | Nobody: each host pulls the deployment branch and installs it | The same |
 
-**Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards. A repository may name a planned break-glass case that its gates cannot pass by design, such as engsys's toolchain updates. That pull request stays minimal and explains the bypass before it merges.
+**Where a person must approve, they are a required reviewer**, through code owner review or a ruleset's required reviewers, so the change cannot merge without them. A ruleset bypass is never the normal path for such a change. Bypass is break glass, for emergencies only: only an administrator holds it, and each use is recorded and explained afterwards. A repository may name a planned break-glass case that its gates cannot pass by design. That pull request stays minimal and explains the bypass before it merges.
 
 **Stale approvals.** On the default branch and every deployment branch, a new push dismisses earlier approvals, and the most recent push must be approved. An approval of one head never carries over to another.
 
@@ -285,7 +285,7 @@ We recommend this test plan, which follows the [pipeline standard](pipeline.md).
 
 | Event | What runs |
 | --- | --- |
-| A pull request into the default branch | Every check. Mutation covers only the functions that the pull request changes, and widens to all of the code only when a change affects how every test runs: a `conftest.py`, the project file, the lockfile, example settings, or the interpreter pin. A deleted source file also widens it, to every remaining source. A change to other test files does not widen it. |
+| A pull request into the default branch | Every check. Mutation covers only the functions that the pull request changes, and never more than the diff. A change to the tests, the test settings or the lockfile adds no mutants, so the reviewer checks it, and the release's full run scores every mutant. The run passes if only one mutant survives and the pull request exempts no mutant. A mutant that the pull request exempts counts toward that one, and a timeout or a crash is not a survivor. The result names every mutant left and every exemption that the pull request adds, with its reason. |
 | A push to the default branch | Every check except mutation. It warns early when a merge broke something, but a release does not depend on it. |
 | A pull request into a deployment branch, which is a release | Every check of both lanes, mutation over all of the code included. The code lane tests the merge commit that the deployment branch would get. |
 | The weekly schedule | Every check, with mutation over all of the code. It finds drift that no single change shows, for example a new advisory or a tool version that the lockfile does not pin. |

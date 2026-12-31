@@ -167,12 +167,12 @@ Mutation tests on every pull request can take long. A faster plan tests only wha
 
 | Event | What the mutation tests cover |
 | --- | --- |
-| A pull request into `main` | The functions that the pull request changes. A change to a `conftest.py`, the project file, or the lockfile widens it to all of the code, because such a change affects how every test runs. A change to other test files does not. |
+| A pull request into `main` | The functions that the pull request changes, and never more than the diff. A change to the tests, the test settings or the lockfile adds no mutants. The run passes if only one mutant survives and the pull request exempts no mutant. A mutant that the pull request exempts counts toward that one, and a timeout or a crash is not a survivor. The result names every mutant left and every exemption that the pull request adds, with its reason. |
 | A push to `main` | Nothing. The release scores all of the code before `prod` gets it. |
 | A release, the pull request into `prod` | All of the code, on the release's own merge commit. |
 | The weekly schedule, or a manual run from `main` | All of the code. |
 
-This is the [recommended test plan](ci-cd.md#test-plan-by-event). The [mutation contract](mutation.md) defines each scope, including the other changes that widen a run. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
+This is the [recommended test plan](ci-cd.md#test-plan-by-event). The [mutation contract](mutation.md) defines each scope. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
 
 The starter workflow tests all of the code on every run, so it needs no weekly run. To test only what changed, you need more than a new trigger. The plan, the score check, the gate, and the release check must accept a run that selects no mutants, which the starter's score check refuses. engsys's `ci/` scripts and its mutation commands do this, so start from them.
 

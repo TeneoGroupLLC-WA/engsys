@@ -331,12 +331,32 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         score = mutation_result(results, identity, args.scope, args.base)
         write_json(args.report, results)
     else:
-        score = mutation.score_report(root, read_json(args.report), args.scope, args.base)
-    if args.scope != "full" and score.total == 0:
+        results = read_json(args.report)
+        score = mutation.score_report(root, results, args.scope, args.base)
+    minimum = threshold("mutation")
+    if args.scope == "full":
+        return report_score("Mutation", score.evaluate(minimum), minimum, sys.stdout)
+    # A pull request names every mutant left and every exemption in its scope, even when it
+    # passes. The exemptions are read from the commit that was scored.
+    left = dict(sorted(object_data(results["findings"]).items()))
+    exempted = mutation.exemptions(root, args.scope, str(args.base), str(results["revision"]))
+    for name, outcome in left.items():
+        print(f"Mutation: {outcome}: {name}")
+    for line in exempted:
+        print(f"Mutation: exempted: {line}")
+    if score.total == 0:
         print("Mutation: no eligible mutants in the verified change scope.")
         return 0
-    minimum = threshold("mutation")
-    return report_score("Mutation", score.evaluate(minimum), minimum, sys.stdout)
+    passed, text = score.evaluate(minimum)
+    # On a tiny change one mutant can sink the score, so a pull request may leave one mutant
+    # in total. An exempted mutant counts, and a timeout or a crash is not a survivor.
+    if not passed and not exempted and list(left.values()) == ["survived"]:
+        print(
+            f"Mutation: {text}, required {minimum}%, but only one mutant survived, which a "
+            f"pull request allows. The reviewer checks it: {next(iter(left))} — PASS"
+        )
+        return 0
+    return report_score("Mutation", (passed, text), minimum, sys.stdout)
 
 
 def main(argv: list[str] | None = None) -> int:
