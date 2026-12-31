@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
 from .evidence import EvidenceError
@@ -126,3 +127,31 @@ def changed_sources(root: Path, base: str, head: str, scope: str) -> Selection:
             after = git(root, "show", f"{head}:{path.as_posix()}")
             selected[path] = changed_functions(before, after)
     return selected
+
+
+def added_exemptions(root: Path, base: str, head: str) -> list[str]:
+    """Return each exemption comment that the change adds, with its file, for the report."""
+    names = git(
+        root,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        base,
+        head,
+        "--",
+        *(path.as_posix() for path in SOURCE_DIRS),
+    )
+    added = []
+    for encoded in names.rstrip(b"\0").split(b"\0"):
+        path = os.fsdecode(encoded)
+        if not path.endswith(".py"):
+            continue
+        sides = [git(root, "ls-tree", "--name-only", rev, "--", path) for rev in (base, head)]
+        before, after = (
+            git(root, "show", f"{rev}:{path}") if listed else b""
+            for rev, listed in zip((base, head), sides, strict=True)
+        )
+        new = Counter(pragma_lines(after)) - Counter(pragma_lines(before))
+        added += [f"{path}: {line.decode(errors='replace')}" for line in sorted(new.elements())]
+    return added

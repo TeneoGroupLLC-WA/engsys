@@ -28,6 +28,7 @@ from .evidence import (
 )
 from .gates import threshold
 from .host_config import host_settings
+from .scope import added_exemptions
 from .workspace import checkout_identity, git, snapshot
 
 GITLEAKS_VERSION = "8.30.1"
@@ -333,14 +334,23 @@ def execute(args: argparse.Namespace, root: Path) -> int:
     else:
         results = read_json(args.report)
         score = mutation.score_report(root, results, args.scope, args.base)
-    if args.scope != "full" and score.total == 0:
+    minimum = threshold("mutation")
+    if args.scope == "full":
+        return report_score("Mutation", score.evaluate(minimum), minimum, sys.stdout)
+    # A pull request names every survivor and every exemption that it adds, even when it passes.
+    survivors = sorted(object_data(results["findings"]))
+    exempted = added_exemptions(root, str(args.base), "HEAD")
+    for name in survivors:
+        print(f"Mutation: survived: {name}")
+    for line in exempted:
+        print(f"Mutation: exempted: {line}")
+    if score.total == 0:
         print("Mutation: no eligible mutants in the verified change scope.")
         return 0
-    minimum = threshold("mutation")
     passed, text = score.evaluate(minimum)
-    # On a tiny change one mutant can sink the score, so a pull request may leave one.
-    survivors = [] if passed or args.scope == "full" else sorted(object_data(results["findings"]))
-    if len(survivors) == 1:
+    # On a tiny change one mutant can sink the score, so a pull request may leave one in total,
+    # counting an exempted one.
+    if not passed and len(survivors) + len(exempted) == 1 and survivors:
         print(
             f"Mutation: {text}, required {minimum}%, but only one mutant survived, which a "
             f"pull request allows. The reviewer checks it: {survivors[0]} — PASS"

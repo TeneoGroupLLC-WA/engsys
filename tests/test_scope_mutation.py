@@ -9,7 +9,7 @@ import pytest
 from engsys import mutation
 from engsys.evidence import EvidenceError, Identity, mutation_result
 from engsys.mutation import Fragment, Plan, make_plan, merge, partition, run
-from engsys.scope import changed_functions, changed_sources
+from engsys.scope import added_exemptions, changed_functions, changed_sources
 from engsys.workspace import git, snapshot_commit
 
 SOURCE = Path("src/engsys")
@@ -379,4 +379,22 @@ def test_planner_uses_one_read_only_git_diff(monkeypatch, tmp_path):
         ),
         ("show", f"{base}:src/engsys/changed.py"),
         ("show", f"{head}:src/engsys/changed.py"),
+    ]
+
+
+def test_added_exemptions_names_only_the_exemptions_that_the_change_adds(tmp_path):
+    root = tmp_path
+    git(root, "init", "-q")
+    kept = root / "src" / "engsys" / "kept.py"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("x = 1  # pragma: no mutate\ny = 2\n")
+    (root / "README.md").write_text("no mutate here\n")
+    base = commit(root)
+    kept.write_text("x = 1  # pragma: no mutate\ny = 2  # pragma: no mutate\n")
+    (root / "src" / "engsys" / "new.py").write_text("z = 3  # no mutate\n")
+    (root / "README.md").write_text("no mutate here either\n")
+    head = commit(root)
+    assert added_exemptions(root, base, head) == [
+        "src/engsys/kept.py: y = 2  # pragma: no mutate",
+        "src/engsys/new.py: z = 3  # no mutate",
     ]
