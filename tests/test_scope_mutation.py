@@ -414,6 +414,10 @@ def exempting_history(tmp_path, before: bytes, after: bytes, name: str = "sample
         ("# pragma: no mutate - the sum is checked", "the sum is checked"),
         ("# pragma: no mutate block: equivalent", "equivalent"),
         ("# pragma: no mutate", "no reason given"),
+        ("# pragma: no mutate start", "no reason given"),
+        ("# pragma: no mutate end", "no reason given"),
+        ("# pragma: no mutate block two words", "two words"),
+        ("# pragma: no mutate - Xray keeps no mutate words,", "Xray keeps no mutate words"),
         ("# no mutate here", None),
         ("# pragma: no cover", None),
     ],
@@ -461,3 +465,45 @@ def test_a_conftest_under_a_source_folder_adds_no_mutants(tmp_path):
         tmp_path, b"def f():\n    return 1\n", b"def f():\n    return 2\n", "conftest.py"
     )
     assert changed_sources(root, base, head, "functions") == {}
+
+
+def test_exemptions_name_each_function_in_scope_with_its_count_and_reasons(tmp_path):
+    keep = (
+        b"    z = x or y  # pragma: no mutate - first\n"
+        b"    w = z and y  # pragma: no mutate - second\n"
+    )
+    other = b"\n\ndef c(x, y):\n    q = x or y  # pragma: no mutate - old\n    return q + 1\n"
+    before = b"def a(x, y):\n" + keep + b"    return w + 1\n" + other
+    after = b"def a(x, y):\n" + keep + b"    return w + 2\n" + other
+    root, base, head = exempting_history(tmp_path, before, after)
+    # An edited function counts the exemptions that it already had.
+    found = exemptions(root, "functions", base, head)
+    assert len(found) == 1
+    assert found[0].startswith("src/engsys/sample.py x_a: ")
+    assert found[0].endswith(" mutants; reason: first; second")
+    # A file scope takes every function of the file.
+    found = exemptions(root, "files", base, head)
+    assert [line.split(":")[0] for line in found] == [
+        "src/engsys/sample.py x_a",
+        "src/engsys/sample.py x_c",
+    ]
+    assert found[1].endswith(" mutants; reason: old")
+
+
+def test_exemptions_find_a_method_by_its_class(tmp_path):
+    keep = b"        z = x or y  # pragma: no mutate - kept\n"
+    before = b"class K:\n    def m(self, x, y):\n" + keep + b"        return z + 1\n"
+    after = b"class K:\n    def m(self, x, y):\n" + keep + b"        return z + 2\n"
+    root, base, head = exempting_history(tmp_path, before, after)
+    found = exemptions(root, "functions", base, head)
+    assert len(found) == 1 and found[0].endswith("m: 2 mutants; reason: kept")
+
+
+def test_one_exempted_mutant_is_counted(tmp_path):
+    keep = b"    z = x  # pragma: no mutate - one\n"
+    before = b"def a(x):\n" + keep + b"    return z + 1\n"
+    after = b"def a(x):\n" + keep + b"    return z + 2\n"
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head) == [
+        "src/engsys/sample.py x_a: 1 mutants; reason: one"
+    ]
