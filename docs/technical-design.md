@@ -29,6 +29,12 @@ For pull requests into `main` and `prod`, require each workflow's gate, `File ch
 
 For a PR gate, build and test GitHub's PR merge revision. Use the PR head and base as explicit, verified inputs when a tool needs a diff. Fetch only the refs or history required by that tool. Scope concurrency by workflow and PR number or ref. Cancel superseded PR runs, while keeping independent scheduled or release workflows in different concurrency groups. GitHub can treat a skipped job as successful, and workflow-level path filters can leave checks pending. For new aggregate checks, ensure an always-evaluated final job inspects every mandatory result and fails on skipped, missing, or cancelled dependencies. An entirely cancelled or unscheduled workflow cannot publish a verified pass. Keep optional report-only work outside required dependencies. [Required check behavior](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
 
+### The copy of engsys in another repository
+
+Until engsys is an installed tool, `src/engsys/sync.py` copies it into one folder of a repository, `.engsys/` by default, and updates that copy. The script resolves a branch, tag or full SHA to one commit, and reads the list of files from `src/engsys/sync-files.toml` at that commit. The list names each file, the script and itself included, and the copy keeps engsys's paths. The folder's `manifest.json` holds the commit and each file's SHA-256, and the script writes it last.
+
+An update replaces or removes a file only if its content matches the manifest or the new version. Otherwise it changes nothing, unless it is run with `--force`. Even with `--force`, it refuses a path outside the folder, a path inside `.git`, a symbolic link in the way, and a damaged manifest. The manifest shows a change to the copy, but it proves nothing about who made it, because a pull request can change both. [Copy engsys's own code](ci-setup-guide.md#copy-engsyss-own-code) gives the steps.
+
 ### Host service hardening
 
 Install a system unit with an explicit `User=` and `Group=`, a root-owned executable path, and a dependency on the data mount. Keep registration state readable only by the matching runner and operators. Verify the listener, tools, and ordinary child processes operate under the following settings from inside the actual unit. [systemd service execution](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)

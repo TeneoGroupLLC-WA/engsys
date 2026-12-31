@@ -199,6 +199,19 @@ Do these steps in order. The steps for Apps, rulesets, policies, and runner grou
 
 Pin every action by its full commit SHA, as the starters do, and update the pins with a tool such as Dependabot.
 
+### Copy engsys's own code
+
+`src/engsys/sync.py` copies engsys's code at one commit into a folder of your repository, `.engsys/` unless you name another one. It needs Python 3.12 or later and Git, and nothing else. It copies only code and default thresholds: it changes no workflow and turns on no check. The copied mutation commands work only on engsys itself until [#288](https://github.com/TeneoGroupLLC-WA/engsys/issues/288) is done, so do not call them from your workflows yet.
+
+1. Choose an engsys commit, and read [the script](../src/engsys/sync.py) at that commit. Download that file to a folder outside your repository.
+2. Make sure that your `.gitignore` does not ignore `.engsys/`.
+3. From your repository's root, run the script with the full commit SHA: `python3 <path of the download>/sync.py --ref <full commit SHA>`.
+4. Commit the whole folder in a pull request. Its `manifest.json` records the engsys commit and each file's SHA-256.
+
+To update, run your own copy from the repository's root: `python3 .engsys/src/engsys/sync.py --ref <full commit SHA>`. If you chose another folder, give it again with `--folder`. Without `--ref`, the script takes the tip of engsys's `main`. An update adds the files that engsys now lists, and removes the ones that it no longer lists.
+
+The script stops before it changes anything if a copied file was edited, if a file of yours is where a new one would go, or if the folder has files but no `manifest.json`. `--force` replaces or removes those files, so look at the difference in Git first. If an update was interrupted, run it again with the same `--ref`.
+
 ### Set up the runners
 
 1. Make one runner group for the host pool and one for the VM pool, for example `example-host-group` and `example-vm-group`. The VM pool's group must have the name in the controller's `ENGSYS_VM_RUNNER_GROUP`, in every organization that it serves.

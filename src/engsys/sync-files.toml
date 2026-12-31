@@ -1,0 +1,20 @@
+# The files that src/engsys/sync.py copies into another repository's folder.
+#
+# Each path starts at engsys's root, and the copy keeps it under the folder. Name each file:
+# there are no patterns. When a feature that other repositories use is finished, add its files
+# here in the same pull request, so that their next update delivers it.
+files = [
+  "LICENSE",
+  "ci/gates.toml",
+  "src/engsys/__init__.py",
+  "src/engsys/cli.py",
+  "src/engsys/config.py",
+  "src/engsys/evidence.py",
+  "src/engsys/gates.py",
+  "src/engsys/host_config.py",
+  "src/engsys/mutation.py",
+  "src/engsys/scope.py",
+  "src/engsys/sync-files.toml",
+  "src/engsys/sync.py",
+  "src/engsys/workspace.py",
+]
