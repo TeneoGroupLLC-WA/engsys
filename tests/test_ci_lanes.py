@@ -1611,6 +1611,7 @@ def history(path: Path, before: dict[str, bytes], after: dict[str, bytes]) -> tu
         "src/engsys/workspace.py",
         "src/engsys/config.py",
         "src/engsys/host_config.py",
+        "src/engsys/__init__.py",
         "install/deploy.py",
         "install/deploy_apply.py",
         "install/install_deploy.py",

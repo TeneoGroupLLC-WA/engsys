@@ -39,9 +39,11 @@ paths = [
   "src/engsys/mutation.py",
   "src/engsys/scope.py",
   "src/engsys/workspace.py",
-  # The host settings that the deploy service reads.
+  # The host settings that the deploy service reads, and the package start-up code, which
+  # runs whenever it imports engsys.
   "src/engsys/config.py",
   "src/engsys/host_config.py",
+  "src/engsys/__init__.py",
   # Release and deploy code: the deploy service, and every installer and host service
   # that it runs.
   "install/**",
