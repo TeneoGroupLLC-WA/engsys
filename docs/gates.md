@@ -147,7 +147,7 @@ If a check fails, read its log and fix the cause. Do not remove the check or low
 
 A newer push to a pull request cancels its older runs, and the gate of a cancelled run fails. That failure goes away with the new run.
 
-If you change the Python version or the version of the mutation engine, `mutmut`, keep that pull request to the version change alone. It then changes no source, so it has no mutants and needs no bypass. If it also changes a source file, its mutation jobs fail, because they must use the same versions as `main`'s planner. Split such a pull request.
+If you change the Python version or the version of the mutation engine, `mutmut`, keep that pull request to the version change alone. `pyproject.toml` names the engine's version twice, in the `mutation` extra and in the `dev` group, so change both together. It then changes no source, so it has no mutants and needs no bypass. If it also changes a source file, its mutation jobs fail, because they must use the same versions as `main`'s planner. Split such a pull request.
 
 ## When a runner pool is down
 

@@ -5,6 +5,10 @@ description = "Local quality checks for self-hosted CI"
 requires-python = ">=3.12"
 dependencies = []
 
+# What an install needs for the mutation commands. The dev group below pins the same version.
+[project.optional-dependencies]
+mutation = ["mutmut==3.10.0; sys_platform != 'win32'"]
+
 [project.scripts]
 engsys = "engsys.cli:main"
 
