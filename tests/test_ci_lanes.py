@@ -1609,6 +1609,8 @@ def history(path: Path, before: dict[str, bytes], after: dict[str, bytes]) -> tu
         "src/engsys/evidence.py",
         "src/engsys/gates.py",
         "src/engsys/workspace.py",
+        "src/engsys/config.py",
+        "src/engsys/host_config.py",
         "install/deploy.py",
         "install/deploy_apply.py",
         "install/install_deploy.py",
@@ -1628,12 +1630,11 @@ def test_the_list_protects_itself_the_gates_the_test_settings_and_the_release_co
 @pytest.mark.parametrize(
     "path",
     [
-        "src/engsys/config.py",
+        "src/engsys/report.py",
         "docs/gates.md",
         "tests/test_scope.py",
         "installer.py",
-        "tox.ini",
-        "setup.cfg",
+        "tox.ini.bak",
         "cifoo.py",
     ],
 )
@@ -1698,7 +1699,15 @@ def test_a_missing_empty_or_unreadable_list_fails(tmp_path, body, message, capsy
         *(
             (f"{folder}{name}", True)
             for folder in ("", "tests/")
-            for name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
+            for name in (
+                "pytest.toml",
+                ".pytest.toml",
+                "pytest.ini",
+                ".pytest.ini",
+                "pyproject.toml",
+                "tox.ini",
+                "setup.cfg",
+            )
         ),
         ("tests/test_new_feature.py", False),
     ],
