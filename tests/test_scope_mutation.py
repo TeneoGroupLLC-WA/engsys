@@ -8,8 +8,18 @@ import pytest
 
 from engsys import mutation
 from engsys.evidence import EvidenceError, Identity, mutation_result
-from engsys.mutation import Fragment, Plan, make_plan, merge, partition, run
-from engsys.scope import added_exemptions, changed_functions, changed_sources
+from engsys.mutation import (
+    Fragment,
+    Plan,
+    exemption_reason,
+    exemptions,
+    make_plan,
+    merge,
+    partition,
+    run,
+    strip_exemptions,
+)
+from engsys.scope import changed_functions, changed_sources
 from engsys.workspace import git, snapshot_commit
 
 SOURCE = Path("src/engsys")
@@ -67,6 +77,12 @@ def history(tmp_path):
         # A removed function has no mutants left; alpha only lost lines and stays in scope.
         (FIRST, b"def alpha(x):\n    return x\n", {("", "alpha")}),
         (FIRST, b"def alpha(x):\n    return x + 5\n", set()),
+        # A pure deletion inside a function that stays.
+        (
+            b"def alpha(x):\n    x = x * 2\n    return x + 5\n",
+            b"def alpha(x):\n    return x + 5\n",
+            {("", "alpha")},
+        ),
         # Import lines add nothing, wherever they are at the module's top level.
         (FIRST, b"import os\nfrom a import b as c\n" + FIRST, set()),
         (b"import os\n" + FIRST, FIRST, set()),
@@ -382,19 +398,66 @@ def test_planner_uses_one_read_only_git_diff(monkeypatch, tmp_path):
     ]
 
 
-def test_added_exemptions_names_only_the_exemptions_that_the_change_adds(tmp_path):
-    root = tmp_path
-    git(root, "init", "-q")
-    kept = root / "src" / "engsys" / "kept.py"
-    kept.parent.mkdir(parents=True)
-    kept.write_text("x = 1  # pragma: no mutate\ny = 2\n")
-    (root / "README.md").write_text("no mutate here\n")
+def exempting_history(tmp_path, before: bytes, after: bytes, name: str = "sample.py"):
+    root = tmp_path / "repository"
+    (root / SOURCE).mkdir(parents=True)
+    initialize_mutation_checkout(root)
+    (root / SOURCE / name).write_bytes(before)
     base = commit(root)
-    kept.write_text("x = 1  # pragma: no mutate\ny = 2  # pragma: no mutate\n")
-    (root / "src" / "engsys" / "new.py").write_text("z = 3  # no mutate\n")
-    (root / "README.md").write_text("no mutate here either\n")
-    head = commit(root)
-    assert added_exemptions(root, base, head) == [
-        "src/engsys/kept.py: y = 2  # pragma: no mutate",
-        "src/engsys/new.py: z = 3  # no mutate",
-    ]
+    (root / SOURCE / name).write_bytes(after)
+    return root, base, commit(root)
+
+
+@pytest.mark.parametrize(
+    ("comment", "reason"),
+    [
+        ("# pragma: no mutate - the sum is checked", "the sum is checked"),
+        ("# pragma: no mutate block: equivalent", "equivalent"),
+        ("# pragma: no mutate", "no reason given"),
+        ("# no mutate here", None),
+        ("# pragma: no cover", None),
+    ],
+)
+def test_exemption_reason_reads_comments_as_the_engine_does(comment, reason):
+    assert exemption_reason(comment) == reason
+
+
+def test_strip_exemptions_blanks_only_exemption_comments():
+    source = 'x = "# pragma: no mutate"  # pragma: no mutate why\ny = 1  # note\n'
+    blank = " " * len("# pragma: no mutate why")
+    assert strip_exemptions(source) == f'x = "# pragma: no mutate"  {blank}\ny = 1  # note\n'
+
+
+def test_exemptions_count_the_engine_s_mutants_in_the_changed_function(tmp_path):
+    before = (
+        b"def a(x):\n    return x + 1  # pragma: no mutate - kept\n\n\ndef b(x):\n    return x\n"
+    )
+    # The exemption moves from a to b, and both change.
+    after = (
+        b"def a(x):\n    return x + 1\n\n\n"
+        b"def b(x):\n    return x - 1  # pragma: no mutate - moved\n"
+    )
+    root, base, head = exempting_history(tmp_path, before, after)
+    found = exemptions(root, "functions", base, head)
+    assert len(found) == 1
+    assert found[0].startswith("src/engsys/sample.py x_b: ")
+    assert found[0].endswith(" mutants; reason: moved")
+
+
+def test_a_block_exemption_and_a_bare_one_are_counted_and_a_lookalike_is_not(tmp_path):
+    before = b"def a(x):\n    return x\n\n\ndef b(x):\n    return x\n"
+    after = (
+        b"def a(x):  # pragma: no mutate block\n    y = x + 1\n    return y * 2\n\n\n"
+        b"def b(x):\n    return x - 1  # no mutate, just a note\n"
+    )
+    root, base, head = exempting_history(tmp_path, before, after)
+    found = exemptions(root, "functions", base, head)
+    assert any(line.endswith("reason: no reason given") for line in found)
+    assert not any(" x_b: " in line for line in found)
+
+
+def test_a_conftest_under_a_source_folder_adds_no_mutants(tmp_path):
+    root, base, head = exempting_history(
+        tmp_path, b"def f():\n    return 1\n", b"def f():\n    return 2\n", "conftest.py"
+    )
+    assert changed_sources(root, base, head, "functions") == {}

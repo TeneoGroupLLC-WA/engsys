@@ -167,7 +167,7 @@ Mutation tests on every pull request can take long. A faster plan tests only wha
 
 | Event | What the mutation tests cover |
 | --- | --- |
-| A pull request into `main` | The functions that the pull request changes, and never more than the diff. A change to the tests, the test settings or the lockfile adds no mutants. The run passes if only one mutant survives and the pull request adds no exemption. An exemption counts toward that one. The result names every survivor and every exemption that the pull request adds. |
+| A pull request into `main` | The functions that the pull request changes, and never more than the diff. A change to the tests, the test settings or the lockfile adds no mutants. The run passes if only one mutant survives and the scope has no exempted mutant. An exempted mutant counts toward that one, and a timeout or a crash is not a survivor. The result names every mutant left and every exemption in scope, with its reason. |
 | A push to `main` | Nothing. The release scores all of the code before `prod` gets it. |
 | A release, the pull request into `prod` | All of the code, on the release's own merge commit. |
 | The weekly schedule, or a manual run from `main` | All of the code. |
