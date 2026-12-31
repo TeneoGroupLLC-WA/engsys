@@ -244,7 +244,7 @@ Coverage (6): the changed-lines goal does not apply when a pull request changes 
 
 Mutation testing (7):
 
-- A pull request never tests more than its diff. A change to the tests, the shared test settings or the lockfile adds no mutants. Such a change can weaken every test at once, so those files are protected paths, and the reviewer checks them. The release's full run scores every mutant.
+- A pull request never tests more than its diff. A change to the tests, the shared test settings or the lockfile adds no mutants. A change to the shared test settings or the lockfile can weaken every test at once, so those files are protected paths. A change to an ordinary test file is not protected: the coverage gate and the reviewer check it. The release's full run scores every mutant.
 - A deleted file has no mutants. An added or removed import adds nothing to the scope. A function that changed, or only lost lines, is in scope.
 - When a module's code outside its functions changes, the scope is that one whole file, and the plan says why.
 - On a pull request that misses its score, the run can still pass if one mutant in total is left, exempted or not. In a very small change, one mutant can sink the score, and some mutants cannot be caught by any test. If a pull request has an exempted mutant and another survivor, the allowance is used up, and the pull request passes only if it reaches the score, with the exempted mutant left out of the score. Otherwise, the author catches the second mutant with a test, or a person approves an exemption for it. The result names every surviving mutant and every exemption, with its reason, even when the pull request passes. At a release, only the score counts, and there is no allowance.
