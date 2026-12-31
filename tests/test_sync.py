@@ -96,6 +96,29 @@ def test_update_adds_changes_and_removes_files(root: Path, upstream: Upstream) -
     assert run(root, upstream) == f".engsys is at engsys {commit}: 0 written, 0 removed."
 
 
+def test_update_removes_a_file_that_is_already_gone(root: Path, upstream: Upstream) -> None:
+    upstream.commit(FIRST)
+    run(root, upstream)
+    (root / ".engsys/old/deep/gone.py").unlink()
+    (root / ".engsys/old/deep").rmdir()
+    upstream.commit({"LICENSE": "free\n"})
+
+    run(root, upstream)
+
+    assert copied(root / ".engsys") == {"LICENSE": "free\n"}
+
+
+def test_executable_file_is_copied(root: Path, upstream: Upstream) -> None:
+    upstream.commit({"tool.py": "run\n"})
+    upstream.git("update-index", "--chmod=+x", "tool.py")
+    upstream.git("commit", "--quiet", "--message=executable")
+    assert upstream.git("ls-tree", "HEAD", "tool.py").startswith("100755 ")
+
+    run(root, upstream)
+
+    assert copied(root / ".engsys") == {"tool.py": "run\n"}
+
+
 def test_removal_keeps_a_folder_that_still_has_files(root: Path, upstream: Upstream) -> None:
     upstream.commit(FIRST)
     run(root, upstream)
@@ -139,6 +162,18 @@ def test_edited_file_stops_the_update_unless_forced(
 
     run(root, upstream, force=True)
     assert copied(root / ".engsys") == second
+
+
+def test_every_edited_file_is_named_and_force_is_off_by_default(
+    root: Path, upstream: Upstream
+) -> None:
+    upstream.commit(FIRST)
+    run(root, upstream)
+    for name in ("LICENSE", "old/deep/gone.py"):
+        (root / ".engsys" / name).write_text("edited", encoding="utf-8")
+
+    with pytest.raises(sync.SyncError, match=r"left them: LICENSE, old/deep/gone\.py\. Use"):
+        sync.sync(root, ".engsys", str(upstream.path), "main")
 
 
 def test_new_file_does_not_replace_the_repositorys_own(root: Path, upstream: Upstream) -> None:
@@ -282,6 +317,43 @@ def test_damaged_manifest_is_refused_even_with_force(
     (root / ".engsys/manifest.json").write_text(text, encoding="utf-8")
     with pytest.raises(sync.SyncError, match="is damaged. Restore it from Git"):
         run(root, upstream, force=True)
+
+
+def test_source_is_never_read_as_a_git_option(
+    root: Path, upstream: Upstream, tmp_path: Path
+) -> None:
+    upstream.commit(FIRST)
+    marker = tmp_path / "marker"
+
+    with pytest.raises(sync.SyncError, match="git fetch failed"):
+        sync.sync(root, ".engsys", f"--upload-pack=touch {marker};", str(upstream.path))
+    assert not marker.exists()
+
+
+def test_git_never_asks_for_a_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    alias = 'alias.prompt=!printf %s "$GIT_TERMINAL_PROMPT"'
+    assert sync.git(tmp_path, "-c", alias, "prompt") == b"0"
+
+
+def test_git_error_that_is_not_utf8_is_still_reported(tmp_path: Path) -> None:
+    with pytest.raises(sync.SyncError, match="failed: bad \ufffd$"):
+        sync.git(tmp_path, "-c", "alias.broken=!printf 'bad \\377' >&2; exit 1 #", "broken")
+
+
+def test_help_describes_every_option(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    with pytest.raises(SystemExit) as stopped:
+        sync.main(["--help"])
+    assert stopped.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert " Copy engsys into this repository, or update it. options: " in text
+    assert " --ref REF an engsys branch, tag or full commit SHA --folder " in text
+    assert " --folder FOLDER the folder, from the current one --source " in text
+    assert " --source SOURCE the engsys repository to fetch from --force " in text
+    assert text.endswith(" --force replace files that were edited")
 
 
 def test_command_line_copies_and_reports(
