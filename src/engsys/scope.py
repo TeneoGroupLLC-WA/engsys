@@ -12,17 +12,81 @@ from __future__ import annotations
 import ast
 import os
 import re
-from pathlib import Path
+import tomllib
+from dataclasses import dataclass
+from itertools import combinations
+from pathlib import Path, PurePosixPath
 
 from .evidence import EvidenceError
 from .workspace import git
 
 SOURCE_DIRS = (Path("src/engsys"), Path("install"), Path("ci"))
+SETTINGS_FILE = "ci/engsys.toml"
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 Symbols = dict[tuple[str, str], str]
 # For each changed file: its changed functions, or why the whole file is in scope.
 Selection = dict[Path, set[tuple[str, str]] | str]
 PRAGMA = re.compile(rb"no\s*mutate", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What a repository scores, and what the mutation engine needs to run its tests."""
+
+    source_folders: tuple[Path, ...]
+    test_folders: tuple[Path, ...]
+    also_copy: tuple[Path, ...]
+
+
+# What applies without a trusted checkout, until every caller names one.
+FIXED_SETTINGS = Settings(
+    SOURCE_DIRS, (Path("tests"),), (Path("pyproject.toml"), Path(".env.example"))
+)
+
+
+def setting_paths(key: str, value: object) -> tuple[Path, ...]:
+    """Return a setting's paths, each inside the repository and written in its plain form."""
+    if not isinstance(value, list) or not value:
+        raise EvidenceError(f"{SETTINGS_FILE}: {key} must be a list with at least one path.")
+    for item in value:
+        plain = isinstance(item, str) and item != "." and item == PurePosixPath(item).as_posix()
+        if not plain or item.startswith("/") or ".." in item.split("/"):
+            raise EvidenceError(
+                f"{SETTINGS_FILE}: {key} must name paths inside the repository, not {item!r}."
+            )
+    if len(set(value)) != len(value):
+        raise EvidenceError(f"{SETTINGS_FILE}: {key} names a path twice.")
+    return tuple(Path(item) for item in value)
+
+
+def read_settings(source: bytes) -> Settings:
+    """Read the settings file, and fail on anything missing, empty, invalid or unknown."""
+    try:
+        data = tomllib.loads(source.decode("utf-8"))
+    except ValueError as error:
+        raise EvidenceError(f"{SETTINGS_FILE} is not valid TOML.") from error
+    table = data.get("mutation")
+    keys = ("source_folders", "test_folders", "also_copy")
+    if set(data) != {"mutation"} or not isinstance(table, dict) or set(table) != set(keys):
+        raise EvidenceError(f"{SETTINGS_FILE} needs one [mutation] table with {', '.join(keys)}.")
+    settings = Settings(*(setting_paths(key, table[key]) for key in keys))
+    for one, two in combinations((*settings.source_folders, *settings.test_folders), 2):
+        if one == two or one in two.parents or two in one.parents:
+            raise EvidenceError(f"{SETTINGS_FILE}: the folders {one} and {two} overlap.")
+    return settings
+
+
+def checkout_settings(checkout: Path) -> Settings:
+    """Read the settings file of a checkout or a snapshot."""
+    try:
+        source = (checkout / SETTINGS_FILE).read_bytes()
+    except OSError as error:
+        raise EvidenceError(f"{SETTINGS_FILE} is missing or unreadable.") from error
+    return read_settings(source)
+
+
+def inside(path: Path, folders: tuple[Path, ...]) -> bool:
+    return any(folder in path.parents for folder in folders)
 
 
 def range_marker(line: bytes) -> str | None:
@@ -132,7 +196,9 @@ def changed_functions(before: bytes, after: bytes) -> set[tuple[str, str]] | str
     return {key for key, value in new.items() if old.get(key) != value}
 
 
-def changed_sources(root: Path, base: str, head: str, scope: str) -> Selection:
+def changed_sources(
+    root: Path, base: str, head: str, scope: str, folders: tuple[Path, ...] = SOURCE_DIRS
+) -> Selection:
     """Return the changed source files and what of each is in scope."""
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise EvidenceError("Scoped mutation requires a full base commit SHA.")
@@ -140,6 +206,7 @@ def changed_sources(root: Path, base: str, head: str, scope: str) -> Selection:
     entries = (
         git(
             root,
+            "--literal-pathspecs",  # A folder name never acts as a pattern.
             "diff",
             "--name-status",
             "-z",
@@ -149,7 +216,7 @@ def changed_sources(root: Path, base: str, head: str, scope: str) -> Selection:
             base,
             head,
             "--",
-            *(path.as_posix() for path in SOURCE_DIRS),
+            *(path.as_posix() for path in folders),
         )
         .rstrip(b"\0")
         .split(b"\0")

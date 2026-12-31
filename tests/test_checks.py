@@ -379,8 +379,8 @@ def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
     output = tmp_path / "report.json"
     output.write_text("stale")
 
-    def run(root, scope, base, shards, parallel, invoke):
-        assert root == tmp_path
+    def run(root, scope, base, shards, parallel, invoke, trusted):
+        assert root == tmp_path and trusted is None
         assert not output.exists()
         assert (scope, base, shards, parallel) == ("full", None, 1, 1)
         assert invoke(tmp_path, ("bad",)) == 9

@@ -30,7 +30,17 @@ from .evidence import (
     object_data,
     read_json,
 )
-from .scope import SOURCE_DIRS, changed_sources, exemption_marks
+from .scope import (
+    FIXED_SETTINGS,
+    SETTINGS_FILE,
+    SOURCE_DIRS,
+    Settings,
+    changed_sources,
+    checkout_settings,
+    exemption_marks,
+    inside,
+    read_settings,
+)
 from .workspace import checkout_identity, git, snapshot, snapshot_commit
 
 Invoke = Callable[[Path, tuple[str, ...]], int]
@@ -81,11 +91,11 @@ def check_identity(root: Path, scope: str, base: str | None) -> Identity:
     return replace(identity, revision=revision)
 
 
-def check_engine_settings(workspace: Path) -> None:
+def check_engine_settings(workspace: Path, chosen: Settings = FIXED_SETTINGS) -> None:
     expected = {
-        "source_paths": [path.as_posix() for path in SOURCE_DIRS],
-        "pytest_add_cli_args_test_selection": ["tests"],
-        "also_copy": ["pyproject.toml", ".env.example"],
+        "source_paths": [path.as_posix() for path in chosen.source_folders],
+        "pytest_add_cli_args_test_selection": [path.as_posix() for path in chosen.test_folders],
+        "also_copy": [path.as_posix() for path in chosen.also_copy],
         "pytest_add_cli_args": ["-p", "no:cacheprovider"],
     }
     try:
@@ -94,11 +104,19 @@ def check_engine_settings(workspace: Path) -> None:
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise EvidenceError("A valid mutation engine configuration is required.") from error
     if settings != expected:
-        raise EvidenceError("Mutation engine configuration differs from the pilot settings.")
+        raise EvidenceError("Mutation engine configuration differs from the repository's settings.")
 
 
-def check_test_sources(workspace: Path) -> None:
-    paths = set((workspace / "tests").rglob("*")) | set(workspace.rglob("conftest.py"))
+def check_test_sources(workspace: Path, *chosen: Settings) -> None:
+    """Reject engine internals in the tests, every conftest.py, and what else the engine copies."""
+    paths = set(workspace.rglob("conftest.py"))
+    for settings in chosen or (FIXED_SETTINGS,):
+        for folder in settings.test_folders:
+            paths.update((workspace / folder).rglob("*"))
+        for extra in settings.also_copy:
+            # pyproject.toml must name the engine, and check_engine_settings checks that table.
+            if extra != Path("pyproject.toml"):
+                paths.update((workspace / extra, *(workspace / extra).rglob("*")))
     for path in sorted(paths):
         if not path.is_file():
             continue
@@ -110,7 +128,31 @@ def check_test_sources(workspace: Path) -> None:
             )
 
 
-def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards: int) -> Plan:
+def snapshot_settings(workspace: Path) -> Settings:
+    """Read the settings of the snapshot being scored, whose folders must all exist in it."""
+    settings = checkout_settings(workspace)
+    for folder in (*settings.source_folders, *settings.test_folders):
+        if not (workspace / folder).is_dir():
+            raise EvidenceError(f"{SETTINGS_FILE}: the folder {folder} does not exist.")
+    return settings
+
+
+def scored_folders(root: Path, revision: str, trusted: Path | None) -> tuple[Path, ...]:
+    """Return the source folders of a scored commit and of the trusted checkout together."""
+    if trusted is None:
+        return SOURCE_DIRS
+    current = read_settings(git(root, "show", f"{revision}:{SETTINGS_FILE}"))
+    return (*current.source_folders, *checkout_settings(trusted).source_folders)
+
+
+def make_plan(
+    root: Path,
+    workspace: Path,
+    scope: str,
+    base: str | None,
+    shards: int,
+    trusted: Path | None = None,
+) -> Plan:
     from mutmut.mutation.file_mutation import mutate_file_contents
     from mutmut.utils.format_utils import get_mutant_name, make_mutant_key
 
@@ -123,17 +165,27 @@ def make_plan(root: Path, workspace: Path, scope: str, base: str | None, shards:
     else:
         snapshot_commit(root, workspace, revision)
 
-    check_test_sources(workspace)
-    check_engine_settings(workspace)
+    current = default = FIXED_SETTINGS
+    if trusted is not None:
+        current, default = snapshot_settings(workspace), checkout_settings(trusted)
+    # The scored commit can add a source folder, but it cannot take one out of its own scope.
+    folders = (*current.source_folders, *default.source_folders)
+    check_test_sources(workspace, current, replace(default, also_copy=()))
+    check_engine_settings(workspace, current)
     selected: dict[Path, set[tuple[str, str]] | str | None]
     if base is None:
         selected = {
             path.relative_to(workspace): None
-            for directory in SOURCE_DIRS
+            for directory in folders
             for path in (workspace / directory).rglob("*.py")
         }
     else:
-        selected = dict(changed_sources(root, base, revision, scope))
+        selected = dict(changed_sources(root, base, revision, scope, folders))
+    for path in sorted(selected):
+        if not inside(path, current.source_folders):
+            raise EvidenceError(
+                f"{SETTINGS_FILE} drops the source folder of {path}, which is still in scope."
+            )
 
     catalog: dict[str, tuple[str, ...]] = {}
     mutants: list[str] = []
@@ -261,10 +313,17 @@ def verify_report(report: dict[str, object], plan: Plan) -> Score:
     return score
 
 
-def score_report(root: Path, report: dict[str, object], scope: str, base: str | None) -> Score:
+def score_report(
+    root: Path,
+    report: dict[str, object],
+    scope: str,
+    base: str | None,
+    trusted: Path | None = None,
+) -> Score:
     # The partition caps at the eligible population, so effective shard count reproduces it.
     with TemporaryDirectory(prefix="engsys-verify-mutation-") as directory:
-        plan = make_plan(root, Path(directory), scope, base, max(1, count(report, "shards")))
+        shards = max(1, count(report, "shards"))
+        plan = make_plan(root, Path(directory), scope, base, shards, trusted)
     return verify_report(report, plan)
 
 
@@ -279,13 +338,19 @@ def run_shard(source: Path, plan: Plan, index: int, invoke: Invoke) -> Fragment:
 
 
 def run(
-    root: Path, scope: str, base: str | None, shards: int, parallel: int, invoke: Invoke
+    root: Path,
+    scope: str,
+    base: str | None,
+    shards: int,
+    parallel: int,
+    invoke: Invoke,
+    trusted: Path | None = None,
 ) -> dict[str, object]:
     if not 1 <= parallel <= shards:
         raise EvidenceError("Parallelism must be positive and no greater than the shard count.")
     with TemporaryDirectory(prefix="engsys-mutation-") as directory:
         workspace = Path(directory)
-        plan = make_plan(root, workspace, scope, base, shards)
+        plan = make_plan(root, workspace, scope, base, shards, trusted)
         with ThreadPoolExecutor(max_workers=parallel) as workers:
             futures = [
                 workers.submit(run_shard, workspace, plan, index, invoke)
@@ -307,11 +372,16 @@ def layout(mutants: int, minimum: int, per_job: int, max_jobs: int) -> tuple[int
 
 
 def plan_layout(
-    root: Path, workspace: Path, scope: str, base: str | None, settings: tuple[int, int, int]
+    root: Path,
+    workspace: Path,
+    scope: str,
+    base: str | None,
+    settings: tuple[int, int, int],
+    trusted: Path | None = None,
 ) -> tuple[Plan, int]:
     """Plan the run and partition it for distributed jobs; return the plan and job count."""
     minimum, per_job, max_jobs = settings
-    plan = make_plan(root, workspace, scope, base, 1)
+    plan = make_plan(root, workspace, scope, base, 1, trusted)
     names = [name for shard in plan.shards for name in shard]
     shards, jobs = layout(len(names), minimum, per_job, max_jobs)
     return replace(plan, shards=partition(names, shards) if shards else ()), jobs
@@ -397,14 +467,19 @@ def load_fragment(data: dict[str, object]) -> Fragment:
 
 
 def merge_distributed(
-    root: Path, planned: Plan, reports: list[Fragment], scope: str, base: str | None
+    root: Path,
+    planned: Plan,
+    reports: list[Fragment],
+    scope: str,
+    base: str | None,
+    trusted: Path | None = None,
 ) -> dict[str, object]:
     """Recompute the plan from the checkout, check it is the planned one, and merge."""
     if planned.scope != scope or planned.base != base:
         raise EvidenceError("The mutation plan has a different scope or base.")
     with TemporaryDirectory(prefix="engsys-merge-mutation-") as directory:
         names = [name for shard in planned.shards for name in shard]
-        rebuilt = make_plan(root, Path(directory), scope, base, 1)
+        rebuilt = make_plan(root, Path(directory), scope, base, 1, trusted)
         population = [name for shard in rebuilt.shards for name in shard]
         if sorted(population) != sorted(names):
             raise EvidenceError("The mutation plan does not match the recomputed population.")
@@ -486,7 +561,9 @@ def exemption_reason(comment: str) -> str | None:
     return tail.strip(" :-,") or "no reason given"
 
 
-def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
+def exemptions(
+    root: Path, scope: str, base: str, revision: str, trusted: Path | None = None
+) -> list[str]:
     """Name each function in a pull request's scope that gains exempted mutants.
 
     The engine counts the mutants with and without the exemption comments, so the count is
@@ -497,7 +574,8 @@ def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
 
     found = []
     # A function whose exemption comments changed is in the scope, so the scope needs no filter.
-    for path in sorted(changed_sources(root, base, revision, scope)):
+    folders = scored_folders(root, revision, trusted)
+    for path in sorted(changed_sources(root, base, revision, scope, folders)):
         name = path.as_posix()
         source = git(root, "show", f"{revision}:{name}").decode("utf-8")
         removed, kept, plain = exempted(name, source)

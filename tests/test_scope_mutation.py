@@ -373,7 +373,7 @@ def test_planner_uses_one_read_only_git_diff(monkeypatch, tmp_path):
     def git_check(root, *args):
         assert root == tmp_path
         calls.append(args)
-        if args[:2] == ("diff", "--name-status"):
+        if args[:3] == ("--literal-pathspecs", "diff", "--name-status"):
             return b"M\0src/engsys/changed.py\0"
         if args == ("show", f"{base}:src/engsys/changed.py"):
             return FIRST
@@ -388,6 +388,7 @@ def test_planner_uses_one_read_only_git_diff(monkeypatch, tmp_path):
     assert calls == [
         ("merge-base", "--is-ancestor", base, head),
         (
+            "--literal-pathspecs",
             "diff",
             "--name-status",
             "-z",

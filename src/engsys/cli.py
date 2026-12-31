@@ -238,6 +238,8 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     merged.add_argument("--scope", choices=("full", "files", "functions"), default="full")
     merged.add_argument("--base")
     merged.add_argument("--report", type=Path, required=True)
+    for name in ("mutation", "mutation-score", "mutation-plan", "mutation-merge"):
+        commands.choices[name].add_argument("--trusted", type=Path)
     commands.add_parser("runner-target")
     config = commands.add_parser("config")
     config.add_argument("--env-file", type=Path)
@@ -296,7 +298,9 @@ def execute(args: argparse.Namespace, root: Path) -> int:
                 raise EvidenceError("--base is chosen by the event when the scope is auto.")
             scope, base = mutation.event_scope(root, dict(os.environ))
         with TemporaryDirectory(prefix="engsys-plan-") as directory:
-            planned, jobs = mutation.plan_layout(root, Path(directory), scope, base, settings)
+            planned, jobs = mutation.plan_layout(
+                root, Path(directory), scope, base, settings, args.trusted
+            )
         write_json(args.plan, mutation.plan_data(planned))
         mutants = sum(len(shard) for shard in planned.shards)
         print(f"scope={scope}")
@@ -318,7 +322,9 @@ def execute(args: argparse.Namespace, root: Path) -> int:
             for path in sorted(args.fragments.rglob("*.json"))
             for item in fragment_list(read_json(path))
         ]
-        results = mutation.merge_distributed(root, planned, fragments, args.scope, args.base)
+        results = mutation.merge_distributed(
+            root, planned, fragments, args.scope, args.base, args.trusted
+        )
         # merge_distributed checked the run; a rerun of this job scores the planned attempt.
         current = mutation.check_identity(root, args.scope, args.base)
         identity = replace(current, attempt=planned.identity.attempt)
@@ -327,19 +333,23 @@ def execute(args: argparse.Namespace, root: Path) -> int:
     elif args.check == "mutation":
         args.report.unlink(missing_ok=True)
         identity = mutation.check_identity(root, args.scope, args.base)
-        results = mutation.run(root, args.scope, args.base, args.shards, args.parallel, mutmut)
+        results = mutation.run(
+            root, args.scope, args.base, args.shards, args.parallel, mutmut, args.trusted
+        )
         score = mutation_result(results, identity, args.scope, args.base)
         write_json(args.report, results)
     else:
         results = read_json(args.report)
-        score = mutation.score_report(root, results, args.scope, args.base)
+        score = mutation.score_report(root, results, args.scope, args.base, args.trusted)
     minimum = threshold("mutation")
     if args.scope == "full":
         return report_score("Mutation", score.evaluate(minimum), minimum, sys.stdout)
     # A pull request names every mutant left and every exemption in its scope, even when it
     # passes. The exemptions are read from the commit that was scored.
     left = dict(sorted(object_data(results["findings"]).items()))
-    exempted = mutation.exemptions(root, args.scope, str(args.base), str(results["revision"]))
+    exempted = mutation.exemptions(
+        root, args.scope, str(args.base), str(results["revision"]), args.trusted
+    )
     for name, outcome in left.items():
         print(f"Mutation: {outcome}: {name}")
     for line in exempted:
