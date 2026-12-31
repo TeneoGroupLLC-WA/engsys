@@ -440,6 +440,22 @@ def test_strip_exemptions_blanks_only_exemption_comments():
     assert strip_exemptions(source) == f'x = "# pragma: no mutate"  {blank}\ny = 1  # note\n'
 
 
+@pytest.mark.parametrize("separator", ["\f", "\v", "\x1c", "\u2028", "\x85"])
+def test_strip_exemptions_splits_lines_as_the_tokenizer_does(separator):
+    # str.splitlines also splits on these, but the tokenizer does not.
+    source = f"x = 1  # {separator} note\ny = 2  # pragma: no mutate why\n"
+    blank = " " * len("# pragma: no mutate why")
+    assert strip_exemptions(source) == f"x = 1  # {separator} note\ny = 2  {blank}\n"
+
+
+def test_a_line_separator_in_the_base_keeps_its_old_exemption(tmp_path):
+    kept = "def c(x, y):\n    q = x or y  # pragma: no mutate - old\n    return q + 1\n"
+    before = f"# a \u2028 note\n{kept}\n\ndef a(x):\n    return x + 1\n".encode()
+    after = f"# a \u2028 note\n{kept}\n\ndef a(x):\n    return x + 2\n".encode()
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head) == []
+
+
 def test_exemptions_count_the_engine_s_mutants_in_the_changed_function(tmp_path):
     before = (
         b"def a(x):\n    return x + 1  # pragma: no mutate - kept\n\n\ndef b(x):\n    return x\n"
@@ -552,6 +568,24 @@ def test_a_base_that_the_engine_cannot_read_counts_as_having_no_exemptions(tmp_p
     root, base, head = exempting_history(tmp_path, before, after)
     assert exemptions(root, "functions", base, head) == [
         "src/engsys/sample.py x_a: 1 mutants; reason: one"
+    ]
+
+
+def test_a_file_with_overloads_counts_its_exemptions_in_full(tmp_path):
+    # Overload declarations give several functions one name, so the file has no function
+    # identities. Its exemptions count in full, even one that it had, and nothing crashes.
+    overloads = (
+        b"from typing import overload\n\n\n"
+        b"@overload\ndef f(x: int) -> int: ...\n\n\n"
+        b"@overload\ndef f(x: str) -> str: ...\n\n\n"
+        b"def f(x):\n    return x\n\n\n"
+    )
+    kept = b"def c(x, y):\n    q = x or y  # pragma: no mutate - old\n    return q + 1\n"
+    before = overloads + kept + b"\n\ndef a(x):\n    return x + 1\n"
+    after = overloads + kept + b"\n\ndef a(x):\n    return x + 2\n"
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head) == [
+        "src/engsys/sample.py x_c: 2 mutants; reason: old"
     ]
 
 
