@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from .evidence import (
     MUTATION_STATES,
@@ -484,40 +485,52 @@ def exemption_reason(comment: str) -> str | None:
 
 
 def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
-    """Name each function in a pull request's scope whose exemptions remove mutants.
+    """Name each function in a pull request's scope that gains exempted mutants.
 
     The engine counts the mutants with and without the exemption comments, so the count is
-    the engine's own, whatever form the comment takes.
+    the engine's own, whatever form the comment takes. An exemption that the function had
+    at the base does not count.
     """
-    from mutmut.mutation.file_mutation import mutate_file_contents
     from mutmut.utils.format_utils import make_mutant_key
 
     found = []
     for path, functions in sorted(changed_sources(root, base, revision, scope).items()):
-        source = git(root, "show", f"{revision}:{path.as_posix()}").decode("utf-8")
-        kept = mutate_file_contents(path.as_posix(), source)
-        plain = mutate_file_contents(path.as_posix(), strip_exemptions(source))
-        before = Counter(name.rpartition("__mutmut_")[0] for name in plain.mutant_names)
-        after = Counter(name.rpartition("__mutmut_")[0] for name in kept.mutant_names)
+        name = path.as_posix()
+        source = git(root, "show", f"{revision}:{name}").decode("utf-8")
+        removed, kept, plain = exempted(name, source)
+        had = git(root, "ls-tree", "--name-only", base, "--", name).strip()
+        if had:
+            removed -= exempted(name, git(root, "show", f"{base}:{name}").decode("utf-8"))[0]
         if isinstance(functions, set):
-            wanted = {make_mutant_key(name, owner or None) for owner, name in functions}
-            if wanted <= set(after):  # Otherwise the planner takes the whole file.
-                before = Counter({key: before[key] for key in wanted})
+            wanted = {make_mutant_key(function, owner or None) for owner, function in functions}
+            if wanted <= set(kept):  # Otherwise the planner takes the whole file.
+                removed = Counter({key: removed[key] for key in wanted})
         comments = reasons(source)
-        for key in sorted(before):
-            removed = before[key] - after[key]
-            if removed > 0:
+        for key in sorted(removed):
+            if removed[key] > 0:
                 lines = [
-                    plain.source_span_by_mutant_name[name].start_line
-                    for name in plain.mutant_names
-                    if name.rpartition("__mutmut_")[0] == key
+                    plain.source_span_by_mutant_name[mutant].start_line
+                    for mutant in plain.mutant_names
+                    if mutant.rpartition("__mutmut_")[0] == key
                 ]
                 why = [text for line, text in comments if min(lines) <= line <= max(lines)]
                 found.append(
-                    f"{path.as_posix()} {key}: {removed} mutants; reason: "
+                    f"{name} {key}: {removed[key]} mutants; reason: "
                     f"{'; '.join(why) or 'no reason given'}"
                 )
     return found
+
+
+def exempted(name: str, source: str) -> tuple[Counter[str], Counter[str], Any]:
+    """Return each function's exempted mutants, its mutants, and the engine's plain result."""
+    from mutmut.mutation.file_mutation import mutate_file_contents
+
+    plain = mutate_file_contents(name, strip_exemptions(source))
+    kept = Counter(
+        m.rpartition("__mutmut_")[0] for m in mutate_file_contents(name, source).mutant_names
+    )
+    every = Counter(m.rpartition("__mutmut_")[0] for m in plain.mutant_names)
+    return every - kept, kept, plain
 
 
 def reasons(source: str) -> list[tuple[int, str]]:
