@@ -24,6 +24,8 @@ Follow these rules in every pull request review, so that reviews end. They take 
    | 6 | Stop patching. Rework or split the pull request. |
 
    Minor findings never block.
+
+   A low-risk pull request gets at most two rounds. A pull request is low-risk when it changes only documentation, or only test files, and touches no protected path. In its round 2, only high findings block, and after round 2 nothing blocks: file the rest.
 3. Severity:
    - High: wrong results, data loss, a security or exposure gap, a crash or hang on a normal path, or a broken build or gate.
    - Significant: wrong behaviour on a less common path, a missing test for claimed behaviour, or a doc that contradicts the code.
