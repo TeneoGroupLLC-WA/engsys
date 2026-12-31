@@ -174,7 +174,7 @@ Mutation tests on every pull request can take long. A faster plan tests only wha
 
 This is the [recommended test plan](ci-cd.md#test-plan-by-event). The [mutation contract](mutation.md) defines each scope. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
 
-The starter workflow tests all of the code on every run, so it needs no weekly run. To test only what changed, you need more than a new trigger. The plan, the score check, the gate, and the release check must accept a run that selects no mutants, which the starter's score check refuses. engsys's `ci/` scripts and its mutation commands do this, so start from them.
+The starter workflow tests all of the code on every run, so it needs no weekly run. To test only what changed, you need more than a new trigger. The plan, the score check, the gate, and the release check must accept a run that selects no mutants, which the starter's score check refuses. engsys's `ci/` scripts and its mutation commands do this, but they only work on engsys itself: `src/engsys/scope.py` names engsys's own source folders, and the commands refuse any mutation engine settings but engsys's. Another repository copies their approach into its own CI: plan the changed functions from the pull request's base and head, score only those mutants, and allow one survivor, which an exemption that the pull request adds uses up. The [mutation contract](mutation.md) defines each rule. Read `src/engsys/scope.py` and `src/engsys/mutation.py` for the details.
 
 To add the weekly run:
 
