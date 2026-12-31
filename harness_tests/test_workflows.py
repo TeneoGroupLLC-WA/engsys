@@ -287,6 +287,12 @@ def test_ci_refuses_a_run_from_another_branch_before_any_checkout():
     assert refusal("pull_request", "refs/pull/1/merge") == 0
     # No step overrides the implicit success() condition, so a refusal stops the job.
     assert all("if" not in item for item in route["steps"])
+    # A queue group with a fork's code fails before Route, so no code job starts.
+    names = [item.get("name") for item in route["steps"]]
+    group = route["steps"][names.index("Refuse a queue group that holds a fork's code")]
+    assert names.index("Refuse a queue group that holds a fork's code") < names.index("Route")
+    assert group["run"] == "python3 -I trusted/ci/queue_entry.py --group"
+    assert route["permissions"] == {"contents": "read", "pull-requests": "read"}
 
 
 def test_no_ci_job_or_step_continues_on_error():

@@ -5,9 +5,8 @@ It fetches the pull request's head and the base branch into a fresh bare reposit
 with the system and global Git configuration ignored, then writes the head's regular
 files into a directory straight from Git objects: no checkout, so no filters, text
 conversion, LFS, hooks, symbolic links or submodules. It prints ``merge-base=<sha>``
-for ``$GITHUB_OUTPUT``. With ``--queue-ref`` it fetches a merge queue commit from its queue
-branch in place of a pull request's head. With ``--local`` it only writes a commit's files
-from an existing repository, for the default branch's own data checks.
+for ``$GITHUB_OUTPUT``. With ``--local`` it only writes a commit's files from an existing
+repository, for the default branch's own data checks.
 """
 
 from __future__ import annotations
@@ -25,7 +24,6 @@ from pathlib import Path, PurePosixPath
 SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", re.ASCII)
 BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,255}", re.ASCII)
-QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/[A-Za-z0-9._/-]{1,255}", re.ASCII)
 REGULAR = {b"100644", b"100755"}
 MAX_FILES = 100_000
 MAX_BYTES = 512 * 1024 * 1024
@@ -215,7 +213,9 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
         ):
             raise FetchError("Give --repository and one of --pull or --queue-ref, or --local.")
         if args.queue_ref is not None:
-            if not QUEUE_REF.fullmatch(args.queue_ref) or ".." in args.queue_ref:
+            # A merge queue commit is fetched from its queue branch in place of a head.
+            queue = r"refs/heads/gh-readonly-queue/[A-Za-z0-9._/-]{1,255}"
+            if not re.fullmatch(queue, args.queue_ref, re.ASCII) or ".." in args.queue_ref:
                 raise FetchError("Invalid merge queue branch.")
             source = args.queue_ref
         elif args.pull < 1:

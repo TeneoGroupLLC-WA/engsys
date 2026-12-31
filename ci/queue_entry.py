@@ -8,6 +8,12 @@ commit is a merge whose second parent is the pull request's current head. The qu
 use merge commits. It prints ``pull=`` and ``head=`` lines for ``$GITHUB_OUTPUT``, so the
 check can then judge that head and its approvals exactly as on the pull request.
 
+With ``--group`` it checks the whole queue group instead: a queue commit also holds the
+pull requests ahead of it in the queue. It walks the queue commits back to the default
+branch and fails unless every head that they merge is the head of an open pull request
+from this repository. A fork's code then never reaches the repository's own runners from
+the queue (#250). On any other event it checks nothing. It prints only to standard error.
+
 It uses only the standard library and runs with ``python3 -I`` from the default branch.
 """
 
@@ -18,13 +24,14 @@ import os
 import re
 import sys
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", re.ASCII)
 SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/(.+)/pr-([1-9][0-9]{0,9})-([0-9a-f]{40})")
 API = "https://api.github.com"
 Fetch = Callable[[str], object]
+MAX_GROUP = 100
 
 
 class QueueError(Exception):
@@ -84,14 +91,77 @@ def entry(environ: Mapping[str, str], fetch: Fetch) -> tuple[int, str]:
     return pull, head
 
 
-def main(environ: Mapping[str, str] | None = None, fetch: Fetch | None = None) -> int:
+def ours(fetch: Fetch, repository: str, head: str) -> bool:
+    """True if ``head`` is the current head of an open pull request from this repository."""
+    pulls = fetch(f"/repos/{repository}/commits/{head}/pulls")
+    if not isinstance(pulls, list):
+        raise QueueError("GitHub returned an unexpected pull request list.")
+    for item in pulls:
+        if (
+            field(item, "state") == "open"
+            and field(item, "head", "sha") == head
+            and field(item, "head", "repo", "full_name").lower() == repository.lower()
+        ):
+            return True
+    return False
+
+
+def group(environ: Mapping[str, str], fetch: Fetch) -> int:
+    """Check every queue commit from the run's back to the default branch; return the count."""
+    repository = environ.get("GITHUB_REPOSITORY", "")
+    default = environ.get("ENGSYS_DEFAULT_BRANCH", "")
+    sha = environ.get("ENGSYS_QUEUE_SHA", "")
+    if not REPOSITORY.fullmatch(repository) or not default or not SHA.fullmatch(sha):
+        raise QueueError("Missing or invalid repository, default branch or queue commit.")
+    for count in range(MAX_GROUP + 1):
+        compare = fetch(f"/repos/{repository}/compare/{default}...{sha}")
+        if field(compare, "status") in {"identical", "behind"}:
+            if count == 0:
+                raise QueueError("The queue commit is already on the default branch.")
+            return count
+        commit = fetch(f"/repos/{repository}/commits/{sha}")
+        parents = commit.get("parents") if isinstance(commit, dict) else None
+        if not isinstance(parents, list) or len(parents) != 2:
+            raise QueueError(
+                "A queue commit is not a merge commit. Use merge commits in the queue."
+            )
+        head = field(parents[1], "sha")
+        if not SHA.fullmatch(head) or not ours(fetch, repository, head):
+            raise QueueError(
+                f"The queue group merges {head}, which is not the head of an open pull request "
+                "from this repository. A fork's code cannot run in the queue yet (#250)."
+            )
+        sha = field(parents[0], "sha")
+        if not SHA.fullmatch(sha):
+            raise QueueError("GitHub returned an invalid parent commit.")
+    raise QueueError(f"The queue group is longer than {MAX_GROUP} pull requests.")
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    environ: Mapping[str, str] | None = None,
+    fetch: Fetch | None = None,
+) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
     environ = os.environ if environ is None else environ
     try:
+        if args not in ([], ["--group"]):
+            raise QueueError("The only option is --group.")
+        if args and environ.get("GITHUB_EVENT_NAME") != "merge_group":
+            print("Not a merge queue run: no queue group to check.", file=sys.stderr)
+            return 0
         if fetch is None:
             token = environ.get("GITHUB_TOKEN", "")
             if not token:
                 raise QueueError("GITHUB_TOKEN is required to read the pull request.")
             fetch = github(token)
+        if args:
+            count = group(environ, fetch)
+            print(
+                f"The queue group holds {count} pull requests, all from this repository.",
+                file=sys.stderr,
+            )
+            return 0
         pull, head = entry(environ, fetch)
     except (QueueError, OSError, ValueError) as error:
         print(f"Queue check failed: {error}", file=sys.stderr)

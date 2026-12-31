@@ -57,6 +57,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      # Only the queue group check reads pull requests.
+      pull-requests: read
     outputs:
       data-runner: ${{ steps.route.outputs.data-runner }}
       pull-request-source: ${{ steps.route.outputs.pull-request-source }}
@@ -99,6 +101,15 @@ jobs:
       - name: Pin the default branch's commit
         id: pin
         run: echo "trusted-sha=$(git -C trusted rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
+      # The queue group holds the pull requests ahead of this one too. Until #250 decides
+      # where a fork's code runs, a group with any of it fails here, before any job runs it.
+      # On any other event it only says so.
+      - name: Refuse a queue group that holds a fork's code
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+        run: python3 -I trusted/ci/queue_entry.py --group
       - name: Route
         id: route
         env:

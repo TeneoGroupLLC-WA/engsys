@@ -242,14 +242,17 @@ QUEUE = "refs/heads/gh-readonly-queue/main/pr-7-" + "a" * 40
 
 def test_fetch_main_reads_a_merge_queue_commit(tmp_path, origin, capsys):
     root, base, head = origin
-    run_git(root, "update-ref", QUEUE, head)
+    # A queue commit is its own merge commit, so its SHA differs from the pull request's head.
+    tree = run_git(root, "rev-parse", f"{head}^{{tree}}")
+    queued = run_git(root, "commit-tree", tree, "-p", base, "-p", head, "-m", "queue")
+    run_git(root, "update-ref", QUEUE, queued)
     arguments = [
         "--repository",
         "example-org/example",
         "--queue-ref",
         QUEUE,
         "--head",
-        head,
+        queued,
         "--base-branch",
         "main",
         "--git-dir",
@@ -262,6 +265,12 @@ def test_fetch_main_reads_a_merge_queue_commit(tmp_path, origin, capsys):
     assert fetch_subject.main(arguments) == 0
     assert capsys.readouterr().out == f"merge-base={base}\n"
     assert (tmp_path / "q" / "src" / "app.py").is_file()
+    # The pull request's ref does not hold the queue commit, so reading it in its place fails.
+    pull = [*arguments]
+    pull[2:4] = ["--pull", "7"]
+    pull[pull.index("--git-dir") + 1] = str(tmp_path / "p.git")
+    assert fetch_subject.main(pull) == 1
+    assert "The head moved" in capsys.readouterr().err
     for ref in ("refs/heads/main", "refs/heads/gh-readonly-queue/../main", "refs/pull/7/head"):
         bad = [*arguments]
         bad[3] = ref

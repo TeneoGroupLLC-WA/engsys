@@ -1,6 +1,8 @@
 """Check that the data-only lane's workflow runs only from the default branch's copy."""
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -78,7 +80,8 @@ def checks_problems(data: dict) -> list[str]:
             problems.append(f"{job} steps differ")
     for job, body in jobs.items():
         allowed = {"contents": "read"}
-        if job == "thresholds":
+        # Protected changes reads reviews, and Route's queue group check reads pull requests.
+        if job in {"thresholds", "route"}:
             allowed["pull-requests"] = "read"
         permissions = body.get("permissions")
         if not isinstance(permissions, dict) or not permissions.items() <= allowed.items():
@@ -127,9 +130,32 @@ def test_file_checks_refuse_a_run_from_another_branch_before_any_checkout():
     # A merge queue run must be for the default branch, compared exactly.
     assert 'if os.environ["QUEUE_BASE"] != default:' in steps[0]["run"]
     assert steps[0]["env"]["QUEUE_BASE"] == "${{ github.event.merge_group.base_ref }}"
-    assert steps[3]["env"]["ENGSYS_ALLOWED_EVENTS"] == (
+    group = steps[3]
+    assert group["name"] == "Refuse a queue group that holds a fork's code"
+    assert group["run"] == "python3 -I trusted/ci/queue_entry.py --group" and "if" not in group
+    assert group["env"]["ENGSYS_QUEUE_SHA"] == "${{ github.event.merge_group.head_sha }}"
+    assert steps[4]["env"]["ENGSYS_ALLOWED_EVENTS"] == (
         "merge_group,pull_request_target,push,schedule,workflow_dispatch"
     )
+
+
+def refusal(event: str, ref: str, queue_base: str = "", default: str = "main") -> int:
+    """Run the guard's script as the workflow would, and return its exit status."""
+    script = workflow()["jobs"]["route"]["steps"][0]["run"]
+    env = {"PATH": os.environ["PATH"], "EVENT": event, "REF": ref, "DEFAULT": default}
+    env["QUEUE_BASE"] = queue_base
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
+
+
+def test_the_guard_accepts_only_a_queue_run_for_the_default_branch():
+    queue = "refs/heads/gh-readonly-queue/main/pr-7-" + "a" * 40
+    assert refusal("merge_group", queue, "refs/heads/main") == 0
+    for base in ("refs/heads/prod", "refs/heads/Main", "main", ""):
+        assert refusal("merge_group", queue, base) == 1, base
+    assert refusal("pull_request_target", "refs/heads/main") == 0
+    for event in ("push", "schedule", "workflow_dispatch"):
+        assert refusal(event, "refs/heads/main") == 0, event
+        assert refusal(event, queue, "refs/heads/main") == 1, event
 
 
 def test_each_event_reads_its_own_files():
@@ -153,6 +179,10 @@ def test_each_event_reads_its_own_files():
     assert "--local --git-dir trusted/.git" in local["run"]
     suppressions = steps["List new suppressions for the reviewer"]
     assert "github.event_name == 'pull_request_target'" in suppressions["if"]
+    # A queue run's secret scan reads the commits up to the queue commit.
+    assert steps["Run the check"]["env"]["HEAD"] == (
+        "${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}"
+    )
     check = steps["Run the check"]["run"]
     assert '{ [ "$EVENT" = pull_request_target ] || [ "$EVENT" = merge_group ]; }' in check
     assert '--range "$BASE..$HEAD"' in check and "--git-dir trusted/.git --range=--all" in check
