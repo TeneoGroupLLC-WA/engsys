@@ -173,6 +173,21 @@ def test_thresholds_compare_with_the_merge_base():
     assert '--base "$RUNNER_TEMP/base-gates.toml"' in check
 
 
+def test_protected_changes_read_main_s_list_and_never_run_on_a_review():
+    job = workflow()["jobs"]["thresholds"]
+    assert job["name"] == "Protected changes"
+    step = job["steps"][-1]
+    # The list comes from main's checkout, and the diff from the merge base to the head.
+    assert "--protected trusted/ci/protected.toml" in step["run"]
+    assert '--git-dir "$RUNNER_TEMP/subject.git"' in step["run"]
+    assert '--merge-base "$BASE"' in step["run"]
+    assert step["env"]["BASE"] == "${{ steps.fetch.outputs.merge-base }}"
+    assert step["env"]["ENGSYS_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    # A review event would run the pull request's own copy of a workflow, so none is used.
+    events = workflow()[True]
+    assert "pull_request_review" not in events and "pull_request" not in events
+
+
 def fixed_runner(jobs):
     jobs["format"]["runs-on"] = "ubuntu-26.04"
 

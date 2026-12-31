@@ -48,7 +48,7 @@ A pull request can edit the code lane's workflow, because the code lane runs the
 - The gate runs `main`'s copy of its script, `ci/gate.py`. That script lists the jobs that each gate must always see. A pull request that removes one of those jobs fails its own gate.
 - The coverage and mutation thresholds come from `main`'s `ci/gates.toml`, not from the pull request.
 - A change to a workflow, to `ci/`, or to the coverage and mutation code needs a code owner's approval.
-- A pull request that lowers a threshold fails `Threshold changes` until a maintainer whom the repository names for this, in an Actions variable, approves it.
+- A pull request that lowers a threshold, or changes a protected file such as a workflow, a gate script, the test settings or a test tool's version, fails `Protected changes` until a person whom the repository names for this, in an Actions variable, approves its current commit. The list of protected files comes from `main`, so a pull request cannot shorten it.
 
 Because the gate runs `main`'s copy of the script, removing a job takes two pull requests. The first removes the job from the script's list. After it merges, the second removes the job from the workflow.
 
@@ -78,7 +78,7 @@ These tables show what each check does on the three events. "Runs" means that th
 | `Security lint (Bandit)` | Finds code patterns that often cause security bugs | Runs | Runs | Runs |
 | `Dependency vulnerabilities (pip-audit)` | Makes sure that no locked dependency has a known vulnerability. It reads the lockfile and installs nothing. | Runs | Runs | Runs |
 | `Secret scan (Gitleaks)` | Finds passwords, keys and tokens. On a pull request it scans the files and each of the pull request's commits, so that a secret that a later commit removed is still found. On another event it scans the whole history. | Runs | Runs | Runs |
-| `Threshold changes` | Fails if the change lowers or removes a threshold in `ci/gates.toml`, unless a maintainer whom the repository names for this approved the current commit | Runs | Skipped, because a push carries changes that already passed it | Skipped, for the same reason |
+| `Protected changes` | Fails if the change lowers or removes a threshold in `ci/gates.toml`, or adds, edits, deletes or renames a path in `main`'s `ci/protected.toml`, unless a person whom the repository names for this approved the current commit | Runs | Skipped, because a push carries changes that already passed it | Skipped, for the same reason |
 | `File checks gate` | Passes only if every job above passed, or was skipped where the table allows it | Runs | Runs | Runs |
 
 ### Tests and quality gate

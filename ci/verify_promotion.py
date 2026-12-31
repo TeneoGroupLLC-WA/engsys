@@ -78,15 +78,15 @@ FILE_CHECK_JOBS = frozenset(
         "Security lint (Bandit)",
         "Dependency vulnerabilities (pip-audit)",
         "Secret scan (Gitleaks)",
-        "Threshold changes",
+        "Protected changes",
         "File checks gate",
     }
 )
 # A mutation job is skipped when the plan has no mutants. Mutation score still runs.
 MAY_SKIP = re.compile(r"Mutation tests( \(.*\))?")
-# Threshold changes runs only on a pull request into the default branch, so a release
+# Protected changes runs only on a pull request into the default branch, so a release
 # skips it, and File checks gate allows that skip.
-FILE_CHECKS_MAY_SKIP = re.compile(r"Threshold changes")
+FILE_CHECKS_MAY_SKIP = re.compile(r"Protected changes")
 # Each lane's workflow, the event of a release's run of it, its expected jobs, and the jobs
 # that may be skipped.
 LANES = (
