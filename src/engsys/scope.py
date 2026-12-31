@@ -44,10 +44,22 @@ def ranged_lines(lines: list[bytes]) -> set[int]:
 
 def module_functions(source: bytes) -> tuple[Symbols, str]:
     """Return mutable units and the remaining module structure independently."""
+    units, structure, _ = module_units(source)
+    return units, structure
+
+
+def exemption_marks(source: bytes) -> Symbols:
+    """Return each function's exemption comments and the lines that ranges cover in it."""
+    return module_units(source)[2]
+
+
+def module_units(source: bytes) -> tuple[Symbols, str, Symbols]:
+    """Return the units, the module structure, and each unit's exemption marks."""
     tree = ast.parse(source)
     lines = source.splitlines()
     covered = ranged_lines(lines)
     units: Symbols = {}
+    marks: Symbols = {}
 
     def record(owner: str, function: Function) -> None:
         key = (owner, function.name)
@@ -62,7 +74,8 @@ def module_functions(source: bytes) -> tuple[Symbols, str]:
         ]
         # A range that starts or ends outside the function can still cover its lines.
         inside = [number - start for number in range(start, end + 1) if number in covered]
-        units[key] = ast.dump(function) + repr(exempt) + repr(inside)
+        marks[key] = repr(exempt) + repr(inside)
+        units[key] = ast.dump(function) + marks[key]
 
     body = []
     for node in tree.body:
@@ -81,7 +94,7 @@ def module_functions(source: bytes) -> tuple[Symbols, str]:
             node.body = members
         body.append(node)
     tree.body = body
-    return units, ast.dump(tree)
+    return units, ast.dump(tree), marks
 
 
 def pragma_lines(source: bytes) -> list[bytes]:

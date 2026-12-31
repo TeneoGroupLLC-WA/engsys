@@ -30,7 +30,7 @@ from .evidence import (
     object_data,
     read_json,
 )
-from .scope import SOURCE_DIRS, changed_sources
+from .scope import SOURCE_DIRS, changed_sources, exemption_marks
 from .workspace import checkout_identity, git, snapshot, snapshot_commit
 
 Invoke = Callable[[Path, tuple[str, ...]], int]
@@ -498,9 +498,21 @@ def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
         name = path.as_posix()
         source = git(root, "show", f"{revision}:{name}").decode("utf-8")
         removed, kept, plain = exempted(name, source)
+        # A function whose exemption comments did not change keeps the exemptions that it
+        # had. One whose comments changed in any way counts all of them. A base that the
+        # engine cannot read counts as having none.
         had = git(root, "ls-tree", "--name-only", base, "--", name).strip()
-        if had:
-            removed -= exempted(name, git(root, "show", f"{base}:{name}").decode("utf-8"))[0]
+        old = git(root, "show", f"{base}:{name}") if had else b""
+        marks = exemption_marks(source.encode("utf-8"))
+        try:
+            earlier = exemption_marks(old) if old else {}
+            before = exempted(name, old.decode("utf-8"))[0] if old else Counter()
+        except Exception:  # noqa: BLE001 - any failure on the base counts it as none
+            earlier, before = {}, Counter()
+        for owner, function in marks:
+            key = make_mutant_key(function, owner or None)
+            if marks[(owner, function)] == earlier.get((owner, function)):
+                removed[key] = max(removed[key] - before[key], 0)
         if isinstance(functions, set):
             wanted = {make_mutant_key(function, owner or None) for owner, function in functions}
             if wanted <= set(kept):  # Otherwise the planner takes the whole file.

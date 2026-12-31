@@ -530,3 +530,26 @@ def test_a_moved_exemption_range_counts_for_the_function_that_gains_it(tmp_path)
     root, base, head = exempting_history(tmp_path, before, after)
     found = exemptions(root, "functions", base, head)
     assert len(found) == 1 and found[0].startswith("src/engsys/sample.py x_b: ")
+
+
+def test_an_exemption_moved_within_a_function_counts_in_full(tmp_path):
+    before = (
+        b"def a(x, y):\n    z = x or y  # pragma: no mutate - old\n    w = z and y\n    return w\n"
+    )
+    after = (
+        b"def a(x, y):\n    z = x or y\n    w = z and y  # pragma: no mutate - new\n    return w\n"
+    )
+    root, base, head = exempting_history(tmp_path, before, after)
+    found = exemptions(root, "functions", base, head)
+    assert len(found) == 1
+    assert found[0].startswith("src/engsys/sample.py x_a: ")
+    assert found[0].endswith(" mutants; reason: new")
+
+
+def test_a_base_that_the_engine_cannot_read_counts_as_having_no_exemptions(tmp_path):
+    before = b"def a(x):\n    # pragma: no mutate start\n    return x\n"
+    after = b"def a(x):\n    z = x  # pragma: no mutate - one\n    return z\n"
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head) == [
+        "src/engsys/sample.py x_a: 1 mutants; reason: one"
+    ]
