@@ -25,17 +25,17 @@ Selection = dict[Path, set[tuple[str, str]] | str]
 PRAGMA = re.compile(rb"no\s*mutate", re.IGNORECASE)
 
 
-def range_marker(line: bytes) -> bytes | None:
+def range_marker(line: bytes) -> str | None:
     """Return start or end for a range marker, read as the engine reads it, or None.
 
     The engine takes a range marker only from a comment alone on its line, whose first word
     after "no mutate" is start or end. An inline one is a line exemption.
     """
-    text = line.strip()
-    if not text.startswith(b"#") or b"# pragma:" not in text or b"no mutate" not in text:
+    text = line.decode("utf-8", "replace").lstrip("\ufeff").strip()
+    if not text.startswith("#") or "# pragma:" not in text or "no mutate" not in text:
         return None
-    words = text.partition(b"no mutate")[2].strip().lstrip(b": ").split(b",", 1)[0].split()
-    return words[0] if words and words[0] in (b"start", b"end") else None
+    words = text.partition("no mutate")[2].strip().lstrip(": ").split(",", 1)[0].split()
+    return words[0] if words and words[0] in ("start", "end") else None
 
 
 def ranged_lines(lines: list[bytes]) -> set[int]:
@@ -44,7 +44,7 @@ def ranged_lines(lines: list[bytes]) -> set[int]:
     opened = None
     for number, line in enumerate(lines, 1):
         mark = range_marker(line)
-        if mark == b"start":
+        if mark == "start":
             opened = number
         elif mark and opened is not None:
             covered.update(range(opened, number + 1))
