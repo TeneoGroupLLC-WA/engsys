@@ -1,6 +1,6 @@
 # CI/CD guidance
 
-Status: proposed. This page sets the rules every repository that engsys serves follows to build, test, promote, and deploy code. It says what must be true, not which jobs a repository has. Each repository records how it follows these rules in its own document. The pull request that implements this page updates the [technical design](technical-design.md), [architecture](architecture.md), [deployment](deployment.md), and [VM runner](vm-runners.md) contracts where it changes them.
+Status: proposed. The [pipeline standard](pipeline.md) sets the stages, the goals and the 27 gates of the path from a pull request to production, and it wins if this page disagrees. This page sets the rules for runners, lanes and trust that every repository that engsys serves follows to build, test, promote, and deploy code. It says what must be true, not which jobs a repository has. Each repository records how it follows these rules in its own document. The pull request that implements this page updates the [technical design](technical-design.md), [architecture](architecture.md), [deployment](deployment.md), and [VM runner](vm-runners.md) contracts where it changes them.
 
 ## The rule
 
@@ -19,7 +19,7 @@ A pull request controls its own workflow file. A job in a `pull_request` workflo
 
 ## Human oversight
 
-Human attention is scarce, so people approve only what is high-risk. The pipeline's own controls are mechanical: the gates, the threshold check, code owner review of restricted paths, and the release check. A repository can add an automated reviewer as a layer on top of the pipeline. engsys does not include one, and nothing in the pipeline depends on one. Without a reviewer, a person approves every pull request to the default branch. With one, the reviewer approves every pull request to the default branch, and a person is added on top of it for restricted paths and escalations, never instead of it. Otherwise a restricted change could merge with no review.
+The pipeline works the same way for people only, for people with AI agents, and for AI agents only. The [ways of working](pipeline.md#ways-of-working) differ only in who reviews and which extra gates a repository adds. In every way of working, a person decides releases, protected changes, lower thresholds, exceptions, and the list of gates that do not apply. Human attention is scarce, so people approve only what is high-risk. The pipeline's own controls are mechanical: the gates, the threshold check, code owner review of restricted paths, and the release check. A repository can add an automated reviewer as a layer on top of the pipeline. engsys does not include one, and nothing in the pipeline depends on one. Without a reviewer, a person approves every pull request to the default branch. With one, the reviewer approves every pull request to the default branch, and a person is added on top of it for restricted paths and escalations, never instead of it. Otherwise a restricted change could merge with no review.
 
 | Change | Who approves, without an automated reviewer | Who approves, with one |
 | --- | --- | --- |
@@ -281,7 +281,7 @@ Every job of a covered repository must run correctly on both kinds of runner: th
 
 ## Test plan by event
 
-We recommend this test plan. [The gates](gates.md) explains it in full, with each check for each event. Each event runs what it needs, and a release trusts no earlier result:
+We recommend this test plan, which follows the [pipeline standard](pipeline.md). [The gates](gates.md) explains it in full, with each check for each event. Each event runs what it needs, and a release trusts no earlier result:
 
 | Event | What runs |
 | --- | --- |
