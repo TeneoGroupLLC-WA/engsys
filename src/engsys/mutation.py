@@ -461,7 +461,9 @@ def event_scope(root: Path, environ: dict[str, str]) -> tuple[str, str | None]:
 
 def strip_exemptions(source: str) -> str:
     """Blank every exemption comment, as the engine reads them, keeping each line's length."""
-    lines = source.splitlines(keepends=True)
+    # Split the lines as the tokenizer reads them: str.splitlines also splits on a form feed
+    # and on Unicode line separators, which would misalign the token rows.
+    lines = io.StringIO(source).readlines()
     tokens = tokenize.generate_tokens(io.StringIO(source).readline)
     for token in tokens:
         if token.type == tokenize.COMMENT and exemption_reason(token.string) is not None:
