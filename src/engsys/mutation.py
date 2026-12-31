@@ -461,7 +461,9 @@ def event_scope(root: Path, environ: dict[str, str]) -> tuple[str, str | None]:
 
 def strip_exemptions(source: str) -> str:
     """Blank every exemption comment, as the engine reads them, keeping each line's length."""
-    lines = source.splitlines(keepends=True)
+    # Split the lines as the tokenizer reads them: str.splitlines also splits on a form feed
+    # and on Unicode line separators, which would misalign the token rows.
+    lines = io.StringIO(source).readlines()
     tokens = tokenize.generate_tokens(io.StringIO(source).readline)
     for token in tokens:
         if token.type == tokenize.COMMENT and exemption_reason(token.string) is not None:
@@ -504,7 +506,12 @@ def exemptions(root: Path, scope: str, base: str, revision: str) -> list[str]:
         # engine cannot read counts as having none.
         had = git(root, "ls-tree", "--name-only", base, "--", name).strip()
         old = git(root, "show", f"{base}:{name}") if had else b""
-        marks = exemption_marks(source.encode("utf-8"))
+        try:
+            marks = exemption_marks(source.encode("utf-8"))
+        except EvidenceError:
+            # Several functions of one name, such as typing.overload declarations, have no
+            # identity to compare with the base, so every exemption in the file counts.
+            marks = {}
         try:
             earlier = exemption_marks(old) if old else {}
             before = exempted(name, old.decode("utf-8"))[0] if old else Counter()
