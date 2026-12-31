@@ -23,10 +23,10 @@ uv run --locked engsys dependency-audit
 uv run --locked engsys secret-scan
 uv run --locked engsys unit --report .engsys/coverage.json
 uv run --locked engsys coverage --report .engsys/coverage.json
-uv run --locked engsys mutation --report .engsys/mutation.json
+uv run --locked engsys mutation --trusted . --report .engsys/mutation.json
 ```
 
-Run unit tests before coverage to create fresh evidence. The thresholds are 90% line coverage and 85% mutation score. A full mutation run works on a copy of the source checkout. For a committed diff, run `engsys mutation --scope functions --base <full-base-sha> --report .engsys/mutation.json`. Use `--scope files` for the whole-changed-file backstop. Use the same scope and base with `mutation-score` to recompute the plan before reading a saved report. `--shards` and `--parallel` default to one.
+Run unit tests before coverage to create fresh evidence. The thresholds are 90% line coverage and 85% mutation score. A full mutation run works on a copy of the source checkout. For a committed diff, run `engsys mutation --scope functions --base <full-base-sha> --trusted . --report .engsys/mutation.json`. Use `--scope files` for the whole-changed-file backstop. Use the same scope, base and `--trusted` checkout with `mutation-score` to recompute the plan before reading a saved report. `--shards` and `--parallel` default to one.
 
 Two workflows check every pull request, push to `main`, and weekly run, one for each lane. `File checks` (`data-checks.yml`) reads the files as data and never runs them. `Tests and quality` (`ci.yml`) runs the code on the VM pool, or on GitHub-hosted runners for a fork's pull request. The `main` ruleset requires each workflow's gate, `File checks gate` and `Tests and quality gate`, and each gate fails unless every job it needs passed. Each job still reports its own check, so a failure shows which check failed. A release, the pull request into `prod`, needs both gates too, from its own runs. [The gates](docs/gates.md) explains each one. [CI/CD for engsys](docs/ci-cd-engsys.md)
 

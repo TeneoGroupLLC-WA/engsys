@@ -267,7 +267,7 @@ jobs:
         run: >-
           uv run --locked --project ../trusted engsys mutation-plan --plan "$RUNNER_TEMP/plan.json"
           --scope "$SCOPE" --min-mutants "$MIN_MUTANTS" --shards-per-job "$PER_JOB"
-          --max-jobs "$MAX_JOBS" >> "$GITHUB_OUTPUT"
+          --max-jobs "$MAX_JOBS" --trusted ../trusted >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutation-plan-${{ github.run_attempt }}
@@ -340,7 +340,7 @@ jobs:
           SCOPE: ${{ needs.plan.outputs.scope }}
           BASE: ${{ needs.plan.outputs.base }}
         run: |
-          set -- --plan "$RUNNER_TEMP/plan/plan.json" --fragments "$RUNNER_TEMP/fragments" --scope "$SCOPE" --report "$RUNNER_TEMP/mutation.json"
+          set -- --plan "$RUNNER_TEMP/plan/plan.json" --fragments "$RUNNER_TEMP/fragments" --scope "$SCOPE" --report "$RUNNER_TEMP/mutation.json" --trusted ../trusted
           if [ -n "$BASE" ]; then set -- "$@" --base "$BASE"; fi
           mkdir -p "$RUNNER_TEMP/fragments"
           uv run --locked --project ../trusted engsys mutation-merge "$@"

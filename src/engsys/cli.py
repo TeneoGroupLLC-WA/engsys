@@ -239,7 +239,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     merged.add_argument("--base")
     merged.add_argument("--report", type=Path, required=True)
     for name in ("mutation", "mutation-score", "mutation-plan", "mutation-merge"):
-        commands.choices[name].add_argument("--trusted", type=Path)
+        commands.choices[name].add_argument("--trusted", type=Path, required=True)
     commands.add_parser("runner-target")
     config = commands.add_parser("config")
     config.add_argument("--env-file", type=Path)
@@ -350,6 +350,10 @@ def execute(args: argparse.Namespace, root: Path) -> int:
     exempted = mutation.exemptions(
         root, args.scope, str(args.base), str(results["revision"]), args.trusted
     )
+    for name in mutation.unlisted_files(
+        root, str(args.base), str(results["revision"]), args.trusted
+    ):
+        print(f"Mutation: not scored, in no listed folder: {literal(name)}")
     for name, outcome in left.items():
         print(f"Mutation: {outcome}: {name}")
     for line in exempted:

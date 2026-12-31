@@ -60,7 +60,7 @@ def test_layout_rejects_invalid_settings(arguments):
 def test_plan_round_trips_and_detects_tampering(tmp_path, repo, monkeypatch):
     root, base, head = repo
     monkeypatch.setenv("GITHUB_SHA", head)
-    plan, jobs = plan_layout(root, tmp_path / "plan", "files", base, (1, 2, 1))
+    plan, jobs = plan_layout(root, tmp_path / "plan", "files", base, (1, 2, 1), root)
     assert len(plan.shards) == 2 and jobs == 1
     data = json.loads(json.dumps(plan_data(plan)))
     assert load_plan(data) == plan
@@ -85,7 +85,7 @@ def test_plan_round_trips_and_detects_tampering(tmp_path, repo, monkeypatch):
     del without_base["base"]
     with pytest.raises(EvidenceError, match="malformed"):
         load_plan(without_base)
-    empty, jobs = plan_layout(root, tmp_path / "empty", "files", head, (1, 2, 1))
+    empty, jobs = plan_layout(root, tmp_path / "empty", "files", head, (1, 2, 1), root)
     assert empty.shards == () and jobs == 0
     assert load_plan(plan_data(empty)) == empty
 
@@ -93,7 +93,7 @@ def test_plan_round_trips_and_detects_tampering(tmp_path, repo, monkeypatch):
 def test_job_shards_bounds(tmp_path, repo, monkeypatch):
     root, base, head = repo
     monkeypatch.setenv("GITHUB_SHA", head)
-    plan, _ = plan_layout(root, tmp_path / "plan", "files", base, (1, 3, 5))
+    plan, _ = plan_layout(root, tmp_path / "plan", "files", base, (1, 3, 5), root)
     count = len(plan.shards)
     assert count > 3
     assert job_shards(plan, 0, 3) == range(0, 3)
@@ -106,7 +106,7 @@ def test_job_shards_bounds(tmp_path, repo, monkeypatch):
 def test_run_job_runs_only_its_shards_in_fresh_workspaces(tmp_path, repo, monkeypatch):
     root, base, head = repo
     monkeypatch.setenv("GITHUB_SHA", head)
-    plan, _ = plan_layout(root, tmp_path / "plan", "files", base, (1, 2, 4))
+    plan, _ = plan_layout(root, tmp_path / "plan", "files", base, (1, 2, 4), root)
     seen = {}
 
     def execute(workspace, args):
@@ -150,38 +150,38 @@ def test_fragments_load_strictly():
 def test_merge_distributed_recomputes_the_plan(tmp_path, repo, monkeypatch):
     root, base, head = repo
     monkeypatch.setenv("GITHUB_SHA", head)
-    plan, _ = plan_layout(root, tmp_path / "plan", "files", base, (1, 2, 1))
+    plan, _ = plan_layout(root, tmp_path / "plan", "files", base, (1, 2, 1), root)
     fragments = [
         Fragment(plan.digest(), index, dict.fromkeys(shard, "killed"))
         for index, shard in enumerate(plan.shards)
     ]
-    report = merge_distributed(root, plan, fragments, "files", base)
+    report = merge_distributed(root, plan, fragments, "files", base, root)
     assert report["killed"] == report["total"] == sum(len(shard) for shard in plan.shards)
     assert report["plan"] == plan.digest()
     with pytest.raises(EvidenceError, match="different scope or base"):
-        merge_distributed(root, plan, fragments, "full", None)
+        merge_distributed(root, plan, fragments, "full", None, root)
     with pytest.raises(EvidenceError, match="different scope or base"):
-        merge_distributed(root, plan, fragments, "files", head)
+        merge_distributed(root, plan, fragments, "files", head, root)
     forged = replace(plan, toolchain="other")
     with pytest.raises(EvidenceError, match="does not match the recomputed plan"):
-        merge_distributed(root, forged, fragments, "files", base)
+        merge_distributed(root, forged, fragments, "files", base, root)
     names = [name for shard in plan.shards for name in shard]
     padded = replace(plan, shards=(tuple(names[:-1]),))
     with pytest.raises(EvidenceError, match="recomputed population"):
-        merge_distributed(root, padded, fragments, "files", base)
+        merge_distributed(root, padded, fragments, "files", base, root)
     with pytest.raises(EvidenceError, match="missing"):
-        merge_distributed(root, plan, fragments[:1], "files", base)
+        merge_distributed(root, plan, fragments[:1], "files", base, root)
     # A rerun of the score in a later attempt of the same run accepts the earlier plan.
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
-    rerun = merge_distributed(root, plan, fragments, "files", base)
+    rerun = merge_distributed(root, plan, fragments, "files", base, root)
     assert rerun["plan"] == plan.digest() and rerun["identity"] == report["identity"]
     monkeypatch.setenv("GITHUB_RUN_ID", "other-run")
     with pytest.raises(EvidenceError, match="different workflow run"):
-        merge_distributed(root, plan, fragments, "files", base)
+        merge_distributed(root, plan, fragments, "files", base, root)
     monkeypatch.delenv("GITHUB_RUN_ID")
     monkeypatch.delenv("GITHUB_RUN_ATTEMPT")
-    empty, _ = plan_layout(root, tmp_path / "empty", "files", head, (1, 2, 1))
-    report = merge_distributed(root, empty, [], "files", head)
+    empty, _ = plan_layout(root, tmp_path / "empty", "files", head, (1, 2, 1), root)
+    report = merge_distributed(root, empty, [], "files", head, root)
     assert report["total"] == 0
     assert mutation_result(report, empty.identity, "files", head).total == 0
 
@@ -242,13 +242,14 @@ def test_cli_plans_runs_and_merges(tmp_path, repo, monkeypatch, capsys):
     monkeypatch.setenv("ENGSYS_PUSH_BEFORE", base)
     plan_path = tmp_path / "out" / "plan.json"
     settings = ["--min-mutants", "1", "--shards-per-job", "2", "--max-jobs", "1"]
-    assert cli.main(["mutation-plan", "--plan", str(plan_path), *settings]) == 0
+    trusted = ["--trusted", str(root)]
+    assert cli.main(["mutation-plan", "--plan", str(plan_path), *settings, *trusted]) == 0
     lines = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
     plan = load_plan(read_json(plan_path))
     assert lines["scope"] == "files" and lines["base"] == base
     assert int(lines["mutants"]) == sum(len(shard) for shard in plan.shards)
     assert json.loads(lines["jobs"]) == [0]
-    with_base = ["mutation-plan", "--plan", str(plan_path), "--base", base, *settings]
+    with_base = ["mutation-plan", "--plan", str(plan_path), "--base", base, *settings, *trusted]
     assert cli.main(with_base) == 2
     assert "chosen by the event" in capsys.readouterr().err
 
@@ -265,7 +266,7 @@ def test_cli_plans_runs_and_merges(tmp_path, repo, monkeypatch, capsys):
     assert len(read_json(job_report)["fragments"]) == 2
     merged = tmp_path / "mutation.json"
     merge = ["mutation-merge", "--plan", str(plan_path), "--fragments", str(tmp_path / "fragments")]
-    arguments = [*merge, "--scope", "files", "--base", base, "--report", str(merged)]
+    arguments = [*merge, "--scope", "files", "--base", base, "--report", str(merged), *trusted]
     assert cli.main(arguments) == 0
     assert "Mutation: 100.00%" in capsys.readouterr().out
     assert read_json(merged)["killed"] == int(lines["mutants"])
