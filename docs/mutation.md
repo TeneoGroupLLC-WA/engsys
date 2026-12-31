@@ -22,6 +22,24 @@ Plan creation scans the source snapshot and rejects literal references to `MUTAN
 
 The persistent pilot executes reviewed tests and consumes their mutmut output under the same OS identity. The source check catches direct references. Dynamically assembled names and indirection through helpers or imports remain outside its scope. Plan verification detects incomplete and mismatched evidence. For untrusted contributor code, isolate execution from a separately trusted result collector before using the score for authorization. Re-running a sample with the same privilege cannot establish that boundary.
 
+## The settings file
+
+`ci/engsys.toml` names what engsys scores. Its one table, `[mutation]`, has three lists, and each needs at least one path:
+
+- `source_folders`: the folders whose Python code is scored.
+- `test_folders`: the folders whose tests the engine runs.
+- `also_copy`: what else those tests need in the engine's copy of the repository.
+
+`mutation`, `mutation-plan`, `mutation-merge` and `mutation-score` read it when they get `--trusted <checkout>`, a checkout of the default branch. Without that option the fixed values apply, which are the same as engsys's file. The workflow doesn't pass the option yet (#288).
+
+With `--trusted`, two copies count: the trusted checkout's, and the one in the commit being scored.
+
+- **The scored folders are both lists together.** A pull request can add a source folder, and its changed files are scored at once. It can't take its own files out of scope: the plan fails if a file in scope is in no source folder of the pull request's copy. A renamed folder passes, because no file is left under the old name.
+- **The engine's own settings** in `pyproject.toml` must match the pull request's copy exactly.
+- **The search for engine internals** covers the test folders of both copies, every `conftest.py`, and `also_copy`, except `pyproject.toml`, which has to name the engine.
+
+The check fails when a copy of the file is missing or has a missing, empty or unknown key. A path must be inside the repository and in its plain form, without `.` or `..`. No path may be listed twice in a list, and no source or test folder may be inside another. Every folder in the pull request's copy must exist. So tests inside a source folder, such as `src/app/tests`, and modules at the root of the repository aren't supported yet.
+
 ## Capacity
 
 Begin with static, operator-configured caps on runner slots and shard subprocesses. Preserve headroom for shared host workloads. Measure wall-clock time, runner setup cost, memory peaks, and the overhead of sharding before increasing parallelism. A later controller can use CPU load, available memory, memory pressure, and sustained swap activity to admit more work under the configured ceiling or delay new mutation shards. Apply hysteresis and reserve resources for ordinary checks and deployment. Count swap as a pressure signal. Keep measurement and gate scope independent of how much capacity is available.
