@@ -751,6 +751,10 @@ def test_a_release_needs_its_own_passing_file_checks_run():
 
 
 def test_a_release_may_skip_only_the_threshold_check_of_its_file_checks():
+    # A release whose file checks lack Protected changes fails.
+    assert "Protected changes" in vp.FILE_CHECK_JOBS
+    with pytest.raises(vp.VerifyError, match="Protected changes"):
+        vp.verify(github(checked=file_jobs(**{"Protected changes": None})), ENV)
     # Protected changes runs only on a pull request into main, and its gate allows the skip.
     checked = file_jobs(**{"Protected changes": "skipped"})
     assert vp.verify(github(checked=checked), ENV)["conclusion"] == "success"

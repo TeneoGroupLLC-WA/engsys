@@ -122,7 +122,7 @@ The lanes in [How engsys follows the CI/CD guidance](ci-cd-engsys.md) read these
 | `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | The fewest mutants worth a shard of their own. A positive whole number. |
 | `ENGSYS_THRESHOLD_APPROVERS` | Comma-separated logins of the maintainers whose approval of a pull request's head clears a protected change: a lowered threshold or a change to a protected path. List people only. The check refuses a bot's login and skips a bot's review. |
 
-The route guard fails a run if a setting it needs is missing or invalid, so set them before enabling `ci.yml`. The fallback flags may be unset, which means off. The threshold check reads `ENGSYS_THRESHOLD_APPROVERS` only when a pull request lowers or removes a threshold. Size the shard and job values from measured runner capacity; nothing in the code assumes a pool size.
+The route guard fails a run if a setting it needs is missing or invalid, so set them before enabling `ci.yml`. The fallback flags may be unset, which means off. The `Protected changes` check reads `ENGSYS_THRESHOLD_APPROVERS` when a pull request lowers or removes a threshold, or changes a path in `ci/protected.toml`. Size the shard and job values from measured runner capacity; nothing in the code assumes a pool size.
 
 The gate and tool settings are files in the repository, not variables: `ci/gates.toml` holds the coverage and mutation thresholds as whole percentages, and `ci/ruff.toml`, `ci/bandit.ini`, `ci/mypy.ini`, and `ci/coverage.toml` configure the checks. `ci/checks/uv.lock` pins the data-only tools. All of them are restricted paths. engsys reads `ci/gates.toml` from the checkout its own code comes from, so it runs from an editable install of a checkout, never from a built wheel.
 

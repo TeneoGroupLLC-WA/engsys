@@ -1502,10 +1502,19 @@ def history(path: Path, before: dict[str, bytes], after: dict[str, bytes]) -> tu
         "uv.lock",
         "src/engsys/scope.py",
         "src/engsys/mutation.py",
+        "src/engsys/cli.py",
+        "src/engsys/evidence.py",
+        "src/engsys/gates.py",
+        "src/engsys/workspace.py",
         "install/deploy.py",
         "install/deploy_apply.py",
         "install/install_deploy.py",
         "install/propose_gates.py",
+        "install/upgrade_runner.py",
+        "install/install_vm.py",
+        "install/vm_guest.py",
+        "pytest.toml",
+        "tests/.pytest.ini",
     ],
 )
 def test_the_list_protects_itself_the_gates_the_test_settings_and_the_release_code(path):
@@ -1519,7 +1528,9 @@ def test_the_list_protects_itself_the_gates_the_test_settings_and_the_release_co
         "src/engsys/config.py",
         "docs/gates.md",
         "tests/test_scope.py",
-        "install/vm_guest.py",
+        "installer.py",
+        "tox.ini",
+        "setup.cfg",
         "cifoo.py",
     ],
 )
@@ -1576,6 +1587,39 @@ def test_a_missing_empty_or_unreadable_list_fails(tmp_path, body, message, capsy
     argv += ["--git-dir", str(git_dir), "--merge-base", base]
     assert thresholds.main(argv, {"ENGSYS_HEAD_SHA": head}) == 1
     assert "Threshold check failed:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("path", "protected"),
+    [
+        *(
+            (f"{folder}{name}", True)
+            for folder in ("", "tests/")
+            for name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
+        ),
+        ("tests/test_new_feature.py", False),
+    ],
+)
+def test_creating_a_pytest_settings_file_in_any_folder_needs_approval(tmp_path, path, protected):
+    git_dir, base, head = history(
+        tmp_path, {"README.md": b"a\n"}, {"README.md": b"a\n", path: b"[pytest]\n"}
+    )
+    found = thresholds.protected_changes(git_dir, base, head, LISTING)
+    assert found == ([path] if protected else [])
+
+
+def test_the_command_passes_the_protected_changes_it_finds_to_the_check(tmp_path, monkeypatch):
+    trusted = gates_file(tmp_path / "t.toml", "[thresholds]\ncoverage = 90\n")
+    listing = gates_file(tmp_path / "p.toml", '[protected]\npaths = ["**/conftest.py"]\n')
+    git_dir, base, head = history(
+        tmp_path, {"tests/conftest.py": b"a\n"}, {"tests/conftest.py": b"b\n"}
+    )
+    seen = []
+    monkeypatch.setattr(thresholds, "check", lambda *a, **k: seen.append(k["protected"]) or 1)
+    argv = ["--trusted", str(trusted), "--subject", str(trusted), "--protected", str(listing)]
+    argv += ["--git-dir", str(git_dir), "--merge-base", base]
+    assert thresholds.main(argv, {"ENGSYS_HEAD_SHA": head}) == 1
+    assert seen == [["tests/conftest.py"]]
 
 
 def test_a_protected_change_blocks_until_a_maintainer_approves_and_another_passes(tmp_path, capsys):

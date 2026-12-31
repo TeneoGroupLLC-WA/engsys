@@ -18,8 +18,13 @@ paths = [
   ".github/**",
   "ci/**",
   # Test settings: shared fixtures, the pytest, coverage and mutmut settings, the list of
-  # test tools, and the Python version.
+  # test tools, and the Python version. pytest reads the first four names before
+  # pyproject.toml, in the folder that it is given first, so they count in any folder.
   "**/conftest.py",
+  "**/pytest.toml",
+  "**/.pytest.toml",
+  "**/pytest.ini",
+  "**/.pytest.ini",
   "pyproject.toml",
   ".python-version",
   # The lockfile, whole: engsys has no runtime dependencies, so every package in it is a
@@ -32,9 +37,7 @@ paths = [
   "src/engsys/mutation.py",
   "src/engsys/scope.py",
   "src/engsys/workspace.py",
-  # Release and deploy code.
-  "install/propose_gates.py",
-  "install/deploy.py",
-  "install/deploy_apply.py",
-  "install/install_deploy.py",
+  # Release and deploy code: the deploy service, and every installer and host service
+  # that it runs.
+  "install/**",
 ]
