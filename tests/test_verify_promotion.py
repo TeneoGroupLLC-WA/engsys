@@ -14,9 +14,11 @@ ENV = {
     "ENGSYS_HEAD_REPOSITORY": "Example-Org/Example",
     "ENGSYS_DEFAULT_BRANCH": "main",
     "GITHUB_EVENT_NAME": "pull_request_target",
+    "ENGSYS_DEPLOYMENT_BRANCH": "prod",
 }
-# The env the workflow gives the verifier on workflow_run, for main's push run.
-RUN_ENV = ENV | {"GITHUB_EVENT_NAME": "workflow_run", "ENGSYS_DEPLOYMENT_BRANCH": "prod"}
+# The env the workflow gives the verifier on workflow_run, for the release's run.
+RUN_ENV = ENV | {"GITHUB_EVENT_NAME": "workflow_run"}
+# When prod's tip was committed: before the release's run started.
 
 
 def job(name, conclusion="success"):
@@ -35,19 +37,33 @@ def run(**changes):
         "id": 7,
         "run_attempt": 2,
         "head_sha": HEAD,
-        "event": "push",
+        "event": "pull_request",
         "head_branch": "main",
+        "head_repository": {"full_name": "Example-Org/Example"},
         "path": vp.WORKFLOW,
         "status": "completed",
         "conclusion": "success",
         "created_at": "2026-12-25T10:00:00Z",
+        "display_title": f"Release test of #12 against prod {OTHER}",
     }
     base.update(changes)
     return base
 
 
+def file_run(**changes):
+    """A release's run of data-checks.yml, the file checks."""
+    return run(id=70, run_attempt=1, event="pull_request_target", path=vp.FILE_CHECKS) | changes
+
+
+def file_jobs(**changes):
+    jobs = {name: "success" for name in vp.FILE_CHECK_JOBS}
+    jobs.update(changes)
+    return [job(name, conclusion) for name, conclusion in jobs.items() if conclusion is not None]
+
+
 def release(**changes):
     pull = {
+        "number": 12,
         "head": {"sha": HEAD, "ref": "main", "repo": {"full_name": "Example-Org/Example"}},
         "base": {"ref": "prod"},
     }
@@ -57,23 +73,22 @@ def release(**changes):
     return pull
 
 
-def manual_run(**changes):
-    return run(**{"id": 8, "run_attempt": 1, "event": "workflow_dispatch"} | changes)
-
-
 def github(
-    runs=None, jobs=None, tip=HEAD, calls=None, open_pulls=None, manual=None, manual_jobs=None
+    runs=None,
+    jobs=None,
+    tip=HEAD,
+    calls=None,
+    open_pulls=None,
+    deployed=OTHER,
+    files=None,
+    checked=None,
 ):
-    """A fake GitHub. jobs is one attempt's list, or a mapping of attempt to list.
-
-    runs answer a query for push runs, and manual a query for workflow_dispatch runs.
-    The jobs of a manual run, by its id, are manual_jobs.
-    """
+    """A fake GitHub. jobs is one attempt's list, or a mapping of attempt to list. files
+    and checked are the file checks' runs and their jobs."""
     runs = [run()] if runs is None else runs
-    manual = [manual_run()] if manual is None else manual
     jobs = all_jobs() if jobs is None else jobs
-    manual_jobs = all_jobs() if manual_jobs is None else manual_jobs
-    manual_ids = {item.get("id") for item in manual}
+    files = [file_run()] if files is None else files
+    checked = file_jobs() if checked is None else checked
     open_pulls = [release()] if open_pulls is None else open_pulls
 
     def fetch(path, query):
@@ -81,16 +96,21 @@ def github(
             calls.append((path, dict(query)))
         if path == f"/repos/{REPO}/branches/main":
             return {"commit": {"sha": tip}}
+        if path == f"/repos/{REPO}/branches/prod":
+            return {"commit": {"sha": deployed}}
         if path == f"/repos/{REPO}/actions/workflows/ci.yml/runs":
-            assert query["event"] in {"push", "workflow_dispatch"} and query["branch"] == "main"
+            assert query["event"] == "pull_request" and query["branch"] == "main"
             assert query["head_sha"] == HEAD
-            listed = runs if query["event"] == "push" else manual
-            return {"workflow_runs": listed if query["page"] == "1" else []}
+            return {"workflow_runs": runs if query["page"] == "1" else []}
+        if path == f"/repos/{REPO}/actions/workflows/data-checks.yml/runs":
+            assert query["event"] == "pull_request_target" and query["branch"] == "main"
+            assert query["head_sha"] == HEAD
+            return {"workflow_runs": files if query["page"] == "1" else []}
+        if path.startswith(f"/repos/{REPO}/actions/runs/70/"):
+            return {"jobs": checked if query["page"] == "1" else []}
         if path.startswith(f"/repos/{REPO}/actions/runs/"):
-            run_id = int(path.split("/actions/runs/")[1].split("/")[0])
             attempt = int(path.split("/attempts/")[1].split("/")[0])
-            chosen = manual_jobs if run_id in manual_ids else jobs
-            listed = chosen.get(attempt, []) if isinstance(chosen, dict) else chosen
+            listed = jobs.get(attempt, []) if isinstance(jobs, dict) else jobs
             return {"jobs": listed if query["page"] == "1" else []}
         if path == f"/repos/{REPO}/pulls":
             assert query["state"] == "open" and query["base"] == "prod"
@@ -107,11 +127,10 @@ def test_a_green_push_run_on_the_tip_verifies():
     calls = []
     result = vp.verify(github(calls=calls), ENV)
     assert result["conclusion"] == "success" and result["head_sha"] == HEAD
-    assert result["title"] == f"main at {HEAD[:12]} passed ci.yml"
-    count = len(vp.EXPECTED) + 1
+    assert result["title"] == f"main at {HEAD[:12]} passed both lanes"
     assert result["summary"] == (
-        f"Verified ci.yml push run 7, attempt 2: {count} jobs, "
-        f"and full mutation run 8, attempt 1: {count} jobs."
+        f"Verified the release's ci.yml run 7, attempt 2: {len(vp.EXPECTED) + 1} jobs; "
+        f"data-checks.yml run 70, attempt 1: {len(vp.FILE_CHECK_JOBS)} jobs."
     )
     assert (
         f"/repos/{REPO}/actions/runs/7/attempts/2/jobs",
@@ -145,7 +164,10 @@ def test_the_head_must_be_the_current_tip():
     [
         [],
         [run(head_sha=OTHER)],
+        [run(event="push")],
         [run(event="workflow_dispatch")],
+        [run(head_repository={"full_name": "someone/example"})],
+        [run(head_repository=None)],
         [run(head_branch="feature")],
         [run(path=".github/workflows/other.yml")],
         [run(path=".github/workflows/other.yml@main")],
@@ -153,8 +175,8 @@ def test_the_head_must_be_the_current_tip():
         [run(path=None)],
     ],
 )
-def test_only_a_push_run_of_ci_on_main_for_the_commit_counts(runs):
-    with pytest.raises(vp.VerifyError, match="No push run of ci.yml on main"):
+def test_only_the_release_pull_requests_run_of_ci_counts(runs):
+    with pytest.raises(vp.VerifyError, match="No pull request run of ci.yml from main"):
         vp.verify(github(runs=runs), ENV)
 
 
@@ -208,10 +230,13 @@ def test_each_attempt_is_judged_by_its_own_jobs():
         vp.verify(github(runs=[run(run_attempt=1)], jobs=attempts), ENV)
 
 
-def test_a_pull_request_event_needs_no_lookup():
-    calls = []
-    assert vp.verify(github(calls=calls, open_pulls=[]), ENV)["conclusion"] == "success"
-    assert not any(path.endswith("/pulls") for path, _ in calls)
+def test_every_event_needs_the_open_release():
+    # A closed release's pull request event still runs the verifier, which posts nothing.
+    result = vp.verify(github(open_pulls=[]), ENV)
+    assert result["conclusion"] == "skipped"
+    for bad in (0, None, "12", True):
+        with pytest.raises(vp.VerifyError, match="unexpected number"):
+            vp.verify(github(open_pulls=[release() | {"number": bad}]), ENV)
 
 
 @pytest.mark.parametrize("event", ["workflow_run", "", "push"])
@@ -281,104 +306,45 @@ def test_run_numbers_must_be_positive_integers(field, value):
 
 def test_every_job_must_succeed_and_every_expected_job_exist():
     problems = vp.job_problems(
-        all_jobs(**{"Coverage threshold": "failure", "Lint (Ruff)": None, "Extra": "skipped"})
+        all_jobs(**{"Coverage threshold": "failure", "Type check (mypy)": None, "Extra": "skipped"})
     )
-    assert problems == ["Coverage threshold: failure", "Extra: skipped", "Lint (Ruff): missing"]
+    assert problems == [
+        "Coverage threshold: failure",
+        "Extra: skipped",
+        "Type check (mypy): missing",
+    ]
     assert vp.job_problems(all_jobs(**{"Unit tests": ""})) == ["Unit tests: unfinished"]
     assert vp.job_problems([job("", "failure")] + all_jobs()) == ["(unnamed): failure"]
     with pytest.raises(vp.VerifyError, match="attempt 2: Coverage threshold: failure"):
         vp.verify(github(jobs=all_jobs(**{"Coverage threshold": "failure"})), ENV)
 
 
-MUTATION_JOBS = (
-    "Mutation test plan",
-    "Mutation tests (part ${{ matrix.job }})",
-    "Mutation score threshold",
-    "Mutation regression",
-)
-
-
-def test_a_push_run_may_skip_only_its_mutation_jobs():
+def test_only_a_mutation_job_may_be_skipped():
     skipped = all_jobs(
-        **{"Mutation tests (part 1)": None} | dict.fromkeys(MUTATION_JOBS, "skipped")
+        **{"Mutation tests (part 1)": None, "Mutation tests (part ${{ matrix.job }})": "skipped"}
     )
     assert vp.job_problems(skipped) == []
-    absent = all_jobs(**{"Mutation tests (part 1)": None} | dict.fromkeys(MUTATION_JOBS, None))
-    assert vp.job_problems(absent) == []
     assert vp.job_problems(all_jobs(**{"Mutation tests": "skipped"})) == []
-    assert vp.job_problems(all_jobs(**{"Unit tests": "skipped"})) == ["Unit tests: skipped"]
+    assert vp.job_problems(all_jobs(**{"Mutation score threshold": "skipped"})) == [
+        "Mutation score threshold: skipped"
+    ]
     assert vp.job_problems(all_jobs(**{"Mutation tests (part 1)": "failure"})) == [
         "Mutation tests (part 1): failure"
     ]
     assert vp.job_problems(all_jobs(**{"Mutation testsX": "skipped"})) == [
         "Mutation testsX: skipped"
     ]
-    assert vp.verify(github(jobs=absent), ENV)["conclusion"] == "success"
-
-
-@pytest.mark.parametrize(
-    "name", ["Mutation test plan", "Mutation score threshold", "Mutation regression"]
-)
-@pytest.mark.parametrize("conclusion", ["skipped", None, "failure"])
-def test_the_full_run_needs_every_mutation_job(name, conclusion):
-    jobs = all_jobs(**{name: conclusion})
-    expected = f"{name}: missing" if conclusion is None else f"{name}: {conclusion}"
-    assert vp.job_problems(jobs, vp.FULL_SKIPS) == [expected]
-    with pytest.raises(vp.VerifyError, match=f"run 8 attempt 1: {expected}"):
-        vp.verify(github(manual_jobs=jobs), ENV)
-
-
-def test_a_skipped_mutation_part_fails_the_full_run():
-    jobs = all_jobs(**{"Mutation tests (part 1)": "skipped"})
-    assert vp.job_problems(jobs, vp.FULL_SKIPS) == ["Mutation tests (part 1): skipped"]
-
-
-@pytest.mark.parametrize(
-    "manual",
-    [
-        [],
-        [manual_run(head_sha=OTHER)],
-        [manual_run(event="push")],
-        [manual_run(head_branch="feature")],
-        [manual_run(path=".github/workflows/other.yml")],
-    ],
-)
-def test_the_release_needs_a_full_run_of_the_commit(manual):
-    with pytest.raises(vp.VerifyError, match=f"No full mutation run of ci.yml for {HEAD[:12]}"):
-        vp.verify(github(manual=manual), ENV)
-
-
-@pytest.mark.parametrize(
-    ("status", "conclusion"),
-    [("in_progress", None), ("completed", "failure"), ("queued", None)],
-)
-def test_the_full_run_must_have_finished_green(status, conclusion):
-    with pytest.raises(vp.VerifyError, match="ci.yml run 8 is"):
-        vp.verify(github(manual=[manual_run(status=status, conclusion=conclusion)]), ENV)
-
-
-def test_the_latest_full_run_decides():
-    older = manual_run(created_at="2026-12-25T09:00:00Z")
-    newer = manual_run(id=12, created_at="2026-12-25T11:00:00Z", conclusion="failure")
-    with pytest.raises(vp.VerifyError, match="ci.yml run 12 is completed, failure"):
-        vp.verify(github(manual=[older, newer]), ENV)
 
 
 def test_the_expected_jobs_are_ci_ymls():
     assert vp.EXPECTED == {
         "Choose runners",
-        "Lint (Ruff)",
-        "Format (Ruff)",
-        "Security lint (Bandit)",
-        "Dependency vulnerabilities (pip-audit)",
-        "Secret scan (Gitleaks)",
         "Type check (mypy)",
         "Example configuration check",
         "Unit tests",
         "Coverage threshold",
-        "Mutation test plan",
+        "Full mutation test plan",
         "Mutation score threshold",
-        "Mutation regression",
         "Tests and quality gate",
     }
 
@@ -391,17 +357,23 @@ def test_lists_are_read_page_by_page():
         seen.append(query.get("page"))
         if path.endswith("/branches/main"):
             return {"commit": {"sha": HEAD}}
-        if path.endswith("/runs") and query["event"] == "workflow_dispatch":
-            return {"workflow_runs": [manual_run()]}
+        if path.endswith("/branches/prod"):
+            return {"commit": {"sha": OTHER}}
+        if path.endswith("/pulls"):
+            return [release()] if query["page"] == "1" else []
+        if path.endswith("/data-checks.yml/runs"):
+            return {"workflow_runs": [file_run()] if query["page"] == "1" else []}
+        if "/runs/70/" in path:
+            return {"jobs": file_jobs()}
         if path.endswith("/runs"):
             return {
                 "workflow_runs": first
                 if query["page"] == "1"
-                else [run(id=200, created_at="2026-12-26")]
+                else [run(id=200, created_at="2026-12-26T00:00:00Z")]
             }
         return {"jobs": all_jobs()}
 
-    assert vp.verify(fetch, ENV)["summary"].startswith("Verified ci.yml push run 200,")
+    assert vp.verify(fetch, ENV)["summary"].startswith("Verified the release's ci.yml run 200,")
     assert seen.count("2") == 1
 
 
@@ -413,12 +385,49 @@ def test_unexpected_replies_fail(reply):
     def fetch(path, query):
         if path.endswith("/branches/main"):
             return {"commit": {"sha": HEAD}}
+        if path.endswith("/pulls"):
+            return [release()] if query["page"] == "1" else []
         return reply
 
     with pytest.raises(vp.VerifyError, match="unexpected"):
         vp.verify(fetch, ENV)
     with pytest.raises(vp.VerifyError, match="unexpected branch"):
         vp.verify(lambda path, query: {"commit": "x"}, ENV)
+
+
+def test_a_run_that_merged_with_an_older_deployment_branch_fails():
+    # prod moved after the run started, or a rerun repeats an older event: either way the
+    # run tested another merge.
+    for env in (ENV, RUN_ENV):
+        with pytest.raises(vp.VerifyError) as raised:
+            vp.verify(github(deployed="c" * 40), env)
+        assert str(raised.value) == (
+            "ci.yml run 7 is not pull request #12's test of a merge with prod's current "
+            "commit. Push to main, or close and reopen the release pull request, to start a "
+            "new run."
+        )
+    for bad in (None, "", "short"):
+        with pytest.raises(vp.VerifyError, match="unexpected commit for prod"):
+            vp.verify(github(deployed=bad), ENV)
+    # A run with no release name, such as one into main, never counts.
+    # A run of an earlier, closed release of the same commits never counts either.
+    for title in (
+        " ",
+        "",
+        None,
+        f"Release test of #12 against prod {OTHER} ",
+        f"Release test of #11 against prod {OTHER}",
+        f"Release test against prod {OTHER}",
+    ):
+        with pytest.raises(vp.VerifyError, match="current "):
+            vp.verify(github(runs=[run(display_title=title)]), ENV)
+
+
+def test_the_deployment_branch_is_required_on_every_event():
+    for env in (ENV, RUN_ENV):
+        for value in ("", "bad branch"):
+            with pytest.raises(vp.VerifyError, match="invalid ENGSYS_DEPLOYMENT_BRANCH"):
+                vp.verify(github(), env | {"ENGSYS_DEPLOYMENT_BRANCH": value})
 
 
 def test_any_error_becomes_a_failing_result():
@@ -573,109 +582,6 @@ def test_post_sends_the_check_run(monkeypatch):
     }
 
 
-DISPATCH_ENV = ENV | {"ENGSYS_PROMOTION_TOKEN": "tok"}
-
-
-def test_dispatch_starts_the_full_run_once(capsys):
-    sent = []
-    fetch = github(manual=[])
-    assert vp.main(["dispatch"], DISPATCH_ENV, fetch, request=lambda *a: sent.append(a)) == 0
-    assert sent == [(f"/repos/{REPO}/actions/workflows/ci.yml/dispatches", {"ref": "main"}, "tok")]
-    assert f"Started the full run of ci.yml on main for {HEAD[:12]}." in capsys.readouterr().out
-    sent.clear()
-    assert vp.main(["dispatch"], DISPATCH_ENV, github(), request=lambda *a: sent.append(a)) == 0
-    assert sent == []
-    assert "exists already. Rerun it to retry." in capsys.readouterr().out
-
-
-@pytest.mark.parametrize(
-    "manual", [[manual_run(conclusion="failure")], [manual_run(status="in_progress")]]
-)
-def test_dispatch_never_starts_a_second_run_for_a_commit(manual):
-    sent = []
-    fetch = github(manual=manual)
-    assert vp.main(["dispatch"], DISPATCH_ENV, fetch, request=lambda *a: sent.append(a)) == 0
-    assert sent == []
-
-
-def test_dispatch_starts_nothing_for_an_old_head(capsys):
-    sent = []
-    fetch = github(tip=OTHER, manual=[])
-    assert vp.main(["dispatch"], DISPATCH_ENV, fetch, request=lambda *a: sent.append(a)) == 0
-    assert sent == [] and "is not the tip of main" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize(
-    ("changes", "message"),
-    [
-        ({"ENGSYS_PROMOTION_TOKEN": ""}, "ENGSYS_PROMOTION_TOKEN is required"),
-        ({"ENGSYS_HEAD_REF": "feature"}, "head branch is not main"),
-        ({"ENGSYS_HEAD_REPOSITORY": "someone/example"}, "not a branch of this repository"),
-    ],
-)
-def test_dispatch_fails_without_its_inputs(changes, message, capsys):
-    sent = []
-    env = DISPATCH_ENV | changes
-    fetch = github(manual=[])
-    assert vp.main(["dispatch"], env, fetch, request=lambda *a: sent.append(a)) == 1
-    assert sent == [] and message in capsys.readouterr().err
-
-
-def test_dispatch_reports_a_failed_request(capsys):
-    def refuse(*args):
-        raise OSError("refused")
-
-    assert vp.main(["dispatch"], DISPATCH_ENV, github(manual=[]), request=refuse) == 1
-    assert "Starting the full run failed: refused" in capsys.readouterr().err
-
-
-def test_dispatch_reads_github_with_the_app_token(monkeypatch):
-    seen = []
-    monkeypatch.setattr(vp, "github", lambda token: seen.append(token) or github(manual=[]))
-    assert vp.main(["dispatch"], DISPATCH_ENV, request=lambda *a: None) == 0
-    assert seen == ["tok"]
-
-
-@pytest.mark.parametrize("action", ["verify", "post"])
-def test_verify_and_post_need_a_result_file(action):
-    with pytest.raises(SystemExit) as raised:
-        vp.main([action], ENV, github())
-    assert raised.value.code == 2
-
-
-def test_send_request_posts_json(monkeypatch):
-    seen = {}
-
-    class Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    def urlopen(request, timeout):
-        seen.update(
-            url=request.full_url,
-            method=request.get_method(),
-            timeout=timeout,
-            auth=request.get_header("Authorization"),
-            body=json.loads(request.data),
-            type=request.get_header("Content-type"),
-        )
-        return Response()
-
-    monkeypatch.setattr(vp.urllib.request, "urlopen", urlopen)
-    vp.send_request("/x/dispatches", {"ref": "main"}, "tok")
-    assert seen == {
-        "url": f"{vp.API}/x/dispatches",
-        "method": "POST",
-        "timeout": 30,
-        "auth": "Bearer tok",
-        "body": {"ref": "main"},
-        "type": "application/json",
-    }
-
-
 def headers_of(monkeypatch, call):
     seen = {}
 
@@ -691,6 +597,7 @@ def headers_of(monkeypatch, call):
 
     def urlopen(request, timeout):
         seen.update(request.header_items())
+        seen["url"] = request.full_url
         return Response()
 
     monkeypatch.setattr(vp.urllib.request, "urlopen", urlopen)
@@ -698,25 +605,56 @@ def headers_of(monkeypatch, call):
     return seen
 
 
-def test_reads_and_requests_send_githubs_headers(monkeypatch):
-    common = {
+def test_reads_send_githubs_headers(monkeypatch):
+    seen = headers_of(monkeypatch, lambda: vp.github("t")("/x", {"a": "b c"}))
+    assert seen == {
         "Accept": "application/vnd.github+json",
         "Authorization": "Bearer t",
         "X-github-api-version": "2022-11-28",
+        "url": f"{vp.API}/x?a=b+c",
     }
-    assert headers_of(monkeypatch, lambda: vp.github("t")("/x", {})) == common
-    sent = headers_of(monkeypatch, lambda: vp.send_request("/x", {}, "t"))
-    assert sent == common | {"Content-type": "application/json"}
+    assert headers_of(monkeypatch, lambda: vp.github("t")("/x", {}))["url"] == f"{vp.API}/x"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"GITHUB_REPOSITORY": "x"}, "Missing or invalid GITHUB_REPOSITORY."),
+        ({"ENGSYS_HEAD_SHA": "x"}, "Missing or invalid ENGSYS_HEAD_SHA."),
+        ({"ENGSYS_DEFAULT_BRANCH": ""}, "Missing or invalid ENGSYS_DEFAULT_BRANCH."),
+        (
+            {"ENGSYS_HEAD_REPOSITORY": "someone/example"},
+            "The pull request's head is not a branch of this repository.",
+        ),
+        ({"ENGSYS_HEAD_REF": "topic"}, "The pull request's head branch is not main."),
+    ],
+)
+def test_candidate_messages_are_whole(change, message):
+    with pytest.raises(vp.VerifyError) as raised:
+        vp.candidate(ENV | change)
+    assert str(raised.value) == message
+
+
+@pytest.mark.parametrize("missing", ["GITHUB_REPOSITORY", "ENGSYS_HEAD_SHA", "ENGSYS_HEAD_REF"])
+def test_a_missing_candidate_value_is_refused(missing):
+    env = {key: value for key, value in ENV.items() if key != missing}
+    with pytest.raises(vp.VerifyError):
+        vp.candidate(env)
 
 
 def test_the_newest_run_wins_whatever_its_id():
     newer = run(id=3, created_at="2026-12-25T11:00:00Z", conclusion="failure")
-    with pytest.raises(vp.VerifyError, match="ci.yml run 3 is completed, failure"):
+    with pytest.raises(vp.VerifyError) as raised:
         vp.verify(github(runs=[run(id=9), newer]), ENV)
+    assert str(raised.value) == "ci.yml run 3 is completed, failure."
     undated = run(id=9)
     del undated["created_at"]
     with pytest.raises(vp.VerifyError, match="ci.yml run 3 is"):
         vp.verify(github(runs=[undated, newer]), ENV)
+    pathless = run(id=9, created_at="2026-12-25T12:00:00Z")
+    del pathless["path"]
+    with pytest.raises(vp.VerifyError, match="ci.yml run 3 is"):
+        vp.verify(github(runs=[pathless, newer]), ENV)
 
 
 def test_the_verifiers_messages_are_whole():
@@ -725,53 +663,97 @@ def test_the_verifiers_messages_are_whole():
             vp.verify(fetch, env)
         return str(raised.value)
 
-    assert (
-        message(github(tip=OTHER))
-        == f"{HEAD[:12]} is not the tip of main. Promote the current tip."
+    assert message(github(tip=OTHER)) == (
+        f"{HEAD[:12]} is not the tip of main. Promote the current tip."
     )
-    assert message(github(runs=[])) == f"No push run of ci.yml on main for {HEAD[:12]}."
-    assert message(github(manual=[])) == (
-        f"No full mutation run of ci.yml for {HEAD[:12]} yet. The release pull request "
+    assert message(github(runs=[])) == (
+        f"No pull request run of ci.yml from main for {HEAD[:12]}. The release pull request "
         "starts one when it opens or its head changes."
     )
-    two = all_jobs(**{"Unit tests": "failure", "Lint (Ruff)": None})
-    assert message(github(manual_jobs=two)) == (
-        "ci.yml run 8 attempt 1: Unit tests: failure; Lint (Ruff): missing"
+    assert message(github(runs=[run(status="in_progress", conclusion=None)])) == (
+        "ci.yml run 7 is in_progress, no result."
+    )
+    two = all_jobs(**{"Unit tests": "failure", "Type check (mypy)": None})
+    assert message(github(jobs=two)) == (
+        "ci.yml run 7 attempt 2: Unit tests: failure; Type check (mypy): missing"
     )
     no_target = {key: value for key, value in RUN_ENV.items() if key != "ENGSYS_DEPLOYMENT_BRANCH"}
     assert message(github(), no_target) == "Missing or invalid ENGSYS_DEPLOYMENT_BRANCH."
-    assert message(lambda path, query: {"commit": "x"}) == "GitHub returned an unexpected branch."
-
-
-def test_dispatch_messages_are_whole(capsys):
-    def output(fetch, env=DISPATCH_ENV):
-        code = vp.main(["dispatch"], env, fetch, request=lambda *a: None)
-        captured = capsys.readouterr()
-        return code, (captured.out + captured.err).strip()
-
-    assert output(github(tip=OTHER, manual=[])) == (
-        0,
-        f"{HEAD[:12]} is not the tip of main, so no full run is started.",
+    assert message(github(), RUN_ENV | {"ENGSYS_DEPLOYMENT_BRANCH": "a b"}) == (
+        "Missing or invalid ENGSYS_DEPLOYMENT_BRANCH."
     )
-    assert output(github()) == (
-        0,
-        f"A full run of ci.yml for {HEAD[:12]} exists already. Rerun it to retry.",
-    )
-    no_token = {
-        key: value for key, value in DISPATCH_ENV.items() if key != "ENGSYS_PROMOTION_TOKEN"
+    no_event = {key: value for key, value in RUN_ENV.items() if key != "GITHUB_EVENT_NAME"}
+    assert vp.verify(github(open_pulls=[]), no_event)["conclusion"] == "skipped"
+
+
+def test_a_posted_check_sends_its_body_and_githubs_headers(monkeypatch):
+    sent = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def urlopen(request, timeout):
+        sent.update(request.header_items())
+        sent["method"], sent["url"], sent["body"] = request.method, request.full_url, request.data
+        sent["timeout"] = timeout
+        return Response()
+
+    monkeypatch.setattr(vp.urllib.request, "urlopen", urlopen)
+    vp.post({"name": "x"}, REPO, "t")
+    assert sent == {
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer t",
+        "Content-type": "application/json",
+        "X-github-api-version": "2022-11-28",
+        "method": "POST",
+        "url": f"{vp.API}/repos/{REPO}/check-runs",
+        "body": b'{"name": "x"}',
+        "timeout": 30,
     }
-    assert output(github(manual=[]), no_token) == (
-        1,
-        "Starting the full run failed: ENGSYS_PROMOTION_TOKEN is required to start the full run.",
-    )
-    assert output(lambda path, query: {"commit": "x"}) == (
-        1,
-        "Starting the full run failed: GitHub returned an unexpected branch.",
-    )
 
 
-@pytest.mark.parametrize("action", ["bogus", "Verify"])
-def test_only_the_three_actions_exist(action, tmp_path):
-    with pytest.raises(SystemExit) as raised:
-        vp.main([action, "--result", str(tmp_path / "r")], ENV, github())
-    assert raised.value.code == 2
+def test_a_release_needs_its_own_passing_file_checks_run():
+    # The code lane alone is not enough: the release's own run of data-checks.yml must
+    # pass every job too.
+    bad = [
+        ([], {}, "No pull request run of data-checks.yml from main"),
+        ([file_run(event="push")], {}, "No pull request run of data-checks.yml from main"),
+        ([file_run(path=vp.WORKFLOW)], {}, "No pull request run of data-checks.yml"),
+        ([file_run(conclusion="failure")], {}, "data-checks.yml run 70 is completed, failure"),
+        (
+            [file_run(display_title=f"Release test of #11 against prod {OTHER}")],
+            {},
+            "data-checks.yml run 70 is not pull request #12's test",
+        ),
+        (
+            [file_run()],
+            {"Secret scan (Gitleaks)": "failure"},
+            "Secret scan \\(Gitleaks\\): failure",
+        ),
+        ([file_run()], {"Lint (Ruff)": None}, "Lint \\(Ruff\\): missing"),
+        (
+            [file_run()],
+            {"Secret scan (Gitleaks)": "skipped"},
+            "Secret scan \\(Gitleaks\\): skipped",
+        ),
+        ([file_run()], {"Threshold changes": "failure"}, "Threshold changes: failure"),
+    ]
+    for files, changes, message in bad:
+        with pytest.raises(vp.VerifyError, match=message):
+            vp.verify(github(files=files, checked=file_jobs(**changes)), ENV)
+    # The code lane is checked first, so its failure is the one reported.
+    with pytest.raises(vp.VerifyError, match="ci.yml run 7"):
+        vp.verify(github(runs=[run(conclusion="failure")], files=[]), ENV)
+
+
+def test_a_release_may_skip_only_the_threshold_check_of_its_file_checks():
+    # Threshold changes runs only on a pull request into main, and its gate allows the skip.
+    checked = file_jobs(**{"Threshold changes": "skipped"})
+    assert vp.verify(github(checked=checked), ENV)["conclusion"] == "success"
+    # The code lane may not skip it, nor the file lane a mutation job.
+    with pytest.raises(vp.VerifyError, match="Mutation tests: skipped"):
+        vp.verify(github(checked=file_jobs(**{"Mutation tests": "skipped"})), ENV)

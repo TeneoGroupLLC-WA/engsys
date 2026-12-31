@@ -20,19 +20,22 @@ def flat(text):
     return " ".join(text.split())
 
 
-# engsys's release also needs the full mutation run, a manual run of ci.yml. The starter
-# needs only the push run.
-BOTH = 'contains(fromJSON(\'["push", "workflow_dispatch"]\'), github.event.workflow_run.event)'
-
-
 def ci_run(workflow):
-    """The clauses that admit only main's own push run of the named workflow, or for
-    engsys's ci.yml its push or manual run."""
-    event = BOTH if workflow == "ci.yml" else f"{RUN}.event == 'push'"
-    return (
-        f"{event} && ({RUN}.path == '.github/workflows/{workflow}' "
-        f"|| startsWith({RUN}.path, '.github/workflows/{workflow}@'))"
-    )
+    """The clauses that admit only the run of the named workflow that a release checks:
+    for engsys, the release pull request's own run; for the starter, main's push run."""
+
+    def run(event, name):
+        return (
+            f"{RUN}.event == '{event}' && ({RUN}.path == '.github/workflows/{name}' "
+            f"|| startsWith({RUN}.path, '.github/workflows/{name}@'))"
+        )
+
+    if workflow == "ci.yml":
+        # engsys checks both lanes' runs: ci.yml's and the file checks'.
+        return (
+            f"({run('pull_request', 'ci.yml')} || {run('pull_request_target', 'data-checks.yml')})"
+        )
+    return run("push", workflow)
 
 
 def group(prefix, workflow):
@@ -68,7 +71,7 @@ TRIGGERS = {
         "types": ["opened", "synchronize", "reopened", "edited"],
     },
     "workflow_run": {
-        "workflows": ["Tests and quality"],
+        "workflows": ["Tests and quality", "File checks"],
         "branches": ["main"],
         "types": ["in_progress", "completed"],
     },
@@ -116,31 +119,13 @@ def test_engsys_rechecks_when_mains_ci_is_rerun_or_finishes():
     assert "verify_promotion.py post" in post["run"]
 
 
-def test_engsys_starts_the_full_run_for_a_release():
-    job = load(ENGSYS)["jobs"]["start"]
-    assert flat(job["if"]) == (
-        "${{ vars.ENGSYS_PROMOTION_VERIFIER == 'true' "
-        "&& github.event_name == 'pull_request_target' "
-        "&& github.event.action != 'edited' "
-        "&& github.event.pull_request.head.repo.full_name == github.repository }}"
-    )
-    assert job["environment"] == "promotion"
-    assert job["permissions"] == {}
-    checkout, token, start = job["steps"]
-    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
-    assert checkout["with"]["sparse-checkout"] == "ci/verify_promotion.py"
-    assert token["with"]["permission-actions"] == "write"
-    assert token["with"]["permission-contents"] == "read"
-    assert "permission-checks" not in token["with"]
-    assert start["env"]["ENGSYS_PROMOTION_TOKEN"] == "${{ steps.token.outputs.token }}"
-    assert start["env"]["ENGSYS_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
-    assert start["env"]["ENGSYS_HEAD_REF"] == "${{ github.event.pull_request.head.ref }}"
-    assert start["run"] == "python3 -I trusted/ci/verify_promotion.py dispatch"
-
-
 def test_the_starter_rechecks_the_same_way():
     data = load(STARTER)
-    assert data[True] == TRIGGERS
+    # The starter still checks one workflow's run (#180).
+    starter = TRIGGERS | {
+        "workflow_run": TRIGGERS["workflow_run"] | {"workflows": ["Tests and quality"]}
+    }
+    assert data[True] == starter
     assert data["concurrency"] == {
         "group": group("release-check", "tests-and-quality.yml"),
         "cancel-in-progress": True,

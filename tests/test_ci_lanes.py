@@ -1149,14 +1149,12 @@ def test_gate_names_both_gates():
     assert gate.REQUIRED == {
         "Tests and quality gate": {
             "route",
-            "data",
             "code",
             "unit",
             "coverage",
             "plan",
             "mutation",
             "score",
-            "regression",
         },
         "File checks gate": {
             "route",
@@ -1363,3 +1361,63 @@ def test_install_tool_names_the_tool_in_errors(tmp_path, monkeypatch, capsys):
     big = b"x" * (install_tool.MAX_ARCHIVE + 1)
     with pytest.raises(install_tool.InstallError, match="The uv archive is larger"):
         install_tool.binary(big, install_tool.tools()["uv"])
+
+
+def test_gate_help_names_its_options(capsys, monkeypatch):
+    monkeypatch.setenv("PYTHON_COLORS", "0")  # Python 3.14 argparse colors its output.
+    with pytest.raises(SystemExit) as raised:
+        gate.main(["--help"], {})
+    assert raised.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert text.startswith("usage: gate [-h] --name NAME [--may-skip MAY_SKIP]")
+    assert "--name NAME the gate's check name" in text
+    assert "--may-skip MAY_SKIP a job allowed to be skipped this run" in text
+
+
+def test_gate_requires_a_name(capsys, monkeypatch):
+    monkeypatch.setenv("PYTHON_COLORS", "0")  # Python 3.14 argparse colors its output.
+    with pytest.raises(SystemExit) as raised:
+        gate.main([], {})
+    assert raised.value.code == 2
+    assert "the following arguments are required: --name" in capsys.readouterr().err
+
+
+def test_gate_messages_are_whole(capsys):
+    name = "File checks gate"
+    every = dict.fromkeys(gate.REQUIRED[name], "success")
+    assert gate.main(["--name", name], {"ENGSYS_NEEDS": needs(**every)}) == 0
+    assert capsys.readouterr().out == f"{name}: PASS\n"
+    assert gate.main(["--name", name], {}) == 1
+    assert capsys.readouterr().err == f"{name}: The job results are not valid JSON.\n"
+    assert gate.main(["--name", "Other gate"], {"ENGSYS_NEEDS": needs(**every)}) == 1
+    assert capsys.readouterr().err == "Other gate: This script does not know that gate.\n"
+    blocked = every | {"lint": "failure", "format": "skipped"}
+    assert gate.main(["--name", name], {"ENGSYS_NEEDS": needs(**blocked)}) == 1
+    assert capsys.readouterr().err == (
+        f"{name}: jobs did not succeed: format (skipped), lint (failure)\n"
+    )
+    skips = ["--may-skip", "format", "--may-skip", "lint"]
+    assert gate.main(["--name", name, *skips], {"ENGSYS_NEEDS": needs(**blocked)}) == 1
+    assert capsys.readouterr().err == f"{name}: jobs did not succeed: lint (failure)\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("{}", "The gate needs at least one job."),
+        ("[1]", "The gate needs at least one job."),
+        ('{"lint": {}}', "Job lint has no result."),
+        ('{"lint": "success"}', "Job lint has no result."),
+        ('{"lint": {"result": 1}}', "Job lint has no result."),
+    ],
+)
+def test_gate_result_messages_are_whole(text, message):
+    with pytest.raises(gate.GateError) as raised:
+        gate.results(text)
+    assert str(raised.value) == message
+
+
+def test_gate_names_every_unknown_skip():
+    with pytest.raises(gate.GateError) as raised:
+        gate.failures({"lint": "success"}, {"b", "a"}, frozenset())
+    assert str(raised.value) == "May-skip names a job the gate does not need: a, b"

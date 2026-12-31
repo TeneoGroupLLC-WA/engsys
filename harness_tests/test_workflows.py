@@ -15,18 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml"]
 GATES = [
-    ("ci.yml", "Tests and quality gate", {"data", "plan", "mutation", "score", "regression"}),
-    ("data-checks.yml", "File checks gate", set()),
+    ("ci.yml", "Tests and quality gate", {"plan", "mutation", "score"}),
+    ("data-checks.yml", "File checks gate", {"thresholds"}),
 ]
 
 MATRICES = {
-    ("ci.yml", "data"): [
-        "Lint (Ruff)",
-        "Format (Ruff)",
-        "Security lint (Bandit)",
-        "Dependency vulnerabilities (pip-audit)",
-        "Secret scan (Gitleaks)",
-    ],
     ("ci.yml", "code"): ["Type check (mypy)", "Example configuration check"],
 }
 
@@ -114,28 +107,24 @@ def test_check_matrices_keep_every_mandatory_check(key, names):
 def test_ci_keeps_rerun_evidence_and_fails_pipelines():
     text = (WORKFLOWS / "ci.yml").read_text()
     assert "defaults:\n  run:\n    shell: bash\n" in text
-    assert text.count("overwrite: true") == 3
+    assert text.count("overwrite: true") == 2
     planned = "${{ needs.plan.outputs.attempt }}"
     assert f"name: mutation-job-{planned}-${{{{ matrix.job }}}}" in text
-    assert text.count(f"name: mutation-plan-{planned}") == 3
-    # The score keeps only a full report, for 90 days; the regression job reads this run's.
-    assert text.count(f"name: mutation-report-{planned}") == 2
-    score = job_text("ci.yml", "score")
-    assert "if: ${{ needs.plan.outputs.scope == 'full' }}" in score
-    assert "retention-days: 90" in score
-    assert "if: ${{ github.event_name != 'push' }}" in job_text("ci.yml", "plan")
-    regression = job_text("ci.yml", "regression")
-    assert (
-        "if: ${{ github.event_name == 'workflow_dispatch' && needs.score.result == 'success' }}"
-        in regression
-    )
-    assert "engsys mutation-baseline" in regression and "--deployment-branch prod" in regression
-    assert "run-id: ${{ steps.baseline.outputs.run-id }}" in regression
+    assert text.count(f"name: mutation-plan-{planned}") == 2
     assert f"pattern: mutation-job-{planned}-*" in text
-    assert "github.event.pull_request.base.sha" in job_text("ci.yml", "route")
-    data = job_text("ci.yml", "data")
-    assert "github.event_name != 'pull_request'" in data
-    assert "format('refs/heads/{0}', github.event.repository.default_branch)" in data
+    route = job_text("ci.yml", "route")
+    assert "github.event.pull_request.base.sha" in route
+    # A release into prod trusts main's tip, never prod's older copy of the trusted code.
+    trusted = "(github.base_ref == 'prod' && github.event.repository.default_branch)"
+    assert route.index(trusted) < route.index("github.event.pull_request.base.sha")
+    # A release's run is named after the prod commit that it merged with, and the release
+    # check compares that name with prod's current commit.
+    name = yaml.safe_load(text)["run-name"]
+    assert (
+        "format('Release test of #{0} against prod {1}', "
+        "github.event.pull_request.number, github.event.pull_request.base.sha)"
+    ) in name
+    assert name.startswith("${{ github.base_ref == 'prod'") and name.endswith("|| ' ' }}")
 
 
 MAIN_EVENTS = ("push:", "schedule:", "workflow_dispatch:")
@@ -215,9 +204,10 @@ def test_mutation_waits_for_unit_tests_and_coverage():
 
 
 def test_ci_runs_on_pull_requests_main_a_schedule_and_dispatch():
+    """A pull request into prod is a release, and its run is the release's full check."""
     on = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())[True]
     assert on == {
-        "pull_request": {"branches": ["main"]},
+        "pull_request": {"branches": ["main", "prod"]},
         "push": {"branches": ["main"]},
         "schedule": [{"cron": "7 8 * * 1"}],
         "workflow_dispatch": None,
@@ -238,18 +228,24 @@ def test_ci_concurrency_keeps_push_runs_apart_from_other_events():
     }
 
 
-def test_ci_runs_data_checks_on_every_main_event_and_the_gate_requires_them():
+def test_ci_skips_mutation_only_on_a_push():
     found = jobs("ci.yml")
-    assert found["data"]["if"] == (
-        "${{ github.event_name != 'pull_request'"
-        " && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
-    )
+    assert "data" not in found
     gate = found["gate"]["steps"][1]
     assert gate["env"]["EVENT"] == "${{ github.event_name }}"
     assert 'set -- --name "Tests and quality gate"\n' in gate["run"]
-    # Only a pull request may skip the data checks.
-    assert gate["run"].count("--may-skip data") == 1
-    assert 'if [ "$EVENT" = pull_request ]; then set -- "$@" --may-skip data; fi\n' in gate["run"]
+    assert "--may-skip data" not in gate["run"]
+    assert (
+        'if [ "$EVENT" = push ]; then set -- "$@" --may-skip plan --may-skip score; fi\n'
+        in gate["run"]
+    )
+    assert found["plan"]["if"] == "${{ github.event_name != 'push' }}"
+    assert found["plan"]["name"] == (
+        "${{ github.base_ref == 'prod' && 'Full mutation test plan' || 'Mutation test plan' }}"
+    )
+    plan = job_text("ci.yml", "plan")
+    assert "SCOPE: ${{ github.base_ref == 'prod' && 'full' || 'auto' }}" in plan
+    assert '--scope "$SCOPE"' in plan
 
 
 def refusal(event: str, ref: str, default: str = "main") -> int:
@@ -314,6 +310,8 @@ def test_promotion_verifier_expects_every_ci_yml_job():
     text = (WORKFLOWS / "ci.yml").read_text()
     names = set(re.findall(r"^    name: (.+)$", text, re.MULTILINE))
     names |= set(re.findall(r"- \{ name: ([^,]+), check:", text))
+    # The plan job's name says whether the run was full; the verifier expects the full one.
+    names |= {"Full mutation test plan"}
     assert {name for name in names if "${{" not in name} == verifier.EXPECTED
 
 
