@@ -1,0 +1,10 @@
+# engsys's settings for this repository. docs/mutation.md describes them.
+#
+# This file is on the protected list, because it decides which code the mutation score covers.
+[mutation]
+# The folders whose Python code is scored.
+source_folders = ["src/engsys", "install", "ci"]
+# The folders whose tests the mutation engine runs.
+test_folders = ["tests"]
+# What else those tests need in the engine's copy of the repository.
+also_copy = ["pyproject.toml", ".env.example"]
