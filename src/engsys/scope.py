@@ -23,12 +23,30 @@ Symbols = dict[tuple[str, str], str]
 # For each changed file: its changed functions, or why the whole file is in scope.
 Selection = dict[Path, set[tuple[str, str]] | str]
 PRAGMA = re.compile(rb"no\s*mutate", re.IGNORECASE)
+RANGE = re.compile(rb"no\s*mutate\W*(start|end)\b", re.IGNORECASE)
+
+
+def ranged_lines(lines: list[bytes]) -> set[int]:
+    """Return the line numbers inside exemption ranges, which may lie outside any function."""
+    covered: set[int] = set()
+    opened = None
+    for number, line in enumerate(lines, 1):
+        mark = RANGE.search(line)
+        if mark and mark.group(1).lower() == b"start":
+            opened = number
+        elif mark and opened is not None:
+            covered.update(range(opened, number + 1))
+            opened = None
+    if opened is not None:
+        covered.update(range(opened, len(lines) + 1))
+    return covered
 
 
 def module_functions(source: bytes) -> tuple[Symbols, str]:
     """Return mutable units and the remaining module structure independently."""
     tree = ast.parse(source)
     lines = source.splitlines()
+    covered = ranged_lines(lines)
     units: Symbols = {}
 
     def record(owner: str, function: Function) -> None:
@@ -42,7 +60,9 @@ def module_functions(source: bytes) -> tuple[Symbols, str]:
             for number in range(start, end + 1)
             if PRAGMA.search(lines[number - 1])
         ]
-        units[key] = ast.dump(function) + repr(exempt)
+        # A range that starts or ends outside the function can still cover its lines.
+        inside = [number - start for number in range(start, end + 1) if number in covered]
+        units[key] = ast.dump(function) + repr(exempt) + repr(inside)
 
     body = []
     for node in tree.body:

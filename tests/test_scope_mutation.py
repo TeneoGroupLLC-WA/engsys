@@ -113,6 +113,14 @@ def history(tmp_path):
             {("", "a"), ("", "b")},
         ),
         (FIRST, FIRST.replace(b"+ 5", b"+ 5  # Pragma:No Mutate"), "an exemption comment changed"),
+        # An unchanged exemption range that moves from alpha to beta changes both.
+        (
+            b"# pragma: no mutate start\n"
+            + FIRST.replace(b"\ndef beta", b"# pragma: no mutate end\ndef beta"),
+            FIRST.replace(b"\ndef beta", b"# pragma: no mutate start\ndef beta")
+            + b"# pragma: no mutate end\n",
+            {("", "alpha"), ("", "beta")},
+        ),
     ],
 )
 def test_changed_functions(before, after, expected):
