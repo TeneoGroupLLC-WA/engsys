@@ -23,7 +23,19 @@ Symbols = dict[tuple[str, str], str]
 # For each changed file: its changed functions, or why the whole file is in scope.
 Selection = dict[Path, set[tuple[str, str]] | str]
 PRAGMA = re.compile(rb"no\s*mutate", re.IGNORECASE)
-RANGE = re.compile(rb"no\s*mutate\W*(start|end)\b", re.IGNORECASE)
+
+
+def range_marker(line: bytes) -> str | None:
+    """Return start or end for a range marker, read as the engine reads it, or None.
+
+    The engine takes a range marker only from a comment alone on its line, whose first word
+    after "no mutate" is start or end. An inline one is a line exemption.
+    """
+    text = line.decode("utf-8", "replace").lstrip("\ufeff").strip()
+    if not text.startswith("#") or "# pragma:" not in text or "no mutate" not in text:
+        return None
+    words = text.partition("no mutate")[2].strip().lstrip(": ").split(",", 1)[0].split()
+    return words[0] if words and words[0] in ("start", "end") else None
 
 
 def ranged_lines(lines: list[bytes]) -> set[int]:
@@ -31,8 +43,8 @@ def ranged_lines(lines: list[bytes]) -> set[int]:
     covered: set[int] = set()
     opened = None
     for number, line in enumerate(lines, 1):
-        mark = RANGE.search(line)
-        if mark and mark.group(1).lower() == b"start":
+        mark = range_marker(line)
+        if mark == "start":
             opened = number
         elif mark and opened is not None:
             covered.update(range(opened, number + 1))
