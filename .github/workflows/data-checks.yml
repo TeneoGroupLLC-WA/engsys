@@ -235,7 +235,7 @@ jobs:
   # Only a pull request into the default branch can change a threshold. A release carries
   # changes that already passed this job.
   thresholds:
-    name: Threshold changes
+    name: Protected changes
     needs: route
     if: >-
       ${{ github.event_name == 'pull_request_target'
@@ -254,15 +254,18 @@ jobs:
         run: >-
           python3 -I trusted/ci/thresholds.py --extract-base "$BASE"
           --git-dir "$RUNNER_TEMP/subject.git" --output "$RUNNER_TEMP/base-gates.toml"
-      - name: Fail if a threshold is lowered without a maintainer's approval
+      - name: Fail a lowered threshold or a protected path change without a maintainer's approval
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.fetch.outputs.merge-base }}
           ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           ENGSYS_PULL_NUMBER: ${{ github.event.pull_request.number }}
           ENGSYS_THRESHOLD_APPROVERS: ${{ vars.ENGSYS_THRESHOLD_APPROVERS }}
         run: >-
           python3 -I trusted/ci/thresholds.py --trusted trusted/ci/gates.toml
           --subject "$RUNNER_TEMP/subject/ci/gates.toml" --base "$RUNNER_TEMP/base-gates.toml"
+          --protected trusted/ci/protected.toml --git-dir "$RUNNER_TEMP/subject.git"
+          --merge-base "$BASE"
 
   gate:
     name: File checks gate
@@ -281,7 +284,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: ci/gate.py
           sparse-checkout-cone-mode: false
-      # Every needed job must succeed. Only Threshold changes may be skipped, and only when
+      # Every needed job must succeed. Only Protected changes may be skipped, and only when
       # the run is not a pull request into the default branch.
       - env:
           ENGSYS_NEEDS: ${{ toJSON(needs) }}
