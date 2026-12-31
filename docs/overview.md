@@ -28,8 +28,8 @@ An outsider's pull request, from a fork, always runs on GitHub's runners. Anyone
 2. Two workflows check it. One reads the pull request's files with the default branch's tools and never runs them. GitHub runs the default branch's copy of that workflow, so a pull request cannot change these checks. The other runs the pull request's code: the type check, the unit tests, and the mutation tests. Then it measures coverage and the mutation score against the thresholds.
 3. Each workflow ends with a gate, and `main` requires both gates. A gate passes only if every job that it covers ran and passed. A skipped job counts as a failure, because GitHub counts a skipped job as a passed required check.
 4. A maintainer approves the pull request, and a code owner approves too if it changes a restricted path, such as a workflow. The pull request merges.
-5. The push to `main` runs the full set of checks again, on the merged commit.
-6. A release is a pull request from `main` into `prod`. It runs no tests. A release check makes sure that `main`'s full run for that exact commit passed, and posts a check as its own App. A maintainer approves the release. This is the only human approval in a release.
+5. The push to `main` runs the checks again, except mutation, on the merged commit, so that a broken merge shows at once.
+6. A release is a pull request from `main` into `prod`. It runs every check again on its own merge commit, mutation over all of the code included, and trusts no earlier run. A release check makes sure that this run passed for that exact commit, and posts a check as its own App. A maintainer approves the release. This is the only human approval in a release.
 7. Each host fetches `prod` with a read-only credential and installs it. No CI runner holds a deployment credential.
 
 ## What keeps it safe
@@ -46,7 +46,7 @@ A monitor, on a machine apart from the runners, reads the pools' metrics and the
 
 ## Layers on top
 
-engsys is the core pipeline: the runners, the checks, the gates, the release check, and the deployment. Other tools can add a layer on top of it, and engsys does not include them. For example, an automated reviewer can post its own required check, as its own App, after every other check passes. The gates already make sure that every check ran and passed, so a layer adds only its own judgment and does not repeat the checks. A layer depends on the pipeline, and the pipeline does not depend on any layer.
+engsys is the core pipeline: the runners, the checks, the gates, the release check, and the deployment. The [pipeline standard](pipeline.md) works the same way for people only, for people with AI agents, and for AI agents only. Other tools can add a layer on top of it, and engsys does not include them. A repository adds gates for its own product, such as a container build, and an AI layer adds gates for AI-written code, such as a check for copied material. For example, an automated reviewer can post its own required check, as its own App, after every other check passes. The gates already make sure that every check ran and passed, so a layer adds only its own judgment and does not repeat the checks. A layer depends on the pipeline, and the pipeline does not depend on any layer.
 
 ## What is planned
 
@@ -56,6 +56,7 @@ engsys is the core pipeline: the runners, the checks, the gates, the release che
 
 | Document | What it covers |
 | --- | --- |
+| [Pipeline standard](pipeline.md) | The source of truth for the path to production: goals, stages, the 27 gates, ways of working, and how to add a gate. |
 | [Requirements](requirements.md) | What engsys must do, and how each requirement is accepted. |
 | [Architecture](architecture.md) | The main decisions and the reasons for them. |
 | [CI/CD guidance](ci-cd.md) | The rules that every repository that engsys serves follows. |

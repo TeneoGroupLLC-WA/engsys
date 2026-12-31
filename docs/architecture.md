@@ -74,6 +74,10 @@ A pull request from a branch of the repository itself counts as ours, because pu
 
 This is a standing rule about capacity, not an interim security measure. Making host runners single-use (#115) does not bring outsiders' pull requests back onto our runners. Decided by the maintainer on 2026-12-25.
 
+## Decision 8 · One pipeline for every way of working
+
+The [pipeline standard](pipeline.md) is the same for people only, for people with AI agents, and for AI agents only. The gates never depend on who wrote a change. Only two things vary: who reviews, and which gates a repository adds on top of the 27 base gates. A repository adds gates for its own product, such as a container build. An AI layer adds gates for the risks of AI-written code, such as a check for copied material. In every way of working, a person decides releases, protected changes, lower thresholds, exceptions, and the gates that do not apply. A new gate is tried on recent merged pull requests before it blocks, and it joins the list on `main` that the final gate reads.
+
 ## Deployment preflight
 
 - Verify the dedicated mount, unit startup, service identity, filesystem and network access, and host capacity. Record inventory, measurements, and provisioning evidence in the private deployment workspace.
