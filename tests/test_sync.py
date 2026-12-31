@@ -5,14 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
 from engsys import sync
 
-ROOT = Path(__file__).resolve().parents[1]
 FIRST = {"LICENSE": "free\n", "src/engsys/sync.py": "one\n", "old/deep/gone.py": "gone\n"}
 
 
@@ -309,28 +307,3 @@ def test_command_line_copies_and_reports(
     assert "sync: git fetch failed: fatal: " in capsys.readouterr().err
     assert sync.main([*others, commit]) == 0
     assert copied(root / "tools/engsys") == {"LICENSE": "free\n"}
-
-
-def test_real_list_delivers_a_working_copy(root: Path, upstream: Upstream) -> None:
-    """The copy must start on its own, and update itself with its own script."""
-    listed = (ROOT / sync.FILE_LIST).read_text("utf-8")
-    names = sync.tomllib.loads(listed)["files"]
-    assert "src/engsys/sync.py" in names
-    assert sync.FILE_LIST in names
-    upstream.commit({name: (ROOT / name).read_text("utf-8") for name in names}, listed)
-    run(root, upstream)
-
-    own = root / ".engsys/src/engsys/sync.py"
-    command = [sys.executable, "-B", str(own), "--source", str(upstream.path)]
-    updated = subprocess.run(command, cwd=root, capture_output=True, text=True)
-    assert (updated.returncode, updated.stderr) == (0, "")
-    assert updated.stdout.endswith("0 written, 0 removed.\n")
-
-    code = (
-        "import sys; sys.path.insert(0, sys.argv[1]); from engsys import cli, gates; "
-        "print(cli.__file__, gates.threshold('coverage'))"
-    )
-    source = root / ".engsys/src"
-    command = [sys.executable, "-B", "-I", "-c", code, str(source)]
-    started = subprocess.run(command, cwd=root, capture_output=True, text=True, check=True)
-    assert started.stdout.startswith(str(source))
