@@ -10,18 +10,20 @@ passes only if all of these hold:
 
 - the pull request's head is a branch of this repository named after the default branch;
 - its head commit is the default branch's current tip;
-- the latest ``pull_request`` run of ``ci.yml`` for that exact commit, from this
-  repository's default branch, finished with success on its latest attempt. That is the
-  release pull request's own run: it checks the merge commit that the deployment branch
-  would get, with every job, the data checks and full mutation included. No earlier run,
-  such as the default branch's push run, counts;
-- every job of that attempt succeeded, the expected jobs are all present, and only a
+- the open release pull request is the one that the runs below name, and the deployment
+  branch's current commit is the one that they merged with;
+- the latest ``pull_request`` run of ``ci.yml`` and the latest ``pull_request_target`` run
+  of ``data-checks.yml`` for that exact commit, from this repository's default branch,
+  each finished with success on its latest attempt. They are the release pull request's
+  own runs: every job of both lanes, full mutation included. No earlier run, such as the
+  default branch's push runs, counts;
+- every job of each attempt succeeded, the expected jobs are all present, and only a
   mutation job may be skipped.
 
 It writes the result as JSON. It never fails silently: any error becomes a failing result.
 
-The workflow also runs it on ``workflow_run``, when a rerun of that pull request run of
-``ci.yml`` starts and when such a run finishes, with that run's commit as the head.
+The workflow also runs it on ``workflow_run``, when a rerun of either pull request run
+starts and when such a run finishes, with that run's commit as the head.
 It reads the latest attempt each time, so a rerun that is still running or that failed
 turns an earlier success on the commit into a failure. On any event but
 ``pull_request_target``, a success counts only while an open pull request from the
@@ -47,6 +49,7 @@ from pathlib import Path
 
 CHECK = "engsys / main CI verified"
 WORKFLOW = ".github/workflows/ci.yml"
+FILE_CHECKS = ".github/workflows/data-checks.yml"
 API = "https://api.github.com"
 PAGE = 100
 SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
@@ -66,8 +69,30 @@ EXPECTED = frozenset(
         "Tests and quality gate",
     }
 )
+# The jobs of a release's run of data-checks.yml, the file checks, that must all succeed.
+FILE_CHECK_JOBS = frozenset(
+    {
+        "Choose file check runners",
+        "Lint (Ruff)",
+        "Format (Ruff)",
+        "Security lint (Bandit)",
+        "Dependency vulnerabilities (pip-audit)",
+        "Secret scan (Gitleaks)",
+        "Threshold changes",
+        "File checks gate",
+    }
+)
 # A mutation job is skipped when the plan has no mutants. Mutation score still runs.
 MAY_SKIP = re.compile(r"Mutation tests( \(.*\))?")
+# Threshold changes runs only on a pull request into the default branch, so a release
+# skips it, and File checks gate allows that skip.
+FILE_CHECKS_MAY_SKIP = re.compile(r"Threshold changes")
+# Each lane's workflow, the event of a release's run of it, its expected jobs, and the jobs
+# that may be skipped.
+LANES = (
+    (WORKFLOW, "pull_request", EXPECTED, MAY_SKIP),
+    (FILE_CHECKS, "pull_request_target", FILE_CHECK_JOBS, FILE_CHECKS_MAY_SKIP),
+)
 Fetch = Callable[[str, Mapping[str, str]], object]
 
 
@@ -169,28 +194,36 @@ def candidate(environ: Mapping[str, str]) -> tuple[str, str, str]:
     return repository, head, default
 
 
-def latest_run(fetch: Fetch, repository: str, head: str, default: str) -> dict[str, object]:
+def latest_run(
+    fetch: Fetch,
+    repository: str,
+    head: str,
+    default: str,
+    workflow: str = WORKFLOW,
+    event: str = "pull_request",
+) -> dict[str, object]:
+    name = workflow.rsplit("/", 1)[-1]
     runs = pages(
         fetch,
-        f"/repos/{repository}/actions/workflows/ci.yml/runs",
+        f"/repos/{repository}/actions/workflows/{name}/runs",
         "workflow_runs",
-        {"event": "pull_request", "branch": default, "head_sha": head},
+        {"event": event, "branch": default, "head_sha": head},
     )
     matching = [
         run
         for run in runs
         if run.get("head_sha") == head
-        and run.get("event") == "pull_request"
+        and run.get("event") == event
         and run.get("head_branch") == default
         # A fork's branch may also be named after the default branch.
         and isinstance(source := run.get("head_repository"), dict)
         and str(source.get("full_name", "")).lower() == repository.lower()
         # The workflow runs endpoint may give the path with a ref suffix, such as "@main".
-        and str(run.get("path", "")).split("@", 1)[0] == WORKFLOW
+        and str(run.get("path", "")).split("@", 1)[0] == workflow
     ]
     if not matching:
         raise VerifyError(
-            f"No pull request run of ci.yml from {default} for {head[:12]}. The release "
+            f"No pull request run of {name} from {default} for {head[:12]}. The release "
             "pull request starts one when it opens or its head changes."
         )
     return max(matching, key=lambda run: (str(run.get("created_at", "")), number(run, "id")))
@@ -203,17 +236,21 @@ def number(item: Mapping[str, object], key: str) -> int:
     return value
 
 
-def job_problems(jobs: Sequence[Mapping[str, object]]) -> list[str]:
+def job_problems(
+    jobs: Sequence[Mapping[str, object]],
+    expected: frozenset[str] = EXPECTED,
+    may_skip: re.Pattern[str] = MAY_SKIP,
+) -> list[str]:
     """What keeps an attempt's jobs from proving the commit, in a stable order."""
     problems = []
     seen = set()
     for job in jobs:
         name, conclusion = str(job.get("name") or ""), str(job.get("conclusion") or "")
         seen.add(name)
-        if conclusion == "success" or (conclusion == "skipped" and MAY_SKIP.fullmatch(name)):
+        if conclusion == "success" or (conclusion == "skipped" and may_skip.fullmatch(name)):
             continue
         problems.append(f"{name or '(unnamed)'}: {conclusion or 'unfinished'}")
-    problems.extend(f"{name}: missing" for name in sorted(EXPECTED - seen))
+    problems.extend(f"{name}: missing" for name in sorted(expected - seen))
     return problems
 
 
@@ -235,8 +272,6 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
             "summary": f"No open pull request from {default} into {target} has "
             f"{head[:12]} as its head, so no success is posted.",
         }
-    run = latest_run(fetch, repository, head, default)
-    run_id, attempt = number(run, "id"), number(run, "run_attempt")
     # A run tests the merge with the deployment branch as it was when the run started. Its
     # name gives the release pull request and that commit, so a closed release's run, or a
     # run from before the deployment branch moved, never counts.
@@ -244,31 +279,37 @@ def verify(fetch: Fetch, environ: Mapping[str, str]) -> dict[str, object]:
     commit = mapping(deployed.get("commit"), "branch").get("sha")
     if not isinstance(commit, str) or not SHA.fullmatch(commit):
         raise VerifyError(f"GitHub returned an unexpected commit for {target}.")
-    if run.get("display_title") != f"Release test of #{pull} against {target} {commit}":
-        raise VerifyError(
-            f"ci.yml run {run_id} is not pull request #{pull}'s test of a merge with "
-            f"{target}'s current commit. Push to {default}, or close and reopen the release "
-            "pull request, to start a new run."
+    verified = []
+    for workflow, event, expected, may_skip in LANES:
+        name = workflow.rsplit("/", 1)[-1]
+        run = latest_run(fetch, repository, head, default, workflow, event)
+        run_id, attempt = number(run, "id"), number(run, "run_attempt")
+        if run.get("display_title") != f"Release test of #{pull} against {target} {commit}":
+            raise VerifyError(
+                f"{name} run {run_id} is not pull request #{pull}'s test of a merge with "
+                f"{target}'s current commit. Push to {default}, or close and reopen the "
+                "release pull request, to start a new run."
+            )
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            raise VerifyError(
+                f"{name} run {run_id} is {run.get('status')}, "
+                f"{run.get('conclusion') or 'no result'}."
+            )
+        jobs = pages(
+            fetch,
+            f"/repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs",
+            "jobs",
+            {},
         )
-    if run.get("status") != "completed" or run.get("conclusion") != "success":
-        raise VerifyError(
-            f"ci.yml run {run_id} is {run.get('status')}, {run.get('conclusion') or 'no result'}."
-        )
-    jobs = pages(
-        fetch,
-        f"/repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs",
-        "jobs",
-        {},
-    )
-    problems = job_problems(jobs)
-    if problems:
-        raise VerifyError(f"ci.yml run {run_id} attempt {attempt}: " + "; ".join(problems))
+        problems = job_problems(jobs, expected, may_skip)
+        if problems:
+            raise VerifyError(f"{name} run {run_id} attempt {attempt}: " + "; ".join(problems))
+        verified.append(f"{name} run {run_id}, attempt {attempt}: {len(jobs)} jobs")
     return {
         "conclusion": "success",
         "head_sha": head,
-        "title": f"{default} at {head[:12]} passed ci.yml",
-        "summary": f"Verified the release's ci.yml run {run_id}, attempt {attempt}: "
-        f"{len(jobs)} jobs.",
+        "title": f"{default} at {head[:12]} passed both lanes",
+        "summary": "Verified the release's " + "; ".join(verified) + ".",
     }
 
 

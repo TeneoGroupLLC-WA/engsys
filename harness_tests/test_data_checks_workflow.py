@@ -228,3 +228,12 @@ def test_the_contract_test_catches_default_permissions():
     data = workflow()
     data["permissions"] = {"contents": "read"}
     assert checks_problems(data) == ["default permissions"]
+
+
+def test_a_release_run_of_file_checks_is_named_like_ci():
+    # The release check accepts each lane's run only under the same release name.
+    def name(path):
+        return yaml.safe_load((WORKFLOWS / path).read_text())["run-name"]
+
+    assert name("data-checks.yml") == name("ci.yml")
+    assert "github.event.pull_request.number" in name("data-checks.yml")

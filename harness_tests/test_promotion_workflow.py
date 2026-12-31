@@ -23,11 +23,19 @@ def flat(text):
 def ci_run(workflow):
     """The clauses that admit only the run of the named workflow that a release checks:
     for engsys, the release pull request's own run; for the starter, main's push run."""
-    event = "pull_request" if workflow == "ci.yml" else "push"
-    return (
-        f"{RUN}.event == '{event}' && ({RUN}.path == '.github/workflows/{workflow}' "
-        f"|| startsWith({RUN}.path, '.github/workflows/{workflow}@'))"
-    )
+
+    def run(event, name):
+        return (
+            f"{RUN}.event == '{event}' && ({RUN}.path == '.github/workflows/{name}' "
+            f"|| startsWith({RUN}.path, '.github/workflows/{name}@'))"
+        )
+
+    if workflow == "ci.yml":
+        # engsys checks both lanes' runs: ci.yml's and the file checks'.
+        return (
+            f"({run('pull_request', 'ci.yml')} || {run('pull_request_target', 'data-checks.yml')})"
+        )
+    return run("push", workflow)
 
 
 def group(prefix, workflow):
@@ -63,7 +71,7 @@ TRIGGERS = {
         "types": ["opened", "synchronize", "reopened", "edited"],
     },
     "workflow_run": {
-        "workflows": ["Tests and quality"],
+        "workflows": ["Tests and quality", "File checks"],
         "branches": ["main"],
         "types": ["in_progress", "completed"],
     },
@@ -113,7 +121,11 @@ def test_engsys_rechecks_when_mains_ci_is_rerun_or_finishes():
 
 def test_the_starter_rechecks_the_same_way():
     data = load(STARTER)
-    assert data[True] == TRIGGERS
+    # The starter still checks one workflow's run (#180).
+    starter = TRIGGERS | {
+        "workflow_run": TRIGGERS["workflow_run"] | {"workflows": ["Tests and quality"]}
+    }
+    assert data[True] == starter
     assert data["concurrency"] == {
         "group": group("release-check", "tests-and-quality.yml"),
         "cancel-in-progress": True,
