@@ -35,7 +35,7 @@ flowchart TB
     G -- pass --> P[A person approves<br/>that exact commit]
     P --> D[Production installs<br/>the released version]
     D --> S{Smoke test}
-    S -- fail --> B2[Roll back to the<br/>last version]
+    S -- fail --> B2[Roll back to the last<br/>version that passed]
     S -- pass --> Live[Live]
     W[Weekly run on main] -.-> I3[Issue opened<br/>on a failure]
 ```
@@ -43,14 +43,14 @@ flowchart TB
 `main` and production are always separate. A change that merges to `main` is accepted, but it is not live. Only a release moves code to production:
 
 1. A person starts a release for one exact commit of `main`.
-2. Every release gate runs on that commit, because a release trusts no earlier result.
+2. Every release check runs on that commit, because a release trusts no earlier result. The final gate (18) covers these checks. The approval, the install and the smoke test come after it, in this order.
 3. A person approves the release. The approval counts only for that exact commit. A new commit cancels it, and the release gates run again.
 4. Production installs only released versions. Nothing installs directly from `main`.
-5. A smoke test makes sure that the installed version can do its main job. If it fails, production goes back to the last version.
+5. A smoke test makes sure that the installed version can do its main job. If it fails, production goes back to the newest version that passed its own smoke test on that target. If no such version exists, the target stops the new version, and a person decides what to do.
 
 Releases are small and frequent. A small release is easier to approve and to undo, and it shows faster which change caused a problem. As a guideline, a repository releases at least once a week when `main` has something new to ship.
 
-A weekly run repeats the release checks on `main`. It finds problems that no change caused, such as a new security warning about a package, and it opens an issue when something fails.
+A weekly run repeats the release's checks on `main`, without the approval, the install and the smoke test. It finds problems that no change caused, such as a new security warning about a package, and it opens an issue when something fails.
 
 ## Goals
 
@@ -82,7 +82,7 @@ Speed and coverage pull against each other, so each stage has a goal for both. A
 A gate cannot pass because it quietly looked at less than it must:
 
 - An empty check passes only if trusted code from `main` confirms that there was nothing to check. For example, a pull request that changes no source file has no mutants, and the mutation gate passes only when `main`'s planner says so. A missing or broken plan fails.
-- Coverage and mutation testing compare the files that they measured with the list of files that ship. A shipped file that they did not measure fails the gate, unless a person approved its exclusion with a reason.
+- Coverage compares the files that it measured with the list of files that ship, at every stage, because a pull request's unit tests run in full. Mutation testing does the same at the release and in the weekly run, where its scope is the whole product. A shipped file that was not measured fails the gate, unless a person approved its exclusion with a reason.
 - When a release gate is turned on, it checks its full scope from the first day. A new pull request gate may block at first only on the files that a change touched, because old code may not pass it yet. Leaked secrets, failing tests, and the coverage and mutation standard at a release always block.
 - Each gate reports what it looked at, for example "12 of 12 changed functions" or "all 140 files", and fails when that is less than its goal. Every gate must do this, so it is its own piece of work in the [order of work](#order-of-work).
 
@@ -168,7 +168,7 @@ sequenceDiagram
     Check->>Prod: Install X
     Prod->>Prod: Smoke test
     alt Smoke test fails
-        Prod->>Prod: Go back to the last version
+        Prod->>Prod: Go back to the last version that passed
     end
 ```
 
@@ -199,15 +199,15 @@ The tables below use three words for how much a gate looks at:
 | 7 | Mutation testing | A score under 85% at a release. Under the repository's own goal on a pull request | B | Diff: changed functions | No | Full: every mutant |
 | 8 | Secrets | Passwords, keys and tokens | C | Files, and every commit in the pull request | Full history | Full history |
 | 9 | Code security scan | Findings of medium severity or above | C | Diff: new findings | Full | Full |
-| 10 | Packages with known holes | A package with a known security hole | C | Diff: packages that the pull request adds or updates | Full | Full: high and critical holes that have a fix |
+| 10 | Packages with known holes | A package with a known security hole | C | Diff: packages that the pull request adds or updates | Full | Full: every critical hole, and high holes that have a fix |
 | 11 | Package rules | A version that is not locked. A version under 14 days old, unless it is a security fix. A package that is not in the official registry, or a license that is not allowed | C | Diff | No | Full, except the 14 days |
 | 12 | CI workflow security | A workflow with a security hole or more permissions than it needs | C, D | Full | Full | Full |
 | 13 | Independent review | A pull request with no approval of its newest commit from someone other than the author, or with an open blocking comment | E | Diff | No | No |
 | 14 | Protected changes | A change to a protected path without a person's approval of the current commit. A lower threshold, a removed gate or a gate that covers less, without a person's approval | D | Diff | No | No |
 | 15 | Up to date with `main` | A pull request that was not tested together with the latest `main` | F | Yes | No | No |
-| 16 | Smoke test and rollback | A release that cannot do its main job after it is installed. Production goes back to the last version | G | No | No | Full |
+| 16 | Smoke test and rollback | A release that cannot do its main job after it is installed. Production goes back to the newest version that passed its smoke test on that target | G | No | No | Full |
 | 17 | Release approval | A release that no person approved for its exact commit, or that has no new version number and release notes | A | No | No | Yes |
-| 18 | Final gate | A required check that failed, crashed, timed out, was skipped, measured nothing or is missing | A | Yes | Yes | Yes, on the exact commit that ships |
+| 18 | Final gate | A required check that failed, crashed, timed out, was skipped, measured nothing or is missing | A | Yes | Yes | Yes, on the exact commit that ships, before the approval |
 
 ### Only if the repository has it
 
@@ -250,10 +250,10 @@ Mutation testing (7):
 - On a pull request, the run passes if only one mutant survives, whatever the score, and the result names that mutant for the reviewer. In a very small change, one mutant can sink the score, and some mutants cannot be caught by any test. At a release, only the score counts.
 - Trusted code from `main` works out the scope and the list of mutants, and the result is rejected unless every planned mutant has exactly one result.
 - Tests that mention the inside of the mutation tool are rejected, because they could tell when they run against a mutant.
-- An author can exempt one mutant that does not change what the program does, with a reason that the reviewer accepts. Exempting a whole file needs a person's approval.
+- An author can exempt one mutant that does not change what the program does, with a reason that the reviewer accepts. In an AI-only repository, that reviewer is the AI reviewer from a different model family. Exempting a whole file needs a person's approval.
 - If the run cannot finish within its time limit, it fails with the message "split the pull request".
 
-Packages (10 and 11): a pull request can propose a new package version as soon as it is published. All of its tests run in a virtual machine that is destroyed afterwards and holds no secrets. Only the age rule stays red, so the pull request cannot merge until the version is 14 days old. A harmful package can run code when it is installed, so the age rule does not wait for the release. An administrator can use the emergency bypass in an urgent case, and a security fix never waits.
+Packages (10 and 11): a pull request can propose a new package version as soon as it is published. All of its tests run in a virtual machine that is destroyed afterwards and holds no secrets. Only the age rule stays red, so the pull request cannot merge until the version is 14 days old. A harmful package can run code when it is installed, so the age rule does not wait for the release. An administrator can use the emergency bypass in an urgent case, and a security fix never waits. At a release, a critical hole blocks even when no fix exists yet. A person can approve an exception for one release, with a reason.
 
 Protected changes (14): the list of protected paths is a file on `main`, and the gate reads `main`'s copy, so a pull request cannot shorten the list that judges it. The list covers itself, the workflows and CI scripts, the gate settings and thresholds, the shared test settings, the list of test tools and their versions, the list of generated files, and the code that releases and deploys. Adding, editing, deleting and renaming a file all count, and a rename counts for its old and its new path. Only a person's approval of the current commit clears it. A missing, empty or unreadable list fails the gate.
 
@@ -413,7 +413,7 @@ Every step is approved, and the steps give only the order in which a repository 
 | 3 | The rest of the list for every repository | 2, 3, 4, 13 and 16 |
 | 4 | The gates that apply only to some repositories | 19 to 27 |
 
-Each gate reporting what it looked at is its own piece of work, after step 1. From step 1, coverage and mutation testing already compare the files that they measured with the list of shipped files.
+Each gate reporting what it looked at is its own piece of work, after step 1. From step 1, coverage already compares the files that it measured with the list of shipped files at every stage, and mutation testing does so at the release and in the weekly run.
 
 Before a repository builds, it compares itself with the 27 gates and marks each one "have it", "partly", "missing" or "does not apply", with the reason for the last one. A person approves the gates that do not apply. A repository with no release step adds one first.
 
