@@ -23,6 +23,10 @@ on:
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
+  # A queued pull request's queue commit, tested like a push to the default branch. Trusted
+  # tools come from the default branch, never from the queue commit or the one before it.
+  merge_group:
+    types: [checks_requested]
   # Weekly, to rescan dependencies and secrets against new advisories.
   schedule:
     - cron: "7 8 * * 1"
@@ -56,38 +60,49 @@ jobs:
     outputs:
       data-runner: ${{ steps.route.outputs.data-runner }}
       pull-request-source: ${{ steps.route.outputs.pull-request-source }}
+      trusted-sha: ${{ steps.pin.outputs.trusted-sha }}
     steps:
       # Before any checkout: an event other than a pull request must run on the default
       # branch, compared exactly, because a manual run uses the copy of this file on the
-      # branch it starts from. It needs no repository code.
+      # branch it starts from. A merge queue run must be one for the default branch. It
+      # needs no repository code.
       - name: Refuse a run from another branch
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_ref }}
           DEFAULT: ${{ github.event.repository.default_branch }}
         run: |
           python3 -I - <<'PYTHON'
           import os
 
-          if os.environ["EVENT"] != "pull_request_target" and os.environ["REF"] != "refs/heads/" + os.environ["DEFAULT"]:
+          default = "refs/heads/" + os.environ["DEFAULT"]
+          if os.environ["EVENT"] == "merge_group":
+              if os.environ["QUEUE_BASE"] != default:
+                  raise SystemExit("A merge queue run must be for the default branch.")
+          elif os.environ["EVENT"] != "pull_request_target" and os.environ["REF"] != default:
               raise SystemExit("Start this run from the default branch.")
           PYTHON
-      # On a pull request, the default branch's tip; otherwise the event's own commit of
-      # the default branch. The secret scan reads the whole history of a commit.
-      - &trusted
-        name: Check out the default branch into trusted/
+      # On a pull request, the default branch's tip; on a merge queue run, the default
+      # branch's tip, because the queue commit and its first parent hold unmerged changes;
+      # otherwise the event's own commit of the default branch.
+      - name: Check out the default branch into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: >-
+            ${{ (github.event_name == 'merge_group' && github.event.repository.default_branch)
+            || github.workflow_sha }}
           path: trusted
           persist-credentials: false
-          fetch-depth: >-
-            ${{ github.event_name != 'pull_request_target' && env.CHECK == 'secret-scan'
-            && '0' || '1' }}
+      # Every later job checks out this one commit, so a merge queue run judges with one
+      # copy of the default branch even if the branch moves during the run.
+      - name: Pin the default branch's commit
+        id: pin
+        run: echo "trusted-sha=$(git -C trusted rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
       - name: Route
         id: route
         env:
-          ENGSYS_ALLOWED_EVENTS: pull_request_target,push,schedule,workflow_dispatch
+          ENGSYS_ALLOWED_EVENTS: merge_group,pull_request_target,push,schedule,workflow_dispatch
           ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
           ENGSYS_OWNER_TYPE: ${{ github.event.repository.owner.type }}
           ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -129,7 +144,17 @@ jobs:
               print(f"HOME={home}", file=env)
               print(f"TMPDIR={temp}", file=env)
           PYTHON
-      - *trusted
+      # The commit that Route pinned. The secret scan reads the whole history of a commit.
+      - &trusted
+        name: Check out the default branch into trusted/
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.trusted-sha }}
+          path: trusted
+          persist-credentials: false
+          fetch-depth: >-
+            ${{ github.event_name != 'pull_request_target' && github.event_name != 'merge_group'
+            && env.CHECK == 'secret-scan' && '0' || '1' }}
       # Never setup-uv here: it runs a uv from the runner's tool cache, which an
       # earlier job on a persistent listener could have left, before any check.
       - name: Provide the pinned uv
@@ -143,22 +168,25 @@ jobs:
       - name: Provide the pinned Gitleaks
         if: ${{ env.CHECK == 'secret-scan' }}
         run: python3 -I trusted/ci/install_tool.py gitleaks --bin "$RUNNER_TEMP/engsys-checks/bin"
-      - &fetch
-        name: Fetch the pull request as data
+      # A merge queue run fetches its queue commit from the queue branch the same way.
+      - name: Fetch the pull request or the queue commit as data
         id: fetch
-        if: ${{ github.event_name == 'pull_request_target' }}
+        if: ${{ github.event_name == 'pull_request_target' || github.event_name == 'merge_group' }}
         env:
+          EVENT: ${{ github.event_name }}
           REPOSITORY: ${{ github.repository }}
           PULL: ${{ github.event.pull_request.number }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
-        run: >-
-          python3 -I trusted/ci/fetch_subject.py --repository "$REPOSITORY" --pull "$PULL"
-          --head "$HEAD" --base-branch "$BASE_BRANCH"
-          --git-dir "$RUNNER_TEMP/subject.git" --destination "$RUNNER_TEMP/subject"
-          >> "$GITHUB_OUTPUT"
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
+        run: |
+          if [ "$EVENT" = merge_group ]; then set -- --queue-ref "$QUEUE_REF"; else set -- --pull "$PULL"; fi
+          python3 -I trusted/ci/fetch_subject.py --repository "$REPOSITORY" "$@" \
+            --head "$HEAD" --base-branch "$BASE_BRANCH" \
+            --git-dir "$RUNNER_TEMP/subject.git" --destination "$RUNNER_TEMP/subject" \
+            >> "$GITHUB_OUTPUT"
       - name: Write the commit's files as data
-        if: ${{ github.event_name != 'pull_request_target' }}
+        if: ${{ github.event_name != 'pull_request_target' && github.event_name != 'merge_group' }}
         env:
           HEAD: ${{ github.workflow_sha }}
         run: >-
@@ -173,15 +201,16 @@ jobs:
           python3 -I trusted/ci/suppressions.py --git-dir "$RUNNER_TEMP/subject.git"
           --base "$BASE" --head "$HEAD" --report "$RUNNER_TEMP/suppressions.json"
           | tee -a "$GITHUB_STEP_SUMMARY"
-      # A pull request's secret scan reads its own commits; a commit's reads its history.
+      # A pull request's or a queue commit's secret scan reads its own commits; a commit's
+      # reads its history.
       - name: Run the check
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ steps.fetch.outputs.merge-base }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
           set -- --trusted trusted --tools "$RUNNER_TEMP/engsys-checks/bin" --subject "$RUNNER_TEMP/subject"
-          if [ "$CHECK" = secret-scan ] && [ "$EVENT" = pull_request_target ]; then
+          if [ "$CHECK" = secret-scan ] && { [ "$EVENT" = pull_request_target ] || [ "$EVENT" = merge_group ]; }; then
             set -- "$@" --git-dir "$RUNNER_TEMP/subject.git" --range "$BASE..$HEAD"
           elif [ "$CHECK" = secret-scan ]; then
             set -- "$@" --git-dir trusted/.git --range=--all
@@ -233,13 +262,15 @@ jobs:
     steps: *check-steps
 
   # Only a pull request into the default branch can change a threshold. A release carries
-  # changes that already passed this job.
+  # changes that already passed this job. A merge queue run judges its queued pull request
+  # again, with the approvals it has now, and only if the queue commit merges that pull
+  # request's current head.
   thresholds:
     name: Protected changes
     needs: route
     if: >-
-      ${{ github.event_name == 'pull_request_target'
-      && github.event.pull_request.base.ref == github.event.repository.default_branch }}
+      ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request_target'
+      && github.event.pull_request.base.ref == github.event.repository.default_branch) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -247,7 +278,27 @@ jobs:
       pull-requests: read
     steps:
       - *trusted
-      - *fetch
+      - name: Name the queued pull request and check that the queue commit merges its head
+        id: queue
+        if: ${{ github.event_name == 'merge_group' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGSYS_QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          ENGSYS_QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+        run: python3 -I trusted/ci/queue_entry.py >> "$GITHUB_OUTPUT"
+      - name: Fetch the pull request as data
+        id: fetch
+        env:
+          REPOSITORY: ${{ github.repository }}
+          PULL: ${{ github.event.pull_request.number || steps.queue.outputs.pull }}
+          HEAD: ${{ github.event.pull_request.head.sha || steps.queue.outputs.head }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
+        run: >-
+          python3 -I trusted/ci/fetch_subject.py --repository "$REPOSITORY" --pull "$PULL"
+          --head "$HEAD" --base-branch "$BASE_BRANCH"
+          --git-dir "$RUNNER_TEMP/subject.git" --destination "$RUNNER_TEMP/subject"
+          >> "$GITHUB_OUTPUT"
       - name: Read gates.toml at the merge base
         env:
           BASE: ${{ steps.fetch.outputs.merge-base }}
@@ -258,8 +309,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           BASE: ${{ steps.fetch.outputs.merge-base }}
-          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          ENGSYS_PULL_NUMBER: ${{ github.event.pull_request.number }}
+          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha || steps.queue.outputs.head }}
+          ENGSYS_PULL_NUMBER: ${{ github.event.pull_request.number || steps.queue.outputs.pull }}
           ENGSYS_THRESHOLD_APPROVERS: ${{ vars.ENGSYS_THRESHOLD_APPROVERS }}
         run: >-
           python3 -I trusted/ci/thresholds.py --trusted trusted/ci/gates.toml
@@ -276,16 +327,20 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Route's pin, or if Route failed, the commit that Route would have checked out.
       - name: Check out the gate script into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: >-
+            ${{ needs.route.outputs.trusted-sha
+            || (github.event_name == 'merge_group' && github.event.repository.default_branch)
+            || github.workflow_sha }}
           path: trusted
           persist-credentials: false
           sparse-checkout: ci/gate.py
           sparse-checkout-cone-mode: false
       # Every needed job must succeed. Only Protected changes may be skipped, and only when
-      # the run is not a pull request into the default branch.
+      # the run is neither a pull request into the default branch nor a merge queue run.
       - env:
           ENGSYS_NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
@@ -293,7 +348,9 @@ jobs:
           DEFAULT: ${{ github.event.repository.default_branch }}
         run: |
           set -- --name "File checks gate"
-          if [ "$EVENT" != pull_request_target ] || [ "$BASE" != "$DEFAULT" ]; then
+          if [ "$EVENT" = merge_group ]; then
+            :
+          elif [ "$EVENT" != pull_request_target ] || [ "$BASE" != "$DEFAULT" ]; then
             set -- "$@" --may-skip thresholds
           fi
           python3 -I trusted/ci/gate.py "$@"

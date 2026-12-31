@@ -174,6 +174,21 @@ def test_data_checks_off_the_default_branch_run_on_the_vm_pool(
     assert outputs["data-runner"] == VM
 
 
+def test_a_merge_queue_run_executes_and_reads_on_the_vm_pool() -> None:
+    # A queue commit holds unmerged changes, so even its data checks stay off the host pool.
+    values = settings(
+        ENGSYS_ALLOWED_EVENTS="merge_group",
+        GITHUB_EVENT_NAME="merge_group",
+        GITHUB_REF="refs/heads/gh-readonly-queue/main/pr-7-" + "a" * 40,
+        ENGSYS_HEAD_REPOSITORY=None,
+    )
+    outputs = route.route(values)
+    assert outputs["code-runner"] == VM
+    assert outputs["data-runner"] == VM
+    assert outputs["privileged-runner"] == VM
+    assert "pull-request-source" not in outputs
+
+
 def test_pull_request_on_the_default_branch_ref_is_not_reviewed() -> None:
     values = settings(GITHUB_REF="refs/heads/main", GITHUB_REF_PROTECTED="true")
     assert route.route(values)["code-runner"] == VM

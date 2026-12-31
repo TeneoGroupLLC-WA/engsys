@@ -198,6 +198,8 @@ def test_event_scope_follows_the_contract(tmp_path, repo):
             event_scope(root, push | {"ENGSYS_PUSH_BEFORE": before})
     with pytest.raises(EvidenceError, match="two-parent merge"):
         event_scope(root, {"GITHUB_EVENT_NAME": "pull_request"})
+    with pytest.raises(EvidenceError, match="two-parent queue commit"):
+        event_scope(root, {"GITHUB_EVENT_NAME": "merge_group"})
     git(root, "checkout", "-q", "-b", "topic", base)
     (root / SOURCE / "other.py").write_bytes(FIRST)
     commit(root)
@@ -215,6 +217,8 @@ def test_event_scope_follows_the_contract(tmp_path, repo):
         head,
     )
     first_parent = git(root, "rev-parse", "HEAD^1").decode().strip()
+    # A queue commit is scored like a pull request's merge: its first parent is the base.
+    assert event_scope(root, {"GITHUB_EVENT_NAME": "merge_group"}) == ("functions", first_parent)
     pull = {"GITHUB_EVENT_NAME": "pull_request", "ENGSYS_PR_HEAD_SHA": head}
     # The event's base may be the first parent or, after a base update, one of its ancestors.
     for event_base in (first_parent, base):

@@ -19,6 +19,10 @@ on:
     branches: [main, prod]
   push:
     branches: [main]
+  # A queued pull request's queue commit. It runs every job, and mutates the pull request's
+  # changed functions, as on the pull request.
+  merge_group:
+    types: [checks_requested]
   # Weekly, to score mutation over the whole package.
   schedule:
     - cron: "7 8 * * 1"
@@ -57,23 +61,31 @@ jobs:
       # Before any checkout: an event other than a pull request must run on the default
       # branch, compared exactly. The checkout below compares with an expression, whose ==
       # ignores case, so a branch named like the default branch in other letters would
-      # otherwise supply trusted/ and with it the guard. It needs no repository code.
+      # otherwise supply trusted/ and with it the guard. A merge queue run must be one for
+      # the default branch. It needs no repository code.
       - name: Refuse a run from another branch
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_ref }}
           DEFAULT: ${{ github.event.repository.default_branch }}
         run: |
           python3 -I - <<'PYTHON'
           import os
 
-          if os.environ["EVENT"] != "pull_request" and os.environ["REF"] != "refs/heads/" + os.environ["DEFAULT"]:
+          default = "refs/heads/" + os.environ["DEFAULT"]
+          if os.environ["EVENT"] == "merge_group":
+              if os.environ["QUEUE_BASE"] != default:
+                  raise SystemExit("A merge queue run must be for the default branch.")
+          elif os.environ["EVENT"] != "pull_request" and os.environ["REF"] != default:
               raise SystemExit("Start this run from the default branch.")
           PYTHON
       # A pull request's base commit, or a default-branch event's own commit, is fixed for
       # the run, so a full rerun pins the same trusted commit. A release pull request into
       # prod trusts the default branch's tip, not its base: prod holds the last release, so
-      # its planner, thresholds and gate list may be older than main's.
+      # its planner, thresholds and gate list may be older than main's. A merge queue run
+      # trusts the default branch's tip too: its queue commit and the commit before it in
+      # the queue hold changes that have not merged.
       - name: Check out the default branch into trusted/
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,7 +105,7 @@ jobs:
       - name: Route
         id: route
         env:
-          ENGSYS_ALLOWED_EVENTS: pull_request,push,schedule,workflow_dispatch
+          ENGSYS_ALLOWED_EVENTS: merge_group,pull_request,push,schedule,workflow_dispatch
           ENGSYS_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
           ENGSYS_OWNER_TYPE: ${{ github.event.repository.owner.type }}
           ENGSYS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -229,8 +241,9 @@ jobs:
           ENGSYS_COVERAGE_ATTEMPT: ${{ needs.unit.outputs.attempt }}
         run: uv run --locked --project ../trusted engsys coverage --report "$RUNNER_TEMP/evidence/engsys-coverage.json"
 
-  # A pull request into main mutates its changed functions, and a release, the weekly run
-  # and a manual run mutate the whole package. A push to main runs no mutation: the release
+  # A pull request into main and a merge queue run mutate the pull request's changed
+  # functions, and a release, the weekly run and a manual run mutate the whole package. A
+  # push to main runs no mutation: the release
   # scores the commit before prod gets it. A release names its plan job, so the release
   # check can tell that the run was full.
   plan:

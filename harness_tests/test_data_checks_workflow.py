@@ -11,17 +11,18 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 def test_file_checks_run_for_every_event_and_never_on_pull_request():
     """GitHub runs the default branch's copy on pull_request_target, so a pull request
-    cannot change its own file checks. pull_request would run the pull request's copy."""
+    cannot change its own file checks. pull_request would run the pull request's copy.
+    A merge queue run loads the queue commit's copy, which a maintainer approved."""
     text = (WORKFLOWS / "data-checks.yml").read_text()
     triggers = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
     assert re.findall(r"^  (\w+):", triggers, re.MULTILINE) == [
         "pull_request_target",
         "push",
+        "merge_group",
         "schedule",
         "workflow_dispatch",
     ]
     assert "secrets." not in text and "environment:" not in text
-    assert "ref: ${{ github.workflow_sha }}" in text
     assert "github.event.pull_request.head.sha }}" in text
     for line in text.splitlines():
         assert "head.ref" not in line and "pull_request.title" not in line
@@ -35,6 +36,19 @@ CHECKS = {
     "secret-scan": "Secret scan (Gitleaks)",
 }
 DATA_RUNNER = "${{ fromJSON(needs.route.outputs.data-runner) }}"
+# Route checks out the default branch: on a merge queue run its tip, never the queue commit,
+# and otherwise the workflow's commit. Route pins that commit, and every later job uses it.
+ROUTE_REF = (
+    "${{ (github.event_name == 'merge_group' && github.event.repository.default_branch)"
+    " || github.workflow_sha }}"
+)
+PINNED_REF = "${{ needs.route.outputs.trusted-sha }}"
+GATE_REF = (
+    "${{ needs.route.outputs.trusted-sha"
+    " || (github.event_name == 'merge_group' && github.event.repository.default_branch)"
+    " || github.workflow_sha }}"
+)
+REFS = {"route": ROUTE_REF, "gate": GATE_REF}
 SECRETS = re.compile(r"\bsecrets\s*(\.|\[)")
 
 
@@ -71,8 +85,8 @@ def checks_problems(data: dict) -> list[str]:
             problems.append(f"{job} permissions")
         for step in body.get("steps", []):
             uses = step.get("uses", "")
-            if uses.startswith("actions/checkout@") and step["with"].get("ref") != (
-                "${{ github.workflow_sha }}"
+            if uses.startswith("actions/checkout@") and step["with"].get("ref") != REFS.get(
+                job, PINNED_REF
             ):
                 problems.append(f"{job} checkout ref")
             if uses.startswith("actions/checkout@") and step["with"].get("persist-credentials"):
@@ -86,6 +100,12 @@ def test_the_data_lane_keeps_its_contract():
     data = workflow()
     assert checks_problems(data) == []
     assert data["jobs"]["gate"]["needs"] == ["route", *CHECKS, "thresholds"]
+    pin = data["jobs"]["route"]["steps"][2]
+    assert pin["id"] == "pin" and "git -C trusted rev-parse --verify HEAD" in pin["run"]
+    assert data["jobs"]["route"]["outputs"]["trusted-sha"] == (
+        "${{ steps.pin.outputs.trusted-sha }}"
+    )
+    assert data[True]["merge_group"] == {"types": ["checks_requested"]}
     # PyYAML reads the bare key on as True.
     trigger = data[True]["pull_request_target"]
     assert trigger["branches"] == ["main", "prod"]
@@ -103,41 +123,77 @@ def test_file_checks_refuse_a_run_from_another_branch_before_any_checkout():
     steps = workflow()["jobs"]["route"]["steps"]
     assert steps[0]["name"] == "Refuse a run from another branch"
     assert 'os.environ["EVENT"] != "pull_request_target"' in steps[0]["run"]
-    assert '"refs/heads/" + os.environ["DEFAULT"]' in steps[0]["run"]
-    assert steps[2]["env"]["ENGSYS_ALLOWED_EVENTS"] == (
-        "pull_request_target,push,schedule,workflow_dispatch"
+    assert 'default = "refs/heads/" + os.environ["DEFAULT"]' in steps[0]["run"]
+    # A merge queue run must be for the default branch, compared exactly.
+    assert 'if os.environ["QUEUE_BASE"] != default:' in steps[0]["run"]
+    assert steps[0]["env"]["QUEUE_BASE"] == "${{ github.event.merge_group.base_ref }}"
+    assert steps[3]["env"]["ENGSYS_ALLOWED_EVENTS"] == (
+        "merge_group,pull_request_target,push,schedule,workflow_dispatch"
     )
 
 
 def test_each_event_reads_its_own_files():
-    """A pull request fetches its head as data; another event writes its own commit."""
+    """A pull request fetches its head as data, and a merge queue run its queue commit;
+    another event writes its own commit."""
     steps = {step.get("name"): step for step in workflow()["jobs"]["lint"]["steps"]}
-    fetch = steps["Fetch the pull request as data"]
-    assert fetch["if"] == "${{ github.event_name == 'pull_request_target' }}"
+    fetch = steps["Fetch the pull request or the queue commit as data"]
+    assert fetch["if"] == (
+        "${{ github.event_name == 'pull_request_target' || github.event_name == 'merge_group' }}"
+    )
+    assert '--queue-ref "$QUEUE_REF"' in fetch["run"] and '--pull "$PULL"' in fetch["run"]
+    assert fetch["env"]["QUEUE_REF"] == "${{ github.event.merge_group.head_ref }}"
+    assert fetch["env"]["HEAD"] == (
+        "${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}"
+    )
     local = steps["Write the commit's files as data"]
-    assert local["if"] == "${{ github.event_name != 'pull_request_target' }}"
+    assert local["if"] == (
+        "${{ github.event_name != 'pull_request_target' && github.event_name != 'merge_group' }}"
+    )
     assert local["env"]["HEAD"] == "${{ github.workflow_sha }}"
     assert "--local --git-dir trusted/.git" in local["run"]
     suppressions = steps["List new suppressions for the reviewer"]
     assert "github.event_name == 'pull_request_target'" in suppressions["if"]
     check = steps["Run the check"]["run"]
-    assert '[ "$EVENT" = pull_request_target ]' in check
+    assert '{ [ "$EVENT" = pull_request_target ] || [ "$EVENT" = merge_group ]; }' in check
     assert '--range "$BASE..$HEAD"' in check and "--git-dir trusted/.git --range=--all" in check
     trusted = steps["Check out the default branch into trusted/"]["with"]
     assert trusted["fetch-depth"] == (
-        "${{ github.event_name != 'pull_request_target' && env.CHECK == 'secret-scan'"
-        " && '0' || '1' }}"
+        "${{ github.event_name != 'pull_request_target' && github.event_name != 'merge_group'"
+        " && env.CHECK == 'secret-scan' && '0' || '1' }}"
     )
 
 
-def test_only_a_pull_request_into_the_default_branch_checks_thresholds():
+def test_only_a_pull_request_into_the_default_branch_or_the_queue_checks_thresholds():
     jobs = workflow()["jobs"]
     assert jobs["thresholds"]["if"] == (
-        "${{ github.event_name == 'pull_request_target'"
-        " && github.event.pull_request.base.ref == github.event.repository.default_branch }}"
+        "${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request_target'"
+        " && github.event.pull_request.base.ref == github.event.repository.default_branch) }}"
     )
     gate = jobs["gate"]["steps"][1]["run"]
-    assert 'if [ "$EVENT" != pull_request_target ] || [ "$BASE" != "$DEFAULT" ]; then' in gate
+    # A merge queue run never lets Protected changes skip.
+    assert 'if [ "$EVENT" = merge_group ]; then\n  :\nelif [ "$EVENT" != pull_request_target ]' in (
+        gate
+    )
+    assert '|| [ "$BASE" != "$DEFAULT" ]; then' in gate
+
+
+def test_a_merge_queue_run_judges_the_queued_pull_request_s_current_head():
+    steps = {step.get("name"): step for step in workflow()["jobs"]["thresholds"]["steps"]}
+    queue = steps["Name the queued pull request and check that the queue commit merges its head"]
+    assert queue["id"] == "queue"
+    assert queue["if"] == "${{ github.event_name == 'merge_group' }}"
+    assert queue["run"] == 'python3 -I trusted/ci/queue_entry.py >> "$GITHUB_OUTPUT"'
+    assert queue["env"]["ENGSYS_QUEUE_REF"] == "${{ github.event.merge_group.head_ref }}"
+    assert queue["env"]["ENGSYS_QUEUE_SHA"] == "${{ github.event.merge_group.head_sha }}"
+    fetch = steps["Fetch the pull request as data"]
+    assert "if" not in fetch
+    assert fetch["env"]["PULL"] == (
+        "${{ github.event.pull_request.number || steps.queue.outputs.pull }}"
+    )
+    assert fetch["env"]["HEAD"] == (
+        "${{ github.event.pull_request.head.sha || steps.queue.outputs.head }}"
+    )
+    assert '--pull "$PULL"' in fetch["run"] and "--queue-ref" not in fetch["run"]
 
 
 def test_no_job_reads_a_secret():
@@ -182,7 +238,12 @@ def test_protected_changes_read_main_s_list_and_never_run_on_a_review():
     assert '--git-dir "$RUNNER_TEMP/subject.git"' in step["run"]
     assert '--merge-base "$BASE"' in step["run"]
     assert step["env"]["BASE"] == "${{ steps.fetch.outputs.merge-base }}"
-    assert step["env"]["ENGSYS_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert step["env"]["ENGSYS_HEAD_SHA"] == (
+        "${{ github.event.pull_request.head.sha || steps.queue.outputs.head }}"
+    )
+    assert step["env"]["ENGSYS_PULL_NUMBER"] == (
+        "${{ github.event.pull_request.number || steps.queue.outputs.pull }}"
+    )
     # A review event would run the pull request's own copy of a workflow, so none is used.
     events = workflow()[True]
     assert "pull_request_review" not in events and "pull_request" not in events
@@ -220,7 +281,17 @@ def persisted_credentials(jobs):
     jobs["thresholds"]["steps"][0]["with"]["persist-credentials"] = True
 
 
+def checkout_of_the_queue_commit(jobs):
+    jobs["lint"]["steps"][1]["with"]["ref"] = "${{ github.workflow_sha }}"
+
+
+def gate_from_the_queue_commit(jobs):
+    jobs["gate"]["steps"][0]["with"]["ref"] = "${{ github.workflow_sha }}"
+
+
 VARIANTS = [
+    checkout_of_the_queue_commit,
+    gate_from_the_queue_commit,
     fixed_runner,
     gate_checkout_on_main,
     write_permission,

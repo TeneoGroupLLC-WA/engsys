@@ -5,8 +5,9 @@ It fetches the pull request's head and the base branch into a fresh bare reposit
 with the system and global Git configuration ignored, then writes the head's regular
 files into a directory straight from Git objects: no checkout, so no filters, text
 conversion, LFS, hooks, symbolic links or submodules. It prints ``merge-base=<sha>``
-for ``$GITHUB_OUTPUT``. With ``--local`` it only writes a commit's files from an existing
-repository, for the default branch's own data checks.
+for ``$GITHUB_OUTPUT``. With ``--queue-ref`` it fetches a merge queue commit from its queue
+branch in place of a pull request's head. With ``--local`` it only writes a commit's files
+from an existing repository, for the default branch's own data checks.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from pathlib import Path, PurePosixPath
 SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", re.ASCII)
 BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,255}", re.ASCII)
+QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/[A-Za-z0-9._/-]{1,255}", re.ASCII)
 REGULAR = {b"100644", b"100755"}
 MAX_FILES = 100_000
 MAX_BYTES = 512 * 1024 * 1024
@@ -57,11 +59,15 @@ def git(repository: Path, *args: str, env: Mapping[str, str]) -> bytes:
 
 
 def fetch(
-    repository: Path, remote: str, pull: int, head: str, base_branch: str, env: Mapping[str, str]
+    repository: Path, remote: str, source: str, head: str, base_branch: str, env: Mapping[str, str]
 ) -> str:
-    """Fetch the head and base into a new bare repository and return their merge base."""
-    if pull < 1 or not SHA.fullmatch(head) or not BRANCH.fullmatch(base_branch):
-        raise FetchError("Invalid pull request number, head commit or base branch.")
+    """Fetch the head from ``source`` and the base into a new bare repository.
+
+    Return their merge base. ``source`` is the remote ref that holds the head: a pull
+    request's ``refs/pull/N/head`` or a merge queue branch.
+    """
+    if not SHA.fullmatch(head) or not BRANCH.fullmatch(base_branch):
+        raise FetchError("Invalid head commit or base branch.")
     if repository.exists():
         raise FetchError("The subject repository must not exist yet.")
     run_git(("init", "--quiet", "--bare", str(repository)), env, "init")
@@ -73,13 +79,13 @@ def fetch(
         "--no-recurse-submodules",
         "--no-write-fetch-head",
         remote,
-        f"+refs/pull/{pull}/head:refs/subject/head",
+        f"+{source}:refs/subject/head",
         f"+refs/heads/{base_branch}:refs/subject/base",
         env=env,
     )
     fetched = git(repository, "rev-parse", "--verify", "refs/subject/head^{commit}", env=env)
     if fetched.decode("ascii").strip() != head:
-        raise FetchError("The pull request moved: its head is no longer the commit to check.")
+        raise FetchError("The head moved: it is no longer the commit to check.")
     base = git(repository, "merge-base", head, "refs/subject/base", env=env)
     return base.decode("ascii").strip()
 
@@ -182,6 +188,7 @@ def arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="fetch_subject")
     parser.add_argument("--repository", help="owner/name of the base repository")
     parser.add_argument("--pull", type=int)
+    parser.add_argument("--queue-ref", help="a merge queue branch, in place of --pull")
     parser.add_argument("--head", required=True)
     parser.add_argument("--base-branch")
     parser.add_argument(
@@ -203,10 +210,20 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
             count = materialize(args.git_dir, args.head, args.destination, env)
             print(f"Wrote {count} files.", file=sys.stderr)
             return 0
-        if not REPOSITORY.fullmatch(args.repository or "") or args.pull is None:
-            raise FetchError("Give --repository and --pull, or --local.")
+        if not REPOSITORY.fullmatch(args.repository or "") or (args.pull is None) == (
+            args.queue_ref is None
+        ):
+            raise FetchError("Give --repository and one of --pull or --queue-ref, or --local.")
+        if args.queue_ref is not None:
+            if not QUEUE_REF.fullmatch(args.queue_ref) or ".." in args.queue_ref:
+                raise FetchError("Invalid merge queue branch.")
+            source = args.queue_ref
+        elif args.pull < 1:
+            raise FetchError("Invalid pull request number.")
+        else:
+            source = f"refs/pull/{args.pull}/head"
         remote = args.remote or f"https://github.com/{args.repository}.git"
-        base = fetch(args.git_dir, remote, args.pull, args.head, args.base_branch or "", env)
+        base = fetch(args.git_dir, remote, source, args.head, args.base_branch or "", env)
         count = materialize(args.git_dir, args.head, args.destination, env)
     except (FetchError, OSError) as error:
         print(f"Fetch failed: {error}", file=sys.stderr)

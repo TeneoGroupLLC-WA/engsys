@@ -117,6 +117,11 @@ def test_ci_keeps_rerun_evidence_and_fails_pipelines():
     # A release into prod trusts main's tip, never prod's older copy of the trusted code.
     trusted = "(github.base_ref == 'prod' && github.event.repository.default_branch)"
     assert route.index(trusted) < route.index("github.event.pull_request.base.sha")
+    # A merge queue run matches none of the earlier terms, so it trusts the default branch's
+    # tip, never the queue commit or the commit before it in the queue.
+    ref = yaml.safe_load(text)["jobs"]["route"]["steps"][1]["with"]["ref"]
+    assert ref.endswith("|| github.event.repository.default_branch }}")
+    assert "merge_group" not in ref and "github.sha }}" not in ref
     # A release's run is named after the prod commit that it merged with, and the release
     # check compares that name with prod's current commit.
     name = yaml.safe_load(text)["run-name"]
@@ -209,6 +214,7 @@ def test_ci_runs_on_pull_requests_main_a_schedule_and_dispatch():
     assert on == {
         "pull_request": {"branches": ["main", "prod"]},
         "push": {"branches": ["main"]},
+        "merge_group": {"types": ["checks_requested"]},
         "schedule": [{"cron": "7 8 * * 1"}],
         "workflow_dispatch": None,
     }
@@ -248,10 +254,11 @@ def test_ci_skips_mutation_only_on_a_push():
     assert '--scope "$SCOPE"' in plan
 
 
-def refusal(event: str, ref: str, default: str = "main") -> int:
+def refusal(event: str, ref: str, default: str = "main", queue_base: str = "") -> int:
     """Run the refusal step's script as the workflow would, and return its exit status."""
     script = jobs("ci.yml")["route"]["steps"][0]["run"]
     env = {"PATH": os.environ["PATH"], "EVENT": event, "REF": ref, "DEFAULT": default}
+    env["QUEUE_BASE"] = queue_base
     return subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
 
 
@@ -264,8 +271,13 @@ def test_ci_refuses_a_run_from_another_branch_before_any_checkout():
     assert first["env"] == {
         "EVENT": "${{ github.event_name }}",
         "REF": "${{ github.ref }}",
+        "QUEUE_BASE": "${{ github.event.merge_group.base_ref }}",
         "DEFAULT": "${{ github.event.repository.default_branch }}",
     }
+    queue = "refs/heads/gh-readonly-queue/main/pr-7-" + "a" * 40
+    assert refusal("merge_group", queue, queue_base="refs/heads/main") == 0
+    for base in ("refs/heads/prod", "refs/heads/Main", "main", ""):
+        assert refusal("merge_group", queue, queue_base=base) == 1, base
     for event in ("workflow_dispatch", "push", "schedule"):
         for ref in ("refs/heads/feature", "refs/heads/Main", "refs/tags/main", ""):
             assert refusal(event, ref) == 1, (event, ref)

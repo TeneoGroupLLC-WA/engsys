@@ -449,6 +449,13 @@ def event_scope(root: Path, environ: dict[str, str]) -> tuple[str, str | None]:
             message = "The merge commit's base does not contain the event's base."
             raise EvidenceError(message) from error
         return "functions", first
+    if event == "merge_group":
+        # A merge queue commit merges one pull request's head into the commit before it in
+        # the queue, so its first parent is the base of the pull request's own changes.
+        parents = git(root, "rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
+        if len(parents) != 3:
+            raise EvidenceError("A merge queue run must check out its two-parent queue commit.")
+        return "functions", parents[1]
     if event == "push":
         before = environ.get("ENGSYS_PUSH_BEFORE", "")
         if before == NO_COMMIT:
