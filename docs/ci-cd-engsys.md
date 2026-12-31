@@ -81,7 +81,9 @@ engsys follows the guidance's [oversight model](ci-cd.md#human-oversight).
 - `ci/gates.toml`, the gate settings: the thresholds and check configuration, moved out of `pyproject.toml`;
 - the code that computes coverage and mutation results;
 - the test settings: every `conftest.py`, `pyproject.toml`, `.python-version` and `uv.lock`. `Protected changes` enforces these paths and the others in `ci/protected.toml`, whatever the rulesets require;
-- the promotion and deployment code: `install/propose_gates.py`, `install/deploy.py`, `install/deploy_apply.py`, and `install/install_deploy.py`. `Protected changes` also covers the rest of `install/`, which the deploy service runs.
+- the promotion and deployment code: `install/propose_gates.py`, `install/deploy.py`, `install/deploy_apply.py`, and `install/install_deploy.py`. `Protected changes` doesn't cover `install/` for now; see the exception below.
+
+**Temporary exception, until the next release into `prod`:** the [standard](pipeline.md) puts the code that releases and deploys on the protected list, but `install/**` is off engsys's list. The maintainer decided this on 2026-12-31, because hosts run that code only from `prod`, so a mistake on `main` doesn't reach a host before a release. No release goes into `prod` until everything that changed under `install/**` since the last release has been reviewed as a whole, its high and significant findings are fixed, and `install/**` is back on the list. No gate checks this: [#287](https://github.com/TeneoGroupLLC-WA/engsys/issues/287) holds the steps, and the maintainer checks them before approving the release.
 
 These are restricted because engsys is public: a malicious change to a workflow or CI script would run in trusted jobs after merge, on the host pool or with the promotion App's authority. A change to the rest of `install/` and `src/` needs one maintainer's approval, and a person still approves it at release.
 
