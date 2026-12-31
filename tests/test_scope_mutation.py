@@ -557,9 +557,7 @@ def test_an_exemption_moved_within_a_function_counts_in_full(tmp_path):
     )
     root, base, head = exempting_history(tmp_path, before, after)
     found = exemptions(root, "functions", base, head)
-    assert len(found) == 1
-    assert found[0].startswith("src/engsys/sample.py x_a: ")
-    assert found[0].endswith(" mutants; reason: new")
+    assert found == ["src/engsys/sample.py x_a: 2 mutants; reason: new"]
 
 
 def test_a_base_that_the_engine_cannot_read_counts_as_having_no_exemptions(tmp_path):
