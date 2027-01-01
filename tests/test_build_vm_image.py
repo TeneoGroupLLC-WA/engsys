@@ -153,6 +153,10 @@ def host(monkeypatch, tmp_path):
 
     def command(*args, sudo=False, capture=False):
         calls.append((args, sudo))
+        if args[0] == str(tools / "virt-customize"):
+            stage = Path(args[4]).parent
+            assert (stage / "vm_guest.py").read_bytes() == (SOURCE / "vm_guest.py").read_bytes()
+            assert (stage / builder.GUEST_UNIT).read_text(encoding="utf-8") == builder.guest_unit()
         if args[:2] == ("test", "!") and Path(args[-1]).exists():
             raise builder.subprocess.CalledProcessError(1, args)
         if args[:2] == (str(tools / "qemu-img"), "convert"):
@@ -183,7 +187,11 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
         ("cloud.img", "b" * 64),
         ("actions-runner.tar.gz", builder.RUNNER_SHA256),
     ]
-    assert downloads[1][0].endswith(f"actions-runner-linux-x64-{builder.RUNNER_VERSION}.tar.gz")
+    assert [item[0] for item in downloads] == [
+        VALUES["ENGSYS_VM_BUILD_CLOUD_IMAGE_URL"],
+        "https://github.com/actions/runner/releases/download/"
+        f"v{builder.RUNNER_VERSION}/actions-runner-linux-x64-{builder.RUNNER_VERSION}.tar.gz",
+    ]
     qemu = str(tools / "qemu-img")
     assert calls[0] == (("test", "!", "-e", str(target)), True)
     del calls[0]
@@ -194,15 +202,21 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
         (str(tools / "virt-cat"), "-a"),
         ("install", "-m"),
     ]
-    assert calls[1][0][-1] == "16G"
+    work = calls[2][0][4]
+    cloud = str(Path(work).with_name("cloud.img"))
+    assert calls[0][0] == (qemu, "convert", "-O", "qcow2", cloud, work)
+    assert calls[1][0] == (qemu, "resize", "-q", work, "16G")
     assert calls[2][1] is True and calls[3][1] is True and calls[4][1] is True
     assert calls[3][0][2:] == (calls[2][0][4], builder.REPORT)
     assert calls[4][0][:6] == ("install", "-m", "0640", "-o", "root", "-g")
     assert calls[4][0][6:][0] == "engsys-vm" and calls[4][0][-1] == str(target)
-    out = capsys.readouterr().out
-    assert REPORT_TEXT in out
-    assert f"ENGSYS_VM_IMAGE={target}" in out
-    assert f"ENGSYS_VM_IMAGE_SHA256={builder.hashlib.sha256(b'image').hexdigest()}" in out
+    # The report, then how to use the image: a new image in the same folder needs no restart.
+    assert capsys.readouterr().out.endswith(
+        f"{REPORT_TEXT}"
+        "Built. To use it, set these and run the VM installer with --apply:\n"
+        f"ENGSYS_VM_IMAGE={target}\n"
+        f"ENGSYS_VM_IMAGE_SHA256={builder.hashlib.sha256(b'image').hexdigest()}\n"
+    )
 
 
 def test_build_refuses_missing_tools_or_an_existing_target(host):

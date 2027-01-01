@@ -1375,6 +1375,11 @@ def reload_settings(
         # The launcher caps memory with the overhead it started with; admission must match.
         controller.log("Kept the memory overhead: it changes only on a restart.")
         fresh = replace(fresh, overhead_mib=current.overhead_mib)
+    if fresh.image.parent != current.image.parent:
+        # The launcher keeps the slots folder beside the image it started with, and admission
+        # must measure the same filesystem.
+        controller.log("Kept the image: a new image folder takes effect only on a restart.")
+        fresh = replace(fresh, image=current.image, image_sha256=current.image_sha256)
     if fresh != current:
         controller.github = client(fresh)
     controller.settings = fresh
