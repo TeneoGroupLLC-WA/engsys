@@ -1,6 +1,7 @@
 import grp
 import json
 import pwd
+import signal
 import subprocess
 import sys
 import zipfile
@@ -13,6 +14,23 @@ from install import install_vm as installer
 from install import vm_launcher, vm_network
 
 pytestmark = pytest.mark.usefixtures("bounded_time")
+
+
+@pytest.fixture
+def bounded_time():
+    """Fail a test that never ends. A mutant that loops can fill the CI runner's memory."""
+
+    def expired(signum, frame):
+        # Not an Exception, so the code's own error handling can't catch it.
+        pytest.fail("The test ran for 5 seconds: the code under test is looping.")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(5)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
+
+
 SOURCE = Path(installer.__file__).resolve().parent
 VALUES = {
     "ENGSYS_VM_ENABLED": "true",
