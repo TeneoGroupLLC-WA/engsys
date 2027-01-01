@@ -13,7 +13,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
-WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml"]
+WORKFLOW_NAMES = ["ci.yml", "data-checks.yml", "canary.yml", "report.yml"]
 GATES = [
     ("ci.yml", "Tests and quality gate", {"plan", "mutation", "score"}),
     ("data-checks.yml", "File checks gate", {"thresholds"}),
