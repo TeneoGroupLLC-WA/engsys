@@ -22,7 +22,7 @@ uv run --locked engsys static-analysis
 uv run --locked engsys dependency-audit
 uv run --locked engsys secret-scan
 uv run --locked engsys unit --report .engsys/coverage.json
-uv run --locked engsys coverage --report .engsys/coverage.json
+uv run --locked engsys coverage --report .engsys/coverage.json --trusted .
 uv run --locked engsys mutation --trusted . --report .engsys/mutation.json
 ```
 

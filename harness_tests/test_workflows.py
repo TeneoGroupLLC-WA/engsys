@@ -296,14 +296,14 @@ def test_hosted_jobs_use_the_pinned_default_branch_commit():
         assert re.search(r"needs: (\[route\b|route$)", body, re.MULTILINE), job
 
 
-def test_ci_reads_the_mutation_settings_from_the_default_branch():
-    # The plan and the score take the pinned default branch's checkout, never the subject.
+def test_ci_reads_the_scoring_settings_from_the_default_branch():
+    # The coverage check, the plan and the score read the default branch, never the subject.
     ci = jobs("ci.yml")
-    for name in ("plan", "score"):
+    for name in ("coverage", "plan", "score"):
         runs = "\n".join(step.get("run", "") for step in ci[name]["steps"])
         assert re.findall(r"--trusted\s+(\S+)", runs) == ["../trusted"]
     pinned = {"ref": "${{ needs.route.outputs.trusted-sha }}", "path": "trusted"}
-    for name in ("plan", "score"):
+    for name in ("coverage", "plan", "score"):
         checkouts = [step.get("with", {}) for step in ci[name]["steps"]]
         assert any(pinned.items() <= options.items() for options in checkouts)
 
