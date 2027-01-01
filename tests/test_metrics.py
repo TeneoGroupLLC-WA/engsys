@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 from dataclasses import replace
@@ -210,6 +211,29 @@ def test_install_metrics_rejects_mismatched_or_invalid_runner_plan(tmp_path, mon
     monkeypatch.setattr(runner, "command", read_plan)
     with pytest.raises(InstallError, match="differ from the prepared runner's scope or storage"):
         install_metrics.install(conflicting, tmp_path.resolve(), apply=True)
+
+
+@pytest.mark.parametrize("field", ["github_group", "instance", "mount"])
+def test_install_metrics_compares_each_scope_field_of_the_plan(tmp_path, monkeypatch, field):
+    spec = host_settings(read_env(Path(".env.example"), example=True))
+    prepared = json.loads(runner.plan(spec)) | {field: "other"}
+    monkeypatch.setattr(install_metrics, "CONTROL", tmp_path / "runners")
+    monkeypatch.setattr(install_metrics, "check_root", lambda *args, **kwargs: None)
+    monkeypatch.setattr(install_metrics, "read_plan", lambda path: json.dumps(prepared))
+    monkeypatch.setattr(
+        install_metrics, "directory", lambda *args: pytest.fail("changed collector")
+    )
+    with pytest.raises(InstallError, match="differ from the prepared runner's scope or storage"):
+        install_metrics.install(spec, tmp_path.resolve(), apply=True)
+
+
+def test_install_metrics_preview_names_the_timer_and_output_file(tmp_path, monkeypatch, capsys):
+    spec = host_settings(read_env(Path(".env.example"), example=True))
+    monkeypatch.setattr(install_metrics, "CONTROL", tmp_path / "runners")
+    monkeypatch.setattr(install_metrics, "check_root", lambda *args, **kwargs: None)
+    install_metrics.install(spec, tmp_path.resolve(), apply=False)
+    output = tmp_path.resolve() / f"{spec.unit}.prom"
+    assert capsys.readouterr().out == f"{spec.unit}-metrics.timer → {output}\n"
 
 
 def test_install_metrics_preserves_an_existing_runner_with_the_helper_name(tmp_path, monkeypatch):
