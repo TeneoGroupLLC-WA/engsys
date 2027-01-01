@@ -10,8 +10,8 @@ import pytest
 from engsys import cli, mutation
 from engsys.evidence import EvidenceError, write_json
 from engsys.scope import (
-    FIXED_SETTINGS,
     SETTINGS_FILE,
+    Settings,
     changed_sources,
     checkout_settings,
     read_settings,
@@ -96,8 +96,12 @@ def planned(plan):
     return [name for shard in plan.shards for name in shard]
 
 
-def test_engsys_uses_the_file_for_the_values_that_were_fixed():
-    assert checkout_settings(CHECKOUT) == FIXED_SETTINGS
+def test_engsys_s_own_file_names_its_folders():
+    assert checkout_settings(CHECKOUT) == Settings(
+        (Path("src/engsys"), Path("install"), Path("ci")),
+        (Path("tests"),),
+        (Path("pyproject.toml"), Path(".env.example")),
+    )
     mutation.check_engine_settings(CHECKOUT, checkout_settings(CHECKOUT))
 
 
@@ -160,7 +164,6 @@ def test_a_repository_is_scored_in_its_own_folders(repository, plan_of):
     assert planned(plan)
     assert all("alpha" in name for name in planned(plan))
     assert mutation.scored_folders(root, head, trusted) == (Path("lib"), Path("lib"))
-    assert mutation.scored_folders(root, head, None) == FIXED_SETTINGS.source_folders
 
 
 def test_a_full_run_scores_only_the_named_folders(repository, plan_of):
@@ -336,3 +339,60 @@ def test_the_settings_of_a_commit_without_the_file_are_an_error(repository):
     (root / SETTINGS_FILE).unlink()
     with pytest.raises(subprocess.CalledProcessError):
         mutation.scored_folders(root, commit(root), trusted)
+
+
+def test_changed_python_files_in_no_listed_folder_are_named(repository):
+    root, trusted, _ = repository
+    write(root, {"other/gone.py": BODY, "other/moved.py": BODY.replace("x", "y")})
+    base = commit(root)
+    configure(root, test_folders='["trials"]')
+    configure(trusted, source_folders='["lib", "kept"]')
+    (root / "lib" / "sample.py").write_text(EDITED, encoding="utf-8")
+    (root / "other" / "gone.py").unlink()
+    (root / "other" / "moved.py").rename(root / "other" / "new|name.py")
+    listed = ["kept/a.py", "checks/test_a.py", "trials/test_b.py"]
+    write(root, dict.fromkeys([*listed, "other/conftest.py", "other/notes.txt", "top.py"], BODY))
+    write(root, {"other/tool.py": EDITED})
+    head = commit(root)
+    assert mutation.unlisted_files(root, base, head, trusted) == [
+        "other/new|name.py",
+        "other/tool.py",
+        "top.py",
+    ]
+
+
+def test_the_score_names_a_changed_file_that_nothing_scores(
+    repository, plan_of, tmp_path, monkeypatch, capsys
+):
+    root, trusted, base = repository
+    write(root, {"lib/sample.py": EDITED, "other/tool.py": EDITED})
+    commit(root)
+    plan = plan_of(repository)
+    fragment = mutation.Fragment(plan.digest(), 0, dict.fromkeys(planned(plan), "killed"))
+    report = tmp_path / "report.json"
+    write_json(report, mutation.merge(plan, [fragment]))
+    monkeypatch.chdir(root)
+    args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(report)]
+    assert cli.main([*args, "--trusted", str(trusted)]) == 0
+    line = "Mutation: not scored, in no listed folder: ` other/tool.py `\n"
+    assert line in capsys.readouterr().out
+
+
+def test_a_mutation_job_runs_with_its_own_commit_s_settings(repository, plan_of, monkeypatch):
+    root, _, _ = repository
+    write(root, {"lib/sample.py": EDITED})
+    commit(root)
+    plan = plan_of(repository)
+    seen = []
+
+    def run_shard(workspace, actual, index, invoke):
+        seen.append(checkout_settings(workspace).source_folders)
+        return mutation.Fragment(actual.digest(), index, {})
+
+    monkeypatch.setattr(mutation, "run_shard", run_shard)
+    mutation.run_job(root, plan, 0, 1, lambda *_: 0)
+    assert seen == [(Path("lib"),)]
+    write(root, {"checks/test_sample.py": INTERNAL})
+    plan = mutation.replace(plan, revision=commit(root))
+    with pytest.raises(EvidenceError, match=r"engine internals: checks/test_sample\.py"):
+        mutation.run_job(root, plan, 0, 1, lambda *_: 0)
