@@ -30,15 +30,15 @@ The persistent pilot executes reviewed tests and consumes their mutmut output un
 - `test_folders`: the folders whose tests the engine runs.
 - `also_copy`: what else those tests need in the engine's copy of the repository.
 
-`mutation`, `mutation-plan`, `mutation-merge` and `mutation-score` read it when they get `--trusted <checkout>`, a checkout of the default branch. Without that option the fixed values apply, which are the same as engsys's file. The workflow doesn't pass the option yet (#288).
+`mutation`, `mutation-plan`, `mutation-merge` and `mutation-score` require `--trusted <checkout>`, a checkout of the default branch. In the workflow that is `trusted/`, never the pull request's checkout. In a local run, `--trusted .` uses the checkout's own copy. `mutation-job` takes no such option: it runs the commit's own code and tests, so it reads the commit's copy, and the score job rebuilds the plan with both.
 
-With `--trusted`, two copies count: the trusted checkout's, and the one in the commit being scored.
+Two copies count: the trusted checkout's, and the one in the commit being scored.
 
 - **The scored folders are both lists together.** A pull request can add a source folder, and its changed files are scored at once. It can't take its own files out of scope: the plan fails if a file in scope is in no source folder of the pull request's copy. A renamed folder passes, because no file is left under the old name.
 - **The engine's own settings** in `pyproject.toml` must match the pull request's copy exactly.
 - **The search for engine internals** covers the test folders of both copies, every `conftest.py`, and `also_copy`, except `pyproject.toml`, which has to name the engine.
 
-The check fails when a copy of the file is missing or has a missing, empty or unknown key. A path must be inside the repository and in its plain form, without `.` or `..`. No path may be listed twice in a list, and no source or test folder may be inside another. Every folder in the pull request's copy must exist. So tests inside a source folder, such as `src/app/tests`, and modules at the root of the repository aren't supported yet.
+The check fails when a copy of the file is missing or has a missing, empty or unknown key. A path must be inside the repository and in its plain form, without `.` or `..`. No path may be listed twice in a list, and no source or test folder may be inside another. Every folder in the pull request's copy must exist. A pull request's score also names each changed Python file that no source or test folder of either copy holds, leaving out `conftest.py`. Nothing scores those files, but they don't fail the check. So tests inside a source folder, such as `src/app/tests`, and modules at the root of the repository aren't supported yet.
 
 ## Capacity
 

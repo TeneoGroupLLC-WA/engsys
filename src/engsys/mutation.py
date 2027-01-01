@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -31,9 +32,7 @@ from .evidence import (
     read_json,
 )
 from .scope import (
-    FIXED_SETTINGS,
     SETTINGS_FILE,
-    SOURCE_DIRS,
     Settings,
     changed_sources,
     checkout_settings,
@@ -91,7 +90,7 @@ def check_identity(root: Path, scope: str, base: str | None) -> Identity:
     return replace(identity, revision=revision)
 
 
-def check_engine_settings(workspace: Path, chosen: Settings = FIXED_SETTINGS) -> None:
+def check_engine_settings(workspace: Path, chosen: Settings) -> None:
     expected = {
         "source_paths": [path.as_posix() for path in chosen.source_folders],
         "pytest_add_cli_args_test_selection": [path.as_posix() for path in chosen.test_folders],
@@ -110,7 +109,7 @@ def check_engine_settings(workspace: Path, chosen: Settings = FIXED_SETTINGS) ->
 def check_test_sources(workspace: Path, *chosen: Settings) -> None:
     """Reject engine internals in the tests, every conftest.py, and what else the engine copies."""
     paths = set(workspace.rglob("conftest.py"))
-    for settings in chosen or (FIXED_SETTINGS,):
+    for settings in chosen:
         for folder in settings.test_folders:
             paths.update((workspace / folder).rglob("*"))
         for extra in settings.also_copy:
@@ -137,10 +136,8 @@ def snapshot_settings(workspace: Path) -> Settings:
     return settings
 
 
-def scored_folders(root: Path, revision: str, trusted: Path | None) -> tuple[Path, ...]:
+def scored_folders(root: Path, revision: str, trusted: Path) -> tuple[Path, ...]:
     """Return the source folders of a scored commit and of the trusted checkout together."""
-    if trusted is None:
-        return SOURCE_DIRS
     current = read_settings(git(root, "show", f"{revision}:{SETTINGS_FILE}"))
     return (*current.source_folders, *checkout_settings(trusted).source_folders)
 
@@ -151,7 +148,7 @@ def make_plan(
     scope: str,
     base: str | None,
     shards: int,
-    trusted: Path | None = None,
+    trusted: Path,
 ) -> Plan:
     from mutmut.mutation.file_mutation import mutate_file_contents
     from mutmut.utils.format_utils import get_mutant_name, make_mutant_key
@@ -165,9 +162,7 @@ def make_plan(
     else:
         snapshot_commit(root, workspace, revision)
 
-    current = default = FIXED_SETTINGS
-    if trusted is not None:
-        current, default = snapshot_settings(workspace), checkout_settings(trusted)
+    current, default = snapshot_settings(workspace), checkout_settings(trusted)
     # The scored commit can add a source folder, but it cannot take one out of its own scope.
     folders = (*current.source_folders, *default.source_folders)
     check_test_sources(workspace, current, replace(default, also_copy=()))
@@ -318,7 +313,7 @@ def score_report(
     report: dict[str, object],
     scope: str,
     base: str | None,
-    trusted: Path | None = None,
+    trusted: Path,
 ) -> Score:
     # The partition caps at the eligible population, so effective shard count reproduces it.
     with TemporaryDirectory(prefix="engsys-verify-mutation-") as directory:
@@ -344,7 +339,7 @@ def run(
     shards: int,
     parallel: int,
     invoke: Invoke,
-    trusted: Path | None = None,
+    trusted: Path,
 ) -> dict[str, object]:
     if not 1 <= parallel <= shards:
         raise EvidenceError("Parallelism must be positive and no greater than the shard count.")
@@ -377,7 +372,7 @@ def plan_layout(
     scope: str,
     base: str | None,
     settings: tuple[int, int, int],
-    trusted: Path | None = None,
+    trusted: Path,
 ) -> tuple[Plan, int]:
     """Plan the run and partition it for distributed jobs; return the plan and job count."""
     minimum, per_job, max_jobs = settings
@@ -443,8 +438,11 @@ def run_job(root: Path, plan: Plan, job: int, per_job: int, invoke: Invoke) -> l
     with TemporaryDirectory(prefix="engsys-mutation-job-") as directory:
         workspace = Path(directory)
         snapshot_commit(root, workspace, plan.revision)
-        check_test_sources(workspace)
-        check_engine_settings(workspace)
+        # This job runs the commit's own code and tests, so it reads the commit's settings.
+        # The score job rebuilds the plan with the trusted copy as well.
+        settings = snapshot_settings(workspace)
+        check_test_sources(workspace, settings)
+        check_engine_settings(workspace, settings)
         with ThreadPoolExecutor(max_workers=len(indices)) as workers:
             futures = [
                 workers.submit(run_shard, workspace, plan, index, invoke) for index in indices
@@ -472,7 +470,7 @@ def merge_distributed(
     reports: list[Fragment],
     scope: str,
     base: str | None,
-    trusted: Path | None = None,
+    trusted: Path,
 ) -> dict[str, object]:
     """Recompute the plan from the checkout, check it is the planned one, and merge."""
     if planned.scope != scope or planned.base != base:
@@ -550,6 +548,30 @@ def strip_exemptions(source: str) -> str:
     return "".join(lines)
 
 
+def unlisted_files(root: Path, base: str, revision: str, trusted: Path) -> list[str]:
+    """Name the changed Python files that no listed folder holds, so nothing scores them.
+
+    Both copies' folders count. A moved file shows under its new name. A conftest.py is test
+    setup, and a deleted file has no code left.
+    """
+    current = read_settings(git(root, "show", f"{revision}:{SETTINGS_FILE}"))
+    default = checkout_settings(trusted)
+    listed = (
+        *scored_folders(root, revision, trusted),
+        *current.test_folders,
+        *default.test_folders,
+    )
+    changed = git(
+        root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", base, revision
+    )
+    paths = (Path(os.fsdecode(name)) for name in changed.split(b"\0") if name)
+    return sorted(
+        path.as_posix()
+        for path in paths
+        if path.suffix == ".py" and path.name != "conftest.py" and not inside(path, listed)
+    )
+
+
 def exemption_reason(comment: str) -> str | None:
     """Return the reason that an exemption comment gives, or None if it is not one."""
     if "# pragma:" not in comment or "no mutate" not in comment:
@@ -561,9 +583,7 @@ def exemption_reason(comment: str) -> str | None:
     return tail.strip(" :-,") or "no reason given"
 
 
-def exemptions(
-    root: Path, scope: str, base: str, revision: str, trusted: Path | None = None
-) -> list[str]:
+def exemptions(root: Path, scope: str, base: str, revision: str, trusted: Path) -> list[str]:
     """Name each function in a pull request's scope that gains exempted mutants.
 
     The engine counts the mutants with and without the exemption comments, so the count is
@@ -582,7 +602,7 @@ def exemptions(
         # A function whose exemption comments did not change keeps the exemptions that it
         # had. One whose comments changed in any way counts all of them. A base that the
         # engine cannot read counts as having none.
-        had = git(root, "ls-tree", "--name-only", base, "--", name).strip()
+        had = git(root, "--literal-pathspecs", "ls-tree", "--name-only", base, "--", name).strip()
         old = git(root, "show", f"{base}:{name}") if had else b""
         try:
             marks = exemption_marks(source.encode("utf-8"))

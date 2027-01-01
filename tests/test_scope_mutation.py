@@ -23,6 +23,7 @@ from engsys.scope import changed_functions, changed_sources, exemption_marks, ra
 from engsys.workspace import git, snapshot_commit
 
 SOURCE = Path("src/engsys")
+FOLDERS = (SOURCE, Path("install"), Path("ci"))
 
 FIRST = b"def alpha(x):\n    return x + 5\n\ndef beta(x):\n    return x - 2\n"
 SECOND = FIRST.replace(b"+ 5", b"+ 9")
@@ -47,7 +48,18 @@ def commit(root):
 
 def initialize_mutation_checkout(root):
     git(root, "init", "-q")
-    copyfile(Path(__file__).resolve().parents[1] / "pyproject.toml", root / "pyproject.toml")
+    add_settings(root)
+
+
+def add_settings(root):
+    """Give a fixture engsys's own settings, and every folder that they name."""
+    checkout = Path(__file__).resolve().parents[1]
+    for name in ("pyproject.toml", "ci/engsys.toml"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        copyfile(checkout / name, root / name)
+    for folder in ("src/engsys", "install", "tests"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+        (root / folder / "keep.txt").touch()
 
 
 @pytest.fixture
@@ -131,15 +143,15 @@ def test_git_scope_and_immutable_snapshot(tmp_path, history):
     root, base, head = history
     sample = SOURCE / "sample.py"
     new = SOURCE / "new.py"
-    assert changed_sources(root, base, head, "functions") == {
+    assert changed_sources(root, base, head, "functions", FOLDERS) == {
         sample: {("", "alpha")},
         new: "the file is new",
     }
     files = "the scope is changed files"
-    assert changed_sources(root, base, head, "files") == {sample: files, new: files}
-    assert changed_sources(root, head, head, "functions") == {}
+    assert changed_sources(root, base, head, "files", FOLDERS) == {sample: files, new: files}
+    assert changed_sources(root, head, head, "functions", FOLDERS) == {}
     with pytest.raises(EvidenceError, match="full base commit SHA"):
-        changed_sources(root, "--help", head, "files")
+        changed_sources(root, "--help", head, "files", FOLDERS)
     copied = tmp_path / "copied"
     (root / sample).write_bytes(b"uncommitted")
     snapshot_commit(root, copied, head)
@@ -147,7 +159,7 @@ def test_git_scope_and_immutable_snapshot(tmp_path, history):
     assert (copied / new).stat().st_mode & S_IXUSR
     assert (copied / SOURCE / "deleted.py").read_bytes() == FIRST
     with pytest.raises(subprocess.CalledProcessError):
-        changed_sources(root, head, base, "files")
+        changed_sources(root, head, base, "files", FOLDERS)
 
 
 def test_snapshot_commit_refuses_git_symlink(tmp_path, history):
@@ -182,9 +194,9 @@ def test_changes_to_tests_settings_or_the_lockfile_do_not_widen_scope(
     with (root / path).open("a") as changed:
         changed.write("\n# changed\n")
     head = commit(root)
-    assert changed_sources(root, before, head, "functions") == {}
-    assert changed_sources(root, before, head, "files") == {}
-    plan = make_plan(root, tmp_path / "narrow", "functions", before, 1)
+    assert changed_sources(root, before, head, "functions", FOLDERS) == {}
+    assert changed_sources(root, before, head, "files", FOLDERS) == {}
+    plan = make_plan(root, tmp_path / "narrow", "functions", before, 1, root)
     assert not any(plan.shards)
 
 
@@ -195,11 +207,13 @@ def test_a_deleted_file_or_an_added_import_mutates_nothing_more(tmp_path, histor
     (root / SOURCE / "sample.py").write_bytes(b"import os\n" + SECOND)
     after = commit(root)
     # The deleted file has no mutants, and the import adds nothing to sample.py's scope.
-    assert changed_sources(root, before, after, "functions") == {SOURCE / "sample.py": set()}
-    assert changed_sources(root, before, after, "files") == {
+    assert changed_sources(root, before, after, "functions", FOLDERS) == {
+        SOURCE / "sample.py": set()
+    }
+    assert changed_sources(root, before, after, "files", FOLDERS) == {
         SOURCE / "sample.py": "the scope is changed files"
     }
-    plan = make_plan(root, tmp_path / "plan", "functions", before, 1)
+    plan = make_plan(root, tmp_path / "plan", "functions", before, 1, root)
     assert not any(plan.shards)
 
 
@@ -208,7 +222,7 @@ def test_the_plan_says_why_a_whole_file_is_in_scope(tmp_path, history, monkeypat
     monkeypatch.delenv("GITHUB_SHA", raising=False)
     (root / SOURCE / "sample.py").write_bytes(b"LIMIT = 5\n" + FIRST)
     commit(root)
-    plan = make_plan(root, tmp_path / "plan", "functions", before, 1)
+    plan = make_plan(root, tmp_path / "plan", "functions", before, 1, root)
     assert any(name.startswith("engsys.sample.x_beta__") for name in plan.shards[0])
     assert capsys.readouterr().err == (
         "Mutation scope: all of src/engsys/sample.py, because code outside its functions changed.\n"
@@ -229,7 +243,7 @@ def test_scope_selects_the_correct_class_method(tmp_path, monkeypatch):
     base = commit(root)
     path.write_text(before.replace("+ 2", "+ 5"))
     commit(root)
-    plan = make_plan(root, tmp_path / "scoped", "functions", base, 1)
+    plan = make_plan(root, tmp_path / "scoped", "functions", base, 1, root)
     assert plan.shards[0]
     assert all("xǁOneǁrun__" in name for name in plan.shards[0])
 
@@ -246,7 +260,7 @@ def test_partition_is_deterministic_and_rejects_invalid_input():
 def test_plan_uses_changed_functions_and_binds_revisions(tmp_path, history, monkeypatch):
     root, base, head = history
     monkeypatch.setenv("GITHUB_SHA", head)
-    plan = make_plan(root, tmp_path / "scoped", "functions", base, 2)
+    plan = make_plan(root, tmp_path / "scoped", "functions", base, 2, root)
     selected = sum(plan.shards, ())
     assert plan.identity.revision == plan.revision == head
     assert plan.base == base and plan.scope == "functions"
@@ -254,16 +268,16 @@ def test_plan_uses_changed_functions_and_binds_revisions(tmp_path, history, monk
     assert any(name.startswith("engsys.sample.x_alpha__") for name in selected)
     assert any(name.startswith("engsys.new.x_beta__") for name in selected)
     assert not any(name.startswith("engsys.sample.x_beta__") for name in selected)
-    full = make_plan(root, tmp_path / "full", "full", None, 1)
+    full = make_plan(root, tmp_path / "full", "full", None, 1, root)
     assert len(sum(full.shards, ())) > len(selected)
     assert full.base is None and plan.digest() != full.digest()
     with pytest.raises(EvidenceError, match="Specify a base"):
-        make_plan(root, tmp_path / "missing", "functions", None, 1)
+        make_plan(root, tmp_path / "missing", "functions", None, 1, root)
     with pytest.raises(EvidenceError, match="Specify a base"):
-        make_plan(root, tmp_path / "unexpected", "full", base, 1)
+        make_plan(root, tmp_path / "unexpected", "full", base, 1, root)
     monkeypatch.setenv("GITHUB_SHA", base)
     with pytest.raises(EvidenceError, match="does not match the job revision"):
-        make_plan(root, tmp_path / "stale", "files", base, 1)
+        make_plan(root, tmp_path / "stale", "files", base, 1, root)
 
 
 def test_local_full_plan_works_without_a_commit(tmp_path, monkeypatch):
@@ -272,7 +286,7 @@ def test_local_full_plan_works_without_a_commit(tmp_path, monkeypatch):
     initialize_mutation_checkout(root)
     (root / SOURCE / "sample.py").write_bytes(FIRST)
     monkeypatch.delenv("GITHUB_SHA", raising=False)
-    plan = make_plan(root, tmp_path / "worktree", "full", None, 1)
+    plan = make_plan(root, tmp_path / "worktree", "full", None, 1, root)
     assert set(plan.catalog) == {"src/engsys/sample.py"}
     assert plan.scope == "full" and plan.shards[0]
     assert len(plan.revision) == 64 and plan.revision == plan.identity.revision
@@ -281,8 +295,11 @@ def test_local_full_plan_works_without_a_commit(tmp_path, monkeypatch):
 def test_local_plan_requires_engine_configuration(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_SHA", raising=False)
     git(tmp_path, "init", "-q")
+    add_settings(tmp_path)
+    (tmp_path / "ci").mkdir(exist_ok=True)
+    (tmp_path / "pyproject.toml").unlink()
     with pytest.raises(EvidenceError, match="valid mutation engine configuration"):
-        make_plan(tmp_path, tmp_path / "snapshot", "full", None, 1)
+        make_plan(tmp_path, tmp_path / "snapshot", "full", None, 1, tmp_path)
 
 
 def sample_plan(shards):
@@ -338,7 +355,7 @@ def test_merge_rejects_missing_duplicate_foreign_and_incomplete_shards():
 def test_run_uses_isolated_workers_and_propagates_failure(tmp_path, history, monkeypatch):
     root, base, head = history
     monkeypatch.setenv("GITHUB_SHA", head)
-    plan = make_plan(root, tmp_path / "plan", "functions", base, 2)
+    plan = make_plan(root, tmp_path / "plan", "functions", base, 2, root)
     requests = {}
 
     def execute(workspace, args):
@@ -354,14 +371,14 @@ def test_run_uses_isolated_workers_and_propagates_failure(tmp_path, history, mon
         return Fragment(plan.digest(), index, dict.fromkeys(plan.shards[index], "survived"))
 
     monkeypatch.setattr(mutation, "read_fragment", outcome)
-    result = run(root, "functions", base, 2, 2, execute)
+    result = run(root, "functions", base, 2, 2, execute, root)
     assert mutation_result(result, plan.identity, plan.scope, plan.base).evaluate(85)[0] is False
     assert result["total"] == result["survived"] == len(sum(plan.shards, ()))
     assert len(requests) == 2 and all(not workspace.exists() for workspace in requests)
     with pytest.raises(EvidenceError, match="Parallelism"):
-        run(root, "functions", base, 2, 3, execute)
+        run(root, "functions", base, 2, 3, execute, root)
     with pytest.raises(EvidenceError, match="exit code 4"):
-        run(root, "functions", base, 1, 1, lambda *args: 4)
+        run(root, "functions", base, 1, 1, lambda *args: 4, root)
 
 
 def test_planner_uses_one_read_only_git_diff(monkeypatch, tmp_path):
@@ -382,7 +399,7 @@ def test_planner_uses_one_read_only_git_diff(monkeypatch, tmp_path):
         return b""
 
     monkeypatch.setattr(scope, "git", git_check)
-    assert scope.changed_sources(tmp_path, base, head, "functions") == {
+    assert scope.changed_sources(tmp_path, base, head, "functions", FOLDERS) == {
         SOURCE / "changed.py": {("", "alpha")}
     }
     assert calls == [
@@ -454,7 +471,7 @@ def test_a_line_separator_in_the_base_keeps_its_old_exemption(tmp_path):
     before = f"# a \u2028 note\n{kept}\n\ndef a(x):\n    return x + 1\n".encode()
     after = f"# a \u2028 note\n{kept}\n\ndef a(x):\n    return x + 2\n".encode()
     root, base, head = exempting_history(tmp_path, before, after)
-    assert exemptions(root, "functions", base, head) == []
+    assert exemptions(root, "functions", base, head, root) == []
 
 
 def test_exemptions_count_the_engine_s_mutants_in_the_changed_function(tmp_path):
@@ -467,7 +484,7 @@ def test_exemptions_count_the_engine_s_mutants_in_the_changed_function(tmp_path)
         b"def b(x):\n    return x - 1  # pragma: no mutate - moved\n"
     )
     root, base, head = exempting_history(tmp_path, before, after)
-    found = exemptions(root, "functions", base, head)
+    found = exemptions(root, "functions", base, head, root)
     assert len(found) == 1
     assert found[0].startswith("src/engsys/sample.py x_b: ")
     assert found[0].endswith(" mutants; reason: moved")
@@ -480,7 +497,7 @@ def test_a_block_exemption_and_a_bare_one_are_counted_and_a_lookalike_is_not(tmp
         b"def b(x):\n    return x - 1  # no mutate, just a note\n"
     )
     root, base, head = exempting_history(tmp_path, before, after)
-    found = exemptions(root, "functions", base, head)
+    found = exemptions(root, "functions", base, head, root)
     assert any(line.endswith("reason: no reason given") for line in found)
     assert not any(" x_b: " in line for line in found)
 
@@ -489,7 +506,7 @@ def test_a_conftest_under_a_source_folder_adds_no_mutants(tmp_path):
     root, base, head = exempting_history(
         tmp_path, b"def f():\n    return 1\n", b"def f():\n    return 2\n", "conftest.py"
     )
-    assert changed_sources(root, base, head, "functions") == {}
+    assert changed_sources(root, base, head, "functions", FOLDERS) == {}
 
 
 def test_exemptions_count_only_what_the_pull_request_adds(tmp_path):
@@ -504,7 +521,7 @@ def test_exemptions_count_only_what_the_pull_request_adds(tmp_path):
     root, base, head = exempting_history(tmp_path, before, after)
     # c keeps the exemption that it had, so only a counts, though the whole file is in scope.
     for scope in ("functions", "files"):
-        found = exemptions(root, scope, base, head)
+        found = exemptions(root, scope, base, head, root)
         assert len(found) == 1
         assert found[0].startswith("src/engsys/sample.py x_a: ")
         assert found[0].endswith(" mutants; reason: first; second")
@@ -515,7 +532,7 @@ def test_an_edited_function_does_not_count_the_exemption_that_it_had(tmp_path):
     before = b"def a(x, y):\n" + keep + b"    return z + 1\n"
     after = b"def a(x, y):\n" + keep + b"    return z + 2\n"
     root, base, head = exempting_history(tmp_path, before, after)
-    assert exemptions(root, "functions", base, head) == []
+    assert exemptions(root, "functions", base, head, root) == []
 
 
 def test_exemptions_find_a_method_by_its_class(tmp_path):
@@ -525,7 +542,7 @@ def test_exemptions_find_a_method_by_its_class(tmp_path):
         b"        z = x or y  # pragma: no mutate - kept\n        return z + 1\n"
     )
     root, base, head = exempting_history(tmp_path, before, after)
-    found = exemptions(root, "functions", base, head)
+    found = exemptions(root, "functions", base, head, root)
     assert len(found) == 1 and found[0].endswith("m: 2 mutants; reason: kept")
 
 
@@ -533,7 +550,7 @@ def test_one_exempted_mutant_is_counted(tmp_path):
     before = b"def a(x):\n    z = x\n    return z + 1\n"
     after = b"def a(x):\n    z = x  # pragma: no mutate - one\n    return z + 1\n"
     root, base, head = exempting_history(tmp_path, before, after)
-    assert exemptions(root, "functions", base, head) == [
+    assert exemptions(root, "functions", base, head, root) == [
         "src/engsys/sample.py x_a: 1 mutants; reason: one"
     ]
 
@@ -545,7 +562,7 @@ def test_a_moved_exemption_range_counts_for_the_function_that_gains_it(tmp_path)
     before = start + a + end + b"\n\n" + b_
     after = a + b"\n\n" + start + b_ + end
     root, base, head = exempting_history(tmp_path, before, after)
-    found = exemptions(root, "functions", base, head)
+    found = exemptions(root, "functions", base, head, root)
     assert len(found) == 1 and found[0].startswith("src/engsys/sample.py x_b: ")
 
 
@@ -557,7 +574,7 @@ def test_an_exemption_moved_within_a_function_counts_in_full(tmp_path):
         b"def a(x, y):\n    z = x or y\n    w = z and y  # pragma: no mutate - new\n    return w\n"
     )
     root, base, head = exempting_history(tmp_path, before, after)
-    found = exemptions(root, "functions", base, head)
+    found = exemptions(root, "functions", base, head, root)
     assert found == ["src/engsys/sample.py x_a: 2 mutants; reason: new"]
 
 
@@ -565,7 +582,7 @@ def test_a_base_that_the_engine_cannot_read_counts_as_having_no_exemptions(tmp_p
     before = b"def a(x):\n    # pragma: no mutate start\n    return x\n"
     after = b"def a(x):\n    z = x  # pragma: no mutate - one\n    return z\n"
     root, base, head = exempting_history(tmp_path, before, after)
-    assert exemptions(root, "functions", base, head) == [
+    assert exemptions(root, "functions", base, head, root) == [
         "src/engsys/sample.py x_a: 1 mutants; reason: one"
     ]
 
@@ -583,7 +600,7 @@ def test_a_file_with_overloads_counts_its_exemptions_in_full(tmp_path):
     before = overloads + kept + b"\n\ndef a(x):\n    return x + 1\n"
     after = overloads + kept + b"\n\ndef a(x):\n    return x + 2\n"
     root, base, head = exempting_history(tmp_path, before, after)
-    assert exemptions(root, "functions", base, head) == [
+    assert exemptions(root, "functions", base, head, root) == [
         "src/engsys/sample.py x_c: 2 mutants; reason: old"
     ]
 
@@ -656,7 +673,7 @@ def test_a_method_keeps_the_exemption_that_it_had(tmp_path):
     before = b"class K:\n    def m(self, x, y):\n" + keep + b"        return z + 1\n"
     after = b"class K:\n    def m(self, x, y):\n" + keep + b"        return z + 2\n"
     root, base, head = exempting_history(tmp_path, before, after)
-    assert exemptions(root, "functions", base, head) == []
+    assert exemptions(root, "functions", base, head, root) == []
 
 
 def test_a_new_file_counts_every_exemption_that_it_has(tmp_path):
@@ -669,6 +686,6 @@ def test_a_new_file_counts_every_exemption_that_it_has(tmp_path):
         b"def a(x):\n    z = x  # pragma: no mutate - new\n    return z\n"
     )
     head = commit(root)
-    assert exemptions(root, "functions", base, head) == [
+    assert exemptions(root, "functions", base, head, root) == [
         "src/engsys/fresh.py x_a: 1 mutants; reason: new"
     ]

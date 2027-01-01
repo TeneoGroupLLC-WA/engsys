@@ -1,7 +1,6 @@
 """Exercise engine internals outside the suite selected for mutation."""
 
 from pathlib import Path
-from shutil import copyfile
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +10,7 @@ from engsys import cli
 from engsys.evidence import EvidenceError, Identity, write_json
 from engsys.mutation import Fragment, Plan, make_plan, read_fragment
 from engsys.workspace import git
+from tests.test_scope_mutation import add_settings
 
 
 @pytest.fixture
@@ -19,7 +19,7 @@ def checkout(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
-    copyfile(Path(__file__).resolve().parents[1] / "pyproject.toml", repo / "pyproject.toml")
+    add_settings(repo)
     return repo
 
 
@@ -40,11 +40,12 @@ def test_planning_rejects_references_to_engine_state(tmp_path, monkeypatch, file
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
+    add_settings(repo)
     batch = repo / filename
-    batch.parent.mkdir(parents=True)
+    batch.parent.mkdir(parents=True, exist_ok=True)
     batch.write_text(source)
     with pytest.raises(EvidenceError, match=str(Path(filename))):
-        make_plan(repo, tmp_path / "snapshot", "full", None, 1)
+        make_plan(repo, tmp_path / "snapshot", "full", None, 1, repo)
 
 
 def test_explicit_harness_boundary_keeps_engine_tests_out_of_selected_suite(tmp_path, checkout):
@@ -52,13 +53,13 @@ def test_explicit_harness_boundary_keeps_engine_tests_out_of_selected_suite(tmp_
     harness.mkdir(parents=True)
     (harness / "test_engine.py").write_text("import mutmut\n")
     tests = checkout / "tests"
-    tests.mkdir()
+    tests.mkdir(exist_ok=True)
     (tests / "test_version.py").write_text(
         "from importlib.metadata import version\n"
         "import sys\n"
         "assert sys.meta_path and version('pytest')\n"
     )
-    plan = make_plan(checkout, tmp_path / "snapshot", "full", None, 1)
+    plan = make_plan(checkout, tmp_path / "snapshot", "full", None, 1, checkout)
     assert plan.shards == ()
 
 
@@ -82,7 +83,7 @@ def test_planner_rejects_engine_configuration_drift(tmp_path, checkout, original
     assert original in source
     config.write_text(source.replace(original, edited))
     with pytest.raises(EvidenceError, match="(?i)mutation engine configuration"):
-        make_plan(checkout, tmp_path / "snapshot", "full", None, 1)
+        make_plan(checkout, tmp_path / "snapshot", "full", None, 1, checkout)
 
 
 def test_cli_invokes_the_configured_engine_module(tmp_path, monkeypatch):
@@ -125,7 +126,7 @@ def test_read_fragment_rejects_bad_metadata_and_reads_valid_timeout(tmp_path):
 
 def test_planner_rejects_engine_name_collisions(tmp_path, monkeypatch, checkout):
     source = checkout / "src" / "engsys" / "case.py"
-    source.parent.mkdir(parents=True)
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text("def case(x):\n    return x + 1\n")
     mutant = "x_case__mutmut_1"
     monkeypatch.setattr(
@@ -134,14 +135,14 @@ def test_planner_rejects_engine_name_collisions(tmp_path, monkeypatch, checkout)
         lambda *args: SimpleNamespace(mutant_names=[mutant, mutant]),
     )
     with pytest.raises(EvidenceError, match="duplicate names"):
-        make_plan(checkout, tmp_path / "snapshot", "full", None, 1)
+        make_plan(checkout, tmp_path / "snapshot", "full", None, 1, checkout)
 
 
 def test_unrecognized_changed_function_widens_selection_to_the_whole_file(
     tmp_path, monkeypatch, checkout
 ):
     module = checkout / "src" / "engsys" / "case.py"
-    module.parent.mkdir(parents=True)
+    module.parent.mkdir(parents=True, exist_ok=True)
     revisions = []
     for value in (1, 2):
         module.write_text(f"def changed(x):\n    return x + {value}\n")
@@ -164,5 +165,5 @@ def test_unrecognized_changed_function_widens_selection_to_the_whole_file(
     monkeypatch.setattr(
         file_mutation, "mutate_file_contents", lambda *args: SimpleNamespace(mutant_names=names)
     )
-    plan = make_plan(checkout, tmp_path / "snapshot", "functions", revisions[0], 1)
+    plan = make_plan(checkout, tmp_path / "snapshot", "functions", revisions[0], 1, checkout)
     assert plan.shards == (("engsys.case." + names[0], "engsys.case." + names[1]),)

@@ -603,20 +603,54 @@ def test_pages_reads_until_a_short_page():
     assert client(api).pages(path, "r") == [1]
 
 
-def test_pages_stops_after_the_last_allowed_page(monkeypatch):
+def test_pages_reads_a_list_longer_than_ten_pages():
+    api = Api()
+    path = "/orgs/example-org/actions/runners"
+    for page in range(1, 11):
+        api.add("GET", f"{path}?per_page=100&page={page}", {"runners": [page] * 100})
+    api.add("GET", f"{path}?per_page=100&page=11", {"runners": [11]})
+    assert client(api).pages(path, "runners")[-1] == 11
+
+
+def test_a_list_that_ends_on_the_last_allowed_page_is_complete(monkeypatch):
     monkeypatch.setattr(monitor, "PAGE", 1)
     monkeypatch.setattr(monitor, "MAX_PAGES", 2)
     api = Api()
-    for page in (1, 2, 3):
+    api.add("GET", "/orgs/example-org/x?per_page=1&page=1", {"r": [1]})
+    api.add("GET", "/orgs/example-org/x?per_page=1&page=2", {"r": []})
+    assert client(api).pages("/orgs/example-org/x", "r") == [1]
+
+
+def test_a_list_past_the_last_allowed_page_is_an_error(monkeypatch):
+    monkeypatch.setattr(monitor, "PAGE", 1)
+    monkeypatch.setattr(monitor, "MAX_PAGES", 2)
+    api = Api(owners=("example-org",))
+    for page in (1, 2):
         api.add("GET", f"/orgs/example-org/x?per_page=1&page={page}", {"r": [page]})
-    assert client(api).pages("/orgs/example-org/x", "r") == [1, 2]
+        api.add(
+            "GET",
+            f"/app/installations?per_page=1&page={page}",
+            [{"account": {"login": "example-org"}}],
+        )
+        api.add(
+            "GET",
+            f"/installation/repositories?per_page=1&page={page}",
+            {"repositories": [{"full_name": "example-org/alpha"}]},
+        )
+    github = client(api)
+    with pytest.raises(monitor.ApiError, match="longer than 2 entries"):
+        github.pages("/orgs/example-org/x", "r")
+    with pytest.raises(monitor.ApiError, match="/app/installations is longer"):
+        github.owners()
+    with pytest.raises(monitor.ApiError, match="/installation/repositories is longer"):
+        github.installed("example-org")
 
 
 def test_owners_and_installed_list_every_installed_repository(monkeypatch):
     api = Api(owners=("example-org", "other-org"))
     api.add(
         "GET",
-        "/app/installations?per_page=100",
+        "/app/installations?per_page=100&page=1",
         [{"account": {"login": "example-org"}}, {"account": {"login": "other-org"}}],
     )
     api.add(
@@ -641,21 +675,22 @@ def test_owners_and_installed_list_every_installed_repository(monkeypatch):
         "example-org/inside",
         "example-org/unknown",
     ]
-    assert api.calls[0][1] == "/app/installations?per_page=100"
+    assert api.calls[0][1] == "/app/installations?per_page=100&page=1"
     assert api.calls[-1][1] == "/installation/repositories?per_page=100&page=1"
     assert api.headers[-1] == f"Bearer {TOKEN}"
 
 
 def test_installed_reads_every_page(monkeypatch):
     monkeypatch.setattr(monitor, "PAGE", 1)
-    monkeypatch.setattr(monitor, "MAX_PAGES", 3)
+    monkeypatch.setattr(monitor, "MAX_PAGES", 4)
     api = Api()
-    for page, name in ((1, "a"), (2, "b"), (3, "c"), (4, "d")):
+    for page, name in ((1, "a"), (2, "b"), (3, "c")):
         api.add(
             "GET",
             f"/installation/repositories?per_page=1&page={page}",
             {"repositories": [{"full_name": f"example-org/{name}", "private": False}]},
         )
+    api.add("GET", "/installation/repositories?per_page=1&page=4", {"repositories": []})
     names = ["example-org/a", "example-org/b", "example-org/c"]
     assert client(api).installed("example-org") == names
 
@@ -697,7 +732,9 @@ def test_covered_fails_closed_on_a_listed_repository_it_cannot_read(status):
 
 def test_covered_finds_every_installed_repository():
     api = Api()
-    api.add("GET", "/app/installations?per_page=100", [{"account": {"login": "example-org"}}])
+    api.add(
+        "GET", "/app/installations?per_page=100&page=1", [{"account": {"login": "example-org"}}]
+    )
     api.add(
         "GET",
         "/installation/repositories?per_page=100&page=1",

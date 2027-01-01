@@ -20,7 +20,6 @@ from pathlib import Path, PurePosixPath
 from .evidence import EvidenceError
 from .workspace import git
 
-SOURCE_DIRS = (Path("src/engsys"), Path("install"), Path("ci"))
 SETTINGS_FILE = "ci/engsys.toml"
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 Symbols = dict[tuple[str, str], str]
@@ -36,12 +35,6 @@ class Settings:
     source_folders: tuple[Path, ...]
     test_folders: tuple[Path, ...]
     also_copy: tuple[Path, ...]
-
-
-# What applies without a trusted checkout, until every caller names one.
-FIXED_SETTINGS = Settings(
-    SOURCE_DIRS, (Path("tests"),), (Path("pyproject.toml"), Path(".env.example"))
-)
 
 
 def setting_paths(key: str, value: object) -> tuple[Path, ...]:
@@ -197,7 +190,7 @@ def changed_functions(before: bytes, after: bytes) -> set[tuple[str, str]] | str
 
 
 def changed_sources(
-    root: Path, base: str, head: str, scope: str, folders: tuple[Path, ...] = SOURCE_DIRS
+    root: Path, base: str, head: str, scope: str, folders: tuple[Path, ...]
 ) -> Selection:
     """Return the changed source files and what of each is in scope."""
     if not re.fullmatch(r"[0-9a-f]{40}", base):
