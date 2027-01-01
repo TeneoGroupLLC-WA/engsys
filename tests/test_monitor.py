@@ -1529,11 +1529,17 @@ def test_a_pass_reports_a_run_list_that_github_cut_short(world, monkeypatch, cap
         f"{base}?status=queued&per_page=100&page=1",
         {"total_count": 3, "workflow_runs": [run_answer(9)]},
     )
-    world.api.add("GET", f"{base}/9/jobs?filter=latest&per_page=100&page=1", {"jobs": []})
-    report = run(world, monitor.State())
+    world.api.add(
+        "GET",
+        f"{base}/9/jobs?filter=latest&per_page=100&page=1",
+        {"jobs": [job("queued", ["engsys-host"], created=NOW - 900)]},
+    )
+    # Only a wait that the pass read from GitHub can raise the host pool's queue condition.
+    state = monitor.State(pools={"host": monitor.PoolState(taken=NOW - 900)})
+    report = run(world, state)
     assert report.errors == 1
     # The pass goes on with the runs that it did read.
-    assert report.pools == {"vm": [], "host": []}
+    assert report.pools == {"vm": [], "host": ["queue"]}
     assert (
         "engsys monitor: GitHub left out 2 queued runs of example-org/beta.\n"
         in capsys.readouterr().err
