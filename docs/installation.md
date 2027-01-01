@@ -33,6 +33,8 @@ Set `ENGSYS_GITHUB_RUNNER_GROUP` in the host's settings and the repository's Act
 
 Don't route a job that executes a pull request's code to a host listener, in a private repository either. For a `pull_request` run, GitHub uses the workflow from the pull request's merge commit, so a branch can edit the workflow and every guard inside it. The control is the runner group's workflow restriction: a group limited to reviewed workflows on the default branch does not match a pull request's ref. [GitHub pull request events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) · [Trust boundary](architecture.md#decision-2--protect-the-host-and-control-what-can-queue)
 
+A repository-scoped registration has no runner group, so it has no such restriction. Anyone who can push a branch to that repository can edit a workflow to name the listener's label and run code on the host. This is true under a personal account too. Move such a listener to a restricted organization group, or retire it. Until then, keep any push ruleset that protects it.
+
 ## Prepare the host firewall
 
 Before the first `--apply`, use `sudoedit /etc/nftables.conf` to add this final top-level line:
