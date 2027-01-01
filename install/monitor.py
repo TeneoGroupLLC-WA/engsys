@@ -26,6 +26,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -580,6 +581,8 @@ def load_state(path: Path) -> State:
         saved = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return State()
+    except ValueError as error:  # not UTF-8, or not JSON
+        raise SettingsError(f"The monitor state file is invalid: {path}.") from error
     try:
         return State(
             pools={name: PoolState(**value) for name, value in saved["pools"].items()},
@@ -589,6 +592,22 @@ def load_state(path: Path) -> State:
         )
     except (KeyError, TypeError, AttributeError) as error:
         raise SettingsError(f"The monitor state file is invalid: {path}.") from error
+
+
+def recover_state(path: Path) -> tuple[State, int]:
+    """Load the state, and return it with the number of errors that loading it gave.
+
+    An invalid file must not stop every pass. It is kept aside for the operator, and the pass
+    starts with no record, as after a lost state file."""
+    try:
+        return load_state(path), 0
+    except SettingsError as error:
+        # A name of its own, so that a file kept earlier is never overwritten.
+        handle, aside = tempfile.mkstemp(prefix=f"{path.name}.invalid-", dir=path.parent)
+        os.close(handle)
+        os.replace(path, aside)
+        warn(f"{error} Starting with no record. The file is kept as {aside}.")
+        return State(), 1
 
 
 def write_atomic(path: Path, content: str, mode: int) -> None:
@@ -1104,7 +1123,7 @@ def main(
     try:
         settings = parse(read_env(args.settings))
         check_private(settings.app_key)
-        state = load_state(args.state)
+        state, invalid = recover_state(args.state)
         report = run_pass(
             settings,
             state,
@@ -1112,6 +1131,7 @@ def main(
             now=report.now,
             save=lambda: save_state(args.state, state),
         )
+        report.errors += invalid
         save_state(args.state, state)
     except (SettingsError, OSError, ValueError) as error:
         warn(f"Stopped: {error}")
