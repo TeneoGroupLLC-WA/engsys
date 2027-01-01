@@ -617,7 +617,7 @@ def test_a_moved_block_marker_selects_the_function_that_it_no_longer_covers():
 
 def test_a_range_marker_inside_a_string_covers_nothing():
     source = b'x = """\n# pragma: no mutate start\n"""\n' + MARKED
-    assert exemption_marks(source) == {("", "a"): "[][]", ("", "b"): "[][]"}
+    assert exemption_marks(source) == {("", "a"): "[]False", ("", "b"): "[]False"}
 
 
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"])
@@ -626,8 +626,8 @@ def test_the_engine_s_lines_match_the_function_s_lines_with_each_line_ending(new
         b"\ndef b", b"# pragma: no mutate end\ndef b"
     )
     assert exemption_marks(source.replace(b"\n", newline)) == {
-        ("", "a"): "[][0, 1]",
-        ("", "b"): "[][]",
+        ("", "a"): "[]True",
+        ("", "b"): "[]False",
     }
 
 
@@ -653,9 +653,65 @@ def test_exemption_marks_give_each_function_its_comments_and_range_lines():
         b"    def m(self):\n        return 2  # pragma: no mutate - kept\n"
     )
     assert exemption_marks(source) == {
-        ("", "f"): "[][0, 1]",
-        ("K", "m"): "[(1, b'return 2  # pragma: no mutate - kept')][1]",
+        ("", "f"): "[]True",
+        ("K", "m"): "[(b'        return 2  # pragma: no mutate - kept', b'return 2', 0)]False",
     }
+
+
+def growing(header=b"", above=b"", condition=b"", returned=b"", added=b""):
+    body = b"    if x:" + condition + b"\n        x += 1\n" + added
+    return b"def f(x):" + header + b"\n" + above + body + b"    return x" + returned + b"\n"
+
+
+BLOCK_COMMENT = b"  # pragma: no mutate block"
+
+
+@pytest.mark.parametrize(
+    "marked",
+    [
+        {"header": BLOCK_COMMENT},
+        {"condition": BLOCK_COMMENT},
+        {"above": b"    # pragma: no mutate block\n"},
+        {"returned": b"  # pragma: no mutate"},
+    ],
+)
+def test_new_lines_leave_the_marks_of_unchanged_exemption_comments(marked):
+    grown = growing(**marked, added=b"\n        x += 2\n")
+    assert exemption_marks(grown) == exemption_marks(growing(**marked))
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        (b"import math\n\n# pragma: no mutate block\nimport os\n", b""),
+        (b"# pragma: no mutate start\n", b"# pragma: no mutate end\n"),
+        (b"class K:  # pragma: no mutate block\n    size = 1\n\n", b""),
+    ],
+)
+def test_new_lines_leave_the_marks_of_a_function_that_is_covered_from_outside(before, after):
+    def marks(source):
+        if before.startswith(b"class"):
+            source = b"".join(b"    " + line for line in source.splitlines(keepends=True))
+        return exemption_marks(before + source + after)
+
+    assert list(marks(growing()).values()) == ["[]True"]
+    assert marks(growing(added=b"\n        x += 2\n")) == marks(growing())
+
+
+@pytest.mark.parametrize("comment", [b"  # pragma: no mutate", BLOCK_COMMENT])
+def test_a_comment_moved_to_a_line_like_its_own_changes_the_marks(comment):
+    line = b"    if x:\n        x += 1\n"
+    marked = line.replace(b":", b":" + comment, 1)
+    first = b"def f(x):\n" + marked + line
+    second = b"def f(x):\n" + line + marked
+    assert exemption_marks(first) != exemption_marks(second)
+
+
+def test_a_dedented_block_comment_changes_the_marks_and_selects_the_function():
+    # Indented, the comment ends the "if" body and covers nothing. Dedented, it covers more.
+    indented = growing(added=b"        # pragma: no mutate block\n")
+    dedented = growing(added=b"    # pragma: no mutate block\n")
+    assert changed_functions(indented, dedented) == {("", "f")}
 
 
 def test_two_functions_of_one_name_are_ambiguous():
