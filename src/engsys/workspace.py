@@ -34,13 +34,39 @@ def checkout_identity(root: Path) -> Identity:
         root / name
         for name in ("pyproject.toml", "uv.lock", ".python-version", ".env.example", "conftest.py")
     )
-    for path in sorted(files):
+    files.extend(settings_files(root))
+    for path in sorted(set(files)):
         if path.is_symlink() or not path.resolve().is_relative_to(root):
             raise EvidenceError("Coverage inputs must stay inside the checkout.")
         if path.is_file():
             digest.update(os.fsencode(path.relative_to(root)))
             digest.update(b"\0" + hashlib.sha256(path.read_bytes()).digest())
     return Identity(identity.run, identity.attempt, digest.hexdigest(), identity.matrix)
+
+
+def settings_files(root: Path) -> list[Path]:
+    """List what a repository's own settings file names, when it has one."""
+    # scope imports this module, so it is imported here.
+    from .scope import SETTINGS_FILE, checkout_settings
+
+    if not (root / SETTINGS_FILE).is_file():
+        return []
+    settings = checkout_settings(root)
+    files = [
+        path
+        for folder in (*settings.source_folders, *settings.test_folders)
+        for path in (root / folder).rglob("*.py")
+    ]
+    for name in settings.also_copy:
+        copied = root / name
+        files.append(copied)
+        # Running the tests writes caches, which must not change the digest.
+        files.extend(
+            path
+            for path in copied.rglob("*")
+            if not {"__pycache__", ".pytest_cache"} & set(path.relative_to(root).parts)
+        )
+    return files
 
 
 def snapshot(root: Path, destination: Path) -> None:

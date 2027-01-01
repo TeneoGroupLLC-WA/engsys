@@ -24,11 +24,15 @@ The persistent pilot executes reviewed tests and consumes their mutmut output un
 
 ## The settings file
 
+To set up another repository, follow [Score changed functions with engsys](ci-setup-guide.md#score-changed-functions-with-engsys).
+
 `ci/engsys.toml` names what engsys scores. Its one table, `[mutation]`, has three lists, and each needs at least one path:
 
 - `source_folders`: the folders whose Python code is scored.
 - `test_folders`: the folders whose tests the engine runs.
 - `also_copy`: what else those tests need in the engine's copy of the repository.
+
+A local `unit` or `coverage` run, outside GitHub Actions, ties its coverage evidence to a digest of the working folder. In a checkout with this file, the digest also covers the Python files in its source and test folders, and everything in `also_copy` except Python and pytest caches. So an edit there makes earlier evidence stale.
 
 `mutation`, `mutation-plan`, `mutation-merge` and `mutation-score` require `--trusted <checkout>`, a checkout of the default branch. In the workflow that is `trusted/`, never the pull request's checkout. In a local run, `--trusted .` uses the checkout's own copy. `mutation-job` takes no such option: it runs the commit's own code and tests, so it reads the commit's copy, and the score job rebuilds the plan with both.
 
