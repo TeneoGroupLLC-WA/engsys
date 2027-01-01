@@ -163,6 +163,10 @@ def host(monkeypatch, tmp_path):
             Path(args[-1]).write_bytes(b"image")
         if args[0] == str(tools / "virt-cat"):
             return REPORT_TEXT
+        if args[0] == "install":
+            Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
+        if args[0] in ("ln", "rm"):
+            builder.subprocess.run(args, check=True)
         return ""
 
     monkeypatch.setattr(builder, "download", download)
@@ -201,6 +205,8 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
         (builder.VIRT_CUSTOMIZE, "--format"),
         (str(tools / "virt-cat"), "-a"),
         ("install", "-m"),
+        ("ln", "-T"),
+        ("rm", "-f"),
     ]
     work = calls[2][0][4]
     cloud = str(Path(work).with_name("cloud.img"))
@@ -209,7 +215,12 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
     assert calls[2][1] is True and calls[3][1] is True and calls[4][1] is True
     assert calls[3][0][2:] == (calls[2][0][4], builder.REPORT)
     assert calls[4][0][:6] == ("install", "-m", "0640", "-o", "root", "-g")
-    assert calls[4][0][6:][0] == "engsys-vm" and calls[4][0][-1] == str(target)
+    part = calls[4][0][-1]
+    assert calls[4][0][6:][0] == "engsys-vm"
+    assert part.startswith(f"{target}.") and part.endswith(".part")
+    assert calls[5] == (("ln", "-T", part, str(target)), True)
+    assert calls[6] == (("rm", "-f", part), True)
+    assert list(image.parent.iterdir()) == [target] and target.read_bytes() == b"image"
     # The report, then how to use the image: a new image in the same folder needs no restart.
     assert capsys.readouterr().out.endswith(
         f"{REPORT_TEXT}"
@@ -234,6 +245,30 @@ def test_build_refuses_missing_tools_or_an_existing_target(host):
     with pytest.raises(builder.InstallError, match="virt-customize is missing"):
         builder.build(values, apply=True, source=SOURCE, now=NOW)
     assert calls == []
+
+
+def test_build_keeps_the_image_that_another_build_placed_first(host, monkeypatch, capsys):
+    calls, _, image, tools = host
+    values = VALUES | {"ENGSYS_VM_IMAGE": str(image)}
+    target = image.parent / "base-202612220905.qcow2"
+    fake = builder.command
+
+    def command(*args, **kwargs):
+        if args[0] == str(tools / "virt-cat"):
+            # The other build places its image after this one's name check.
+            target.write_bytes(b"other")
+        return fake(*args, **kwargs)
+
+    monkeypatch.setattr(builder, "command", command)
+    with pytest.raises(builder.InstallError) as stopped:
+        builder.build(values, apply=True, source=SOURCE, now=NOW)
+    assert str(stopped.value) == (
+        f"Cannot place the image at {target}. If another build took that name, "
+        "run the build again in a minute."
+    )
+    assert target.read_bytes() == b"other" and list(image.parent.iterdir()) == [target]
+    assert calls[-1][0][:2] == ("rm", "-f")
+    assert "Built." not in capsys.readouterr().out
 
 
 def test_main_reports_failures(tmp_path, monkeypatch, capsys):
