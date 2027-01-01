@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 
 from engsys.host_config import host_settings
-from install import install_metrics, runtime, units, upgrade_runner
+from install import install_metrics, install_vm, runtime, units, upgrade_runner, vm_network
 from install import install_runner as runner
 from install.install_common import InstallError
 
@@ -353,7 +353,7 @@ def test_firewall_input_must_be_a_protected_regular_file(tmp_path, monkeypatch, 
         (True, "stock", "ExecStop"),
         (True, "changed-stop-rules", "stop policy changed"),
         (False, "missing-include", "top-level line"),
-        (False, "include-before-flush", "top-level line"),
+        (False, "include-before-flush", "not its last line"),
         (False, "wrong-start", "ExecStart"),
         (False, "extra-reload", "ExecReload"),
         (False, "missing-reload", "ExecReload"),
@@ -396,7 +396,7 @@ def test_firewall_requires_atomic_host_reload_and_stop(
     if error:
         with pytest.raises(InstallError, match=error):
             runner.check_firewall(installed=installed)
-        if error == "top-level line":
+        if error in ("top-level line", "not its last line"):
             assert not calls
         return
     runner.check_firewall(installed=installed)
@@ -1901,3 +1901,13 @@ def test_runtime_output_preserves_argument_boundaries(monkeypatch):
     monkeypatch.setattr(runtime.subprocess, "check_output", check_output)
     assert runtime.output("command", "arg with spaces") == "result\n"
     assert calls == [(("command", "arg with spaces"), {"text": True})]
+
+
+def test_both_installers_accept_the_documented_include_order(monkeypatch):
+    both = f"flush ruleset\n{vm_network.HOST_INCLUDE}\n{runner.firewall.HOST_INCLUDE}\n"
+    swapped = f"flush ruleset\n{runner.firewall.HOST_INCLUDE}\n{vm_network.HOST_INCLUDE}\n"
+    install_vm.check_include(both)
+    install_vm.check_include(swapped)
+    monkeypatch.setattr(runner, "root_text", lambda path: swapped)
+    with pytest.raises(InstallError, match="is not its last line"):
+        runner.check_firewall(installed=True)
