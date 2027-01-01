@@ -119,6 +119,14 @@ def test_dependency_audit_exports_and_checks_exact_locked_requirements(tmp_path,
     assert written and not written[0].exists()
 
 
+@pytest.fixture
+def gated(tmp_path_factory):
+    """The arguments that name a trusted checkout with 90% and 85% thresholds."""
+    trusted = tmp_path_factory.mktemp("default")
+    write_gates(trusted, 90, 85)
+    return ["--trusted", str(trusted)]
+
+
 def test_config_mode_keeps_file_values_out_of_output(tmp_path, capsys):
     path = tmp_path / "deployment.env"
     path.write_text(VALID)
@@ -145,7 +153,7 @@ def test_config_reads_the_settings_of_the_current_folder(
     [(0, 0, True), (1, 0, True), (2, 0, False), (5, 0, False), (0, 1, False)],
 )
 def test_unit_status_is_independent_from_coverage(
-    tmp_path, monkeypatch, pytest_code, export_code, expected_report, capsys
+    tmp_path, monkeypatch, pytest_code, export_code, expected_report, capsys, gated
 ):
     path = tmp_path / "report.json"
     path.write_text("stale")
@@ -180,17 +188,17 @@ def test_unit_status_is_independent_from_coverage(
             "uncovered": {"src/a.py": 2},
         }
         monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
-        assert cli.main(["coverage", "--report", str(path)]) == 1
+        assert cli.main(["coverage", "--report", str(path), *gated]) == 1
         assert capsys.readouterr().out == "Coverage: 80.00% (8/10), required 90% — FAIL\n"
         summary = tmp_path / "summary.md"
         monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
-        assert cli.main(["coverage", "--report", str(path)]) == 1
+        assert cli.main(["coverage", "--report", str(path), *gated]) == 1
         assert summary.read_text(encoding="utf-8") == (
             "## Coverage\n\n80.00% (8/10), required 90%: FAIL\n\n"
             "| Uncovered lines | File |\n| ---: | --- |\n| 2 | ` src/a.py ` |\n"
         )
     else:
-        assert cli.main(["coverage", "--report", str(path)]) == 2
+        assert cli.main(["coverage", "--report", str(path), *gated]) == 2
         assert "Could not read JSON evidence" in capsys.readouterr().err
 
 
@@ -223,7 +231,7 @@ def test_file_names_stay_literal_and_distinct():
     assert cli.literal("caf\u00e9\ud800.py") == "` caf\\xe9\\ud800.py `"
 
 
-def test_coverage_reads_its_evidence_once(tmp_path, monkeypatch):
+def test_coverage_reads_its_evidence_once(tmp_path, monkeypatch, gated):
     identity = checkout_identity(Path.cwd().resolve())
     path = tmp_path / "coverage.json"
     report = {
@@ -245,12 +253,14 @@ def test_coverage_reads_its_evidence_once(tmp_path, monkeypatch):
     monkeypatch.setattr(evidence, "read_json", read_once)
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
-    assert cli.main(["coverage", "--report", str(path)]) == 0
+    assert cli.main(["coverage", "--report", str(path), *gated]) == 0
     assert reads == [path]
     assert summary.read_text(encoding="utf-8").endswith("| 1 | ` a.py ` |\n")
 
 
-def test_coverage_keeps_its_score_when_the_summary_cannot_be_written(tmp_path, monkeypatch, capsys):
+def test_coverage_keeps_its_score_when_the_summary_cannot_be_written(
+    tmp_path, monkeypatch, capsys, gated
+):
     identity = checkout_identity(Path.cwd().resolve())
     path = tmp_path / "coverage.json"
     write_json(
@@ -265,13 +275,13 @@ def test_coverage_keeps_its_score_when_the_summary_cannot_be_written(tmp_path, m
     )
     # A folder cannot be appended to.
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path))
-    assert cli.main(["coverage", "--report", str(path)]) == 0
+    assert cli.main(["coverage", "--report", str(path), *gated]) == 0
     captured = capsys.readouterr()
     assert captured.out == "Coverage: 95.00% (95/100), required 90% — PASS\n"
     assert captured.err.startswith("Coverage summary not written: ")
     # A failing score still fails.
     write_json(path, read_json(path) | {"covered": 80, "uncovered": {"a.py": 20}})
-    assert cli.main(["coverage", "--report", str(path)]) == 1
+    assert cli.main(["coverage", "--report", str(path), *gated]) == 1
     captured = capsys.readouterr()
     assert captured.out == "Coverage: 80.00% (80/100), required 90% — FAIL\n"
     assert captured.err.startswith("Coverage summary not written: ")
@@ -735,9 +745,69 @@ def test_mutation_arguments_select_explicit_scope_and_preserve_defaults():
     assert cli.arguments(full).scope == "full"
 
 
+R, P, T = Path("r.json"), Path("p.json"), Path("t")
+SCORED = {"report": R, "scope": "full", "base": None, "trusted": T}
+LAYOUT = ["--min-mutants", "1", "--shards-per-job", "2", "--max-jobs", "3"]
+PARSED = [
+    *([name, [], {}] for name in (*cli.PYTHON_CHECKS, "secret-scan", "dependency-audit")),
+    ["runner-target", [], {}],
+    ["unit", ["--report", "r.json"], {"report": R}],
+    ["coverage", ["--report", "r.json", "--trusted", "t"], {"report": R, "trusted": T}],
+    ["mutation", ["--report", "r.json", "--trusted", "t"], SCORED | {"shards": 1, "parallel": 1}],
+    [
+        "mutation",
+        ["--report", "r.json", "--trusted", "t", "--shards", "4", "--parallel", "2"],
+        SCORED | {"shards": 4, "parallel": 2},
+    ],
+    ["mutation-score", ["--report", "r.json", "--trusted", "t"], SCORED],
+    [
+        "mutation-merge",
+        ["--plan", "p.json", "--fragments", "f", "--report", "r.json", "--trusted", "t"],
+        SCORED | {"plan": P, "fragments": Path("f")},
+    ],
+    [
+        "mutation-plan",
+        ["--plan", "p.json", *LAYOUT, "--trusted", "t"],
+        {"plan": P, "scope": "auto", "base": None, "trusted": T}
+        | {"min_mutants": 1, "shards_per_job": 2, "max_jobs": 3},
+    ],
+    [
+        "mutation-job",
+        ["--plan", "p.json", "--job", "0", "--shards-per-job", "2", "--report", "r.json"],
+        {"plan": P, "job": 0, "shards_per_job": 2, "report": R},
+    ],
+    ["config", [], {"env_file": None, "example": False, "deployed": False}],
+    [
+        "config",
+        ["--env-file", "r.json", "--example"],
+        {"env_file": R, "example": True, "deployed": False},
+    ],
+    ["config", ["--deployed"], {"env_file": None, "example": False, "deployed": True}],
+]
+
+
+@pytest.mark.parametrize(("name", "options", "expected"), PARSED)
+def test_each_command_parses_its_options(name, options, expected):
+    assert vars(cli.arguments([name, *options])) == {"check": name, **expected}
+
+
+@pytest.mark.parametrize(
+    ("name", "options"),
+    [(name, options) for name, options, _ in PARSED if options and name != "config"],
+)
+def test_each_required_option_is_required(name, options, capsys):
+    for at in range(0, len(options), 2):
+        if options[at] in ("--shards", "--parallel"):
+            continue
+        with pytest.raises(SystemExit):
+            cli.arguments([name, *options[:at], *options[at + 2 :]])
+        assert f"required: {options[at]}" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "command",
     [
+        ["coverage", "--report", "r.json"],
         ["mutation", "--report", "r.json"],
         ["mutation-score", "--report", "r.json"],
         ["mutation-merge", "--plan", "p.json", "--fragments", "f", "--report", "r.json"],
@@ -745,7 +815,7 @@ def test_mutation_arguments_select_explicit_scope_and_preserve_defaults():
         + ["--shards-per-job", "1", "--max-jobs", "1"],
     ],
 )
-def test_the_mutation_commands_require_a_trusted_checkout(command, capsys):
+def test_the_scoring_commands_require_a_trusted_checkout(command, capsys):
     with pytest.raises(SystemExit) as error:
         cli.arguments(command)
     assert error.value.code == 2
@@ -772,7 +842,7 @@ def test_snapshot_git_failure_is_reported(monkeypatch, capsys):
     assert "secret-scan: ERROR" in capsys.readouterr().err
 
 
-def test_coverage_allows_retry_of_only_the_threshold_check(tmp_path, monkeypatch):
+def test_coverage_allows_retry_of_only_the_threshold_check(tmp_path, monkeypatch, gated):
     root = tmp_path
     monkeypatch.chdir(root)
     monkeypatch.setenv("GITHUB_RUN_ID", "run")
@@ -785,11 +855,11 @@ def test_coverage_allows_retry_of_only_the_threshold_check(tmp_path, monkeypatch
         {"schema": "engsys-coverage/1", "identity": asdict(identity), "covered": 9, "total": 10},
     )
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
-    assert cli.main(["coverage", "--report", str(path)]) == 2
+    assert cli.main(["coverage", "--report", str(path), *gated]) == 2
     monkeypatch.setenv("ENGSYS_COVERAGE_ATTEMPT", "1")
-    assert cli.main(["coverage", "--report", str(path)]) == 0
+    assert cli.main(["coverage", "--report", str(path), *gated]) == 0
     monkeypatch.setenv("GITHUB_SHA", "different")
-    assert cli.main(["coverage", "--report", str(path)]) == 2
+    assert cli.main(["coverage", "--report", str(path), *gated]) == 2
 
 
 def test_scoring_rejects_mutation_report_after_local_edit(tmp_path, mutation_checkout):
