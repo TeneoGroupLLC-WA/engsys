@@ -13,13 +13,12 @@ import sys
 import tokenize
 import tomllib
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
 
 from .evidence import (
     MUTATION_STATES,
@@ -532,14 +531,21 @@ def event_scope(root: Path, environ: dict[str, str]) -> tuple[str, str | None]:
     raise EvidenceError(f"No mutation scope is defined for the {event or 'unknown'} event.")
 
 
-def strip_exemptions(source: str) -> str:
-    """Blank every exemption comment, as the engine reads them, keeping each line's length."""
+def strip_exemptions(source: str, keep: Collection[int] = ()) -> str:
+    """Blank every exemption comment, as the engine reads them, keeping each line's length.
+
+    The comments on the lines in `keep` stay.
+    """
     # Split the lines as the tokenizer reads them: str.splitlines also splits on a form feed
     # and on Unicode line separators, which would misalign the token rows.
     lines = io.StringIO(source).readlines()
     tokens = tokenize.generate_tokens(io.StringIO(source).readline)
     for token in tokens:
-        if token.type == tokenize.COMMENT and exemption_reason(token.string) is not None:
+        if (
+            token.type == tokenize.COMMENT
+            and token.start[0] not in keep
+            and exemption_reason(token.string) is not None
+        ):
             row, start = token.start
             line = lines[row - 1]
             lines[row - 1] = (
@@ -592,13 +598,13 @@ def exemptions(root: Path, scope: str, base: str, revision: str, trusted: Path) 
     """
     from mutmut.utils.format_utils import make_mutant_key
 
-    found = []
+    found: list[str] = []
     # A function whose exemption comments changed is in the scope, so the scope needs no filter.
     folders = scored_folders(root, revision, trusted)
     for path in sorted(changed_sources(root, base, revision, scope, folders)):
         name = path.as_posix()
         source = git(root, "show", f"{revision}:{name}").decode("utf-8")
-        removed, kept, plain = exempted(name, source)
+        removed = exempted(name, source)
         # A function whose exemption comments did not change keeps the exemptions that it
         # had. One whose comments changed in any way counts all of them. A base that the
         # engine cannot read counts as having none.
@@ -612,45 +618,74 @@ def exemptions(root: Path, scope: str, base: str, revision: str, trusted: Path) 
             marks = {}
         try:
             earlier = exemption_marks(old) if old else {}
-            before = exempted(name, old.decode("utf-8"))[0] if old else Counter()
+            before = exempted(name, old.decode("utf-8")) if old else Counter()
         except Exception:  # noqa: BLE001 - any failure on the base counts it as none
             earlier, before = {}, Counter()
         for owner, function in marks:
             key = make_mutant_key(function, owner or None)
             if marks[(owner, function)] == earlier.get((owner, function)):
                 removed[key] = max(removed[key] - before[key], 0)
-        comments = reasons(source)
-        for key in sorted(removed):
-            if removed[key] > 0:
-                lines = [
-                    plain.source_span_by_mutant_name[mutant].start_line
-                    for mutant in plain.mutant_names
-                    if mutant.rpartition("__mutmut_")[0] == key
-                ]
-                why = [text for line, text in comments if min(lines) <= line <= max(lines)]
-                found.append(
-                    f"{name} {key}: {removed[key]} mutants; reason: "
-                    f"{'; '.join(why) or 'no reason given'}"
-                )
+        gained = sorted(key for key in removed if removed[key] > 0)
+        why = reasons(name, source) if gained else {}
+        found.extend(
+            f"{name} {key}: {removed[key]} mutants; reason: "
+            f"{'; '.join(why.get(key, ())) or 'no reason given'}"
+            for key in gained
+        )
     return found
 
 
-def exempted(name: str, source: str) -> tuple[Counter[str], Counter[str], Any]:
-    """Return each function's exempted mutants, its mutants, and the engine's plain result."""
+def exempted(name: str, source: str) -> Counter[str]:
+    """Return the number of exempted mutants of each function."""
     from mutmut.mutation.file_mutation import mutate_file_contents
 
-    plain = mutate_file_contents(name, strip_exemptions(source))
-    kept = Counter(
-        m.rpartition("__mutmut_")[0] for m in mutate_file_contents(name, source).mutant_names
+    kept, every = (
+        Counter(
+            mutant.rpartition("__mutmut_")[0]
+            for mutant in mutate_file_contents(name, text).mutant_names
+        )
+        for text in (source, strip_exemptions(source))
     )
-    every = Counter(m.rpartition("__mutmut_")[0] for m in plain.mutant_names)
-    return every - kept, kept, plain
+    return every - kept
 
 
-def reasons(source: str) -> list[tuple[int, str]]:
-    """Return the line and reason of each exemption comment."""
-    return [
-        (token.start[0], reason)
-        for token in tokenize.generate_tokens(io.StringIO(source).readline)
-        if token.type == tokenize.COMMENT and (reason := exemption_reason(token.string)) is not None
-    ]
+def exemption_groups(source: str) -> list[tuple[tuple[int, ...], str]]:
+    """Return the comment lines and the reason of each exemption.
+
+    A range's `start` and `end` comments are one exemption. Its reason is the one that
+    `start` gives, or else the one that `end` gives.
+    """
+    from libcst import Comment
+    from mutmut.mutation.pragma_handling import _parse_pragma_token
+
+    groups: list[tuple[tuple[int, ...], str]] = []
+    opened: tuple[int, str] | None = None
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type != tokenize.COMMENT or (reason := exemption_reason(token.string)) is None:
+            continue
+        row = token.start[0]
+        # The engine pairs only comments on their own lines. One after code is its own.
+        alone = not token.line[: token.start[1]].strip()
+        kind = _parse_pragma_token(Comment(token.string)) if alone else None
+        if kind == "start":
+            opened = (row, reason)
+        elif kind == "end" and opened:
+            first, given = opened
+            groups.append(((first, row), reason if given == "no reason given" else given))
+            opened = None
+        else:
+            groups.append(((row,), reason))
+    return groups
+
+
+def reasons(name: str, source: str) -> dict[str, list[str]]:
+    """Return, for each function, the reasons of the exemptions that exempt its mutants.
+
+    The engine reads each exemption with all the others removed, so it alone says which
+    functions the comment reaches, wherever the comment is.
+    """
+    found: dict[str, list[str]] = {}
+    for rows, reason in exemption_groups(source):
+        for key in exempted(name, strip_exemptions(source, rows)):
+            found.setdefault(key, []).append(reason)
+    return found
