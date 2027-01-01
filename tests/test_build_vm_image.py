@@ -89,6 +89,18 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     assert "docker" not in builder.guest_unit()
     assert "ssh.service" in builder.MASKED and "systemd-resolved.service" in builder.MASKED
     assert args.index("--update") < args.index("--install")
+    assert ("--memsize", "4096") in pairs
+    extract = next(i for i, a in enumerate(args) if a.startswith("tar -xzf /tmp/actions"))
+    npm = args.index(builder.remove_bundled_npm("/opt/actions-runner/externals/node24"))
+    # The scan sees the finished image: after npm is gone and the last change to the system.
+    scan = (
+        "tar -xzf /var/tmp/engsys-scan/trivy.tar.gz -C /var/tmp/engsys-scan trivy "
+        "&& python3 -I /var/tmp/engsys-scan/vm_image_scan.py /var/tmp/engsys-scan "
+        "&& rm -rf /var/tmp/engsys-scan"
+    )
+    assert extract < npm < args.index("apt-get clean") < args.index(scan) == len(args) - 3
+    for name in ("trivy.tar.gz", "vm_image_scan.py"):
+        assert ("--upload", f"{tmp_path / name}:/var/tmp/engsys-scan/{name}") in pairs
     # Crash dumps are off: the packages go, the crash kernel goes, and no core file is written.
     assert builder.CRASH_PACKAGES == ("kdump-tools", "linux-crashdump")
     assert ("--run-command", builder.remove_packages(builder.CRASH_PACKAGES)) in pairs
@@ -123,7 +135,6 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     # The report comes last, so it shows the finished image.
     assert args[-2:] == ["--run-command", builder.report()]
     upload = args.index(f"{tmp_path / 'actions-runner.tar.gz'}:/tmp/actions-runner.tar.gz")
-    extract = next(i for i, a in enumerate(args) if a.startswith("tar -xzf"))
     assert upload < extract
 
 
@@ -156,6 +167,9 @@ def host(monkeypatch, tmp_path):
         if args[0] == str(tools / "virt-customize"):
             stage = Path(args[4]).parent
             assert (stage / "vm_guest.py").read_bytes() == (SOURCE / "vm_guest.py").read_bytes()
+            assert (stage / "vm_image_scan.py").read_bytes() == (
+                SOURCE / "vm_image_scan.py"
+            ).read_bytes()
             assert (stage / builder.GUEST_UNIT).read_text(encoding="utf-8") == builder.guest_unit()
         if args[:2] == ("test", "!") and Path(args[-1]).exists():
             raise builder.subprocess.CalledProcessError(1, args)
@@ -190,11 +204,13 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
     assert [item[1:] for item in downloads] == [
         ("cloud.img", "b" * 64),
         ("actions-runner.tar.gz", builder.RUNNER_SHA256),
+        ("trivy.tar.gz", builder.TRIVY_SHA256),
     ]
     assert [item[0] for item in downloads] == [
         VALUES["ENGSYS_VM_BUILD_CLOUD_IMAGE_URL"],
         "https://github.com/actions/runner/releases/download/"
         f"v{builder.RUNNER_VERSION}/actions-runner-linux-x64-{builder.RUNNER_VERSION}.tar.gz",
+        "https://get.trivy.dev/trivy?type=tar.gz&version=0.77.0&os=linux&arch=amd64",
     ]
     qemu = str(tools / "qemu-img")
     assert calls[0] == (("test", "!", "-e", str(target)), True)
@@ -369,6 +385,24 @@ def test_remove_packages_stops_on_a_failed_query_or_a_refused_purge(tmp_path):
     # dpkg refuses to remove a package that another one needs.
     env = fake_tools(tmp_path / "refuse", {"dpkg-query": QUERY, "dpkg": "exit 1\n"})
     assert shell(builder.remove_packages(builder.CRASH_PACKAGES), env).returncode == 1
+
+
+def test_remove_bundled_npm_keeps_node_and_stops_without_it(tmp_path):
+    node = tmp_path / "node24"
+    gone = ("lib/node_modules/npm", "lib/node_modules/corepack")
+    for folder in (*gone, "lib/node_modules/kept", "bin"):
+        (node / folder).mkdir(parents=True)
+    (node / "lib/node_modules/npm/cli.js").write_text("")
+    (node / "bin/node").write_text("")
+    (node / "bin/node").chmod(0o755)
+    for name in ("npm", "npx", "corepack"):
+        (node / "bin" / name).symlink_to("../lib/node_modules/npm/cli.js")
+    command = builder.remove_bundled_npm(str(node))
+    assert shell(command, {"PATH": "/usr/bin:/bin"}).returncode == 0
+    assert [p.name for p in (node / "bin").iterdir()] == ["node"]
+    assert [p.name for p in (node / "lib/node_modules").iterdir()] == ["kept"]
+    (node / "bin/node").unlink()
+    assert shell(command, {"PATH": "/usr/bin:/bin"}).returncode != 0
 
 
 def crash_kernel_command(root: Path) -> str:

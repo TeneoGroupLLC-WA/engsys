@@ -30,6 +30,12 @@ from .install_runner import RUNNER_SHA256, RUNNER_VERSION
 
 VIRT_CUSTOMIZE = "/usr/bin/virt-customize"
 VIRT_CAT = "/usr/bin/virt-cat"
+# The scanner that checks the finished image, and where it runs in the guest.
+TRIVY_VERSION = "0.77.0"
+TRIVY_SHA256 = "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+SCAN_DIR = "/var/tmp/engsys-scan"
+# The appliance's default memory is too small for the scanner.
+BUILD_MEMORY_MIB = 4096
 BASE_GIB = vm_controller.MIN_DISK_GIB
 GUEST_UNIT = "engsys-vm-guest.service"
 GUEST_PROGRAM = "/usr/local/lib/engsys/vm_guest.py"
@@ -174,6 +180,8 @@ def customize(stage: Path, packages: tuple[str, ...]) -> list[str]:
         "qcow2",
         "--add",
         str(stage / "work.qcow2"),
+        "--memsize",
+        str(BUILD_MEMORY_MIB),
         "--run-command",
         "growpart /dev/sda 1 && resize2fs /dev/sda1",
         "--update",
@@ -193,6 +201,8 @@ def customize(stage: Path, packages: tuple[str, ...]) -> list[str]:
         "--run-command",
         f"tar -xzf /tmp/actions-runner.tar.gz -C {runner} && rm /tmp/actions-runner.tar.gz "
         f"&& {runner}/bin/installdependencies.sh && chown -R runner:runner {runner}",
+        "--run-command",
+        remove_bundled_npm(f"{runner}/externals/node24"),
         "--mkdir",
         str(Path(GUEST_PROGRAM).parent),
         "--upload",
@@ -225,10 +235,31 @@ def customize(stage: Path, packages: tuple[str, ...]) -> list[str]:
         "apt-get clean",
         "--truncate",
         "/etc/machine-id",
+        # Scan the finished image. A failure stops the build, so no image is placed.
+        "--mkdir",
+        SCAN_DIR,
+        "--upload",
+        f"{stage / 'trivy.tar.gz'}:{SCAN_DIR}/trivy.tar.gz",
+        "--upload",
+        f"{stage / 'vm_image_scan.py'}:{SCAN_DIR}/vm_image_scan.py",
+        "--run-command",
+        f"tar -xzf {SCAN_DIR}/trivy.tar.gz -C {SCAN_DIR} trivy "
+        f"&& python3 -I {SCAN_DIR}/vm_image_scan.py {SCAN_DIR} && rm -rf {SCAN_DIR}",
         # Last, so it shows what the finished image starts at boot.
         "--run-command",
         report(),
     ]
+
+
+def remove_bundled_npm(node: str) -> str:
+    """A guest command that removes the npm in the runner's Node.js and keeps `node`.
+
+    The runner doesn't use it, and it has known problems that we can't patch.
+    """
+    return (
+        f"rm -rf {node}/lib/node_modules/npm {node}/lib/node_modules/corepack "
+        f"{node}/bin/npm {node}/bin/npx {node}/bin/corepack && test -x {node}/bin/node"
+    )
 
 
 def remove_packages(names: tuple[str, ...]) -> str:
@@ -317,6 +348,12 @@ def build(values: dict[str, str], *, apply: bool, source: Path, now: datetime) -
             stage / "actions-runner.tar.gz",
             RUNNER_SHA256,
         )
+        download(
+            f"https://get.trivy.dev/trivy?type=tar.gz&version={TRIVY_VERSION}&os=linux&arch=amd64",
+            stage / "trivy.tar.gz",
+            TRIVY_SHA256,
+        )
+        shutil.copyfile(source / "vm_image_scan.py", stage / "vm_image_scan.py")
         shutil.copyfile(source / "vm_guest.py", stage / "vm_guest.py")
         (stage / GUEST_UNIT).write_text(guest_unit(), encoding="utf-8")
         work = stage / "work.qcow2"
