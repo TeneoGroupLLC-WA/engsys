@@ -12,6 +12,7 @@ import pytest
 from install import install_vm as installer
 from install import vm_launcher, vm_network
 
+pytestmark = pytest.mark.usefixtures("bounded_time")
 SOURCE = Path(installer.__file__).resolve().parent
 VALUES = {
     "ENGSYS_VM_ENABLED": "true",

@@ -1903,6 +1903,7 @@ def test_runtime_output_preserves_argument_boundaries(monkeypatch):
     assert calls == [(("command", "arg with spaces"), {"text": True})]
 
 
+@pytest.mark.usefixtures("bounded_time")
 def test_both_installers_accept_the_documented_include_order(monkeypatch):
     both = f"flush ruleset\n{vm_network.HOST_INCLUDE}\n{runner.firewall.HOST_INCLUDE}\n"
     swapped = f"flush ruleset\n{runner.firewall.HOST_INCLUDE}\n{vm_network.HOST_INCLUDE}\n"
