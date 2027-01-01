@@ -654,6 +654,27 @@ def test_install_reloads_a_running_controller_when_nothing_needs_a_restart(host,
     assert "Settings reloaded. Running VMs keep going." in capsys.readouterr().out
 
 
+def test_install_reloads_for_a_new_image_in_the_same_folder(host):
+    host.active = True
+    host.previous = installer.vm_settings(host.values) | {
+        "ENGSYS_VM_IMAGE": str(host.image.with_name("previous.qcow2")),
+        "ENGSYS_VM_IMAGE_SHA256": "b" * 64,
+    }
+    installer.install(host.values, apply=True, source=SOURCE)
+    assert host.commands[-1] == ("systemctl", "reload", "engsys-vm.service")
+    assert ("systemctl", "stop", "engsys-vm.service") not in host.commands
+
+
+def test_install_requires_restart_for_a_new_image_folder(host):
+    host.active = True
+    host.previous = installer.vm_settings(host.values) | {
+        "ENGSYS_VM_IMAGE": "/srv/engsys/other/base.qcow2",
+    }
+    with pytest.raises(installer.InstallError, match="Changing the VM image's folder needs"):
+        installer.install(host.values, apply=True, source=SOURCE)
+    assert host.published == {}
+
+
 def test_install_refuses_restart_only_changes_while_vms_may_run(host):
     host.active = True
     host.previous = installer.vm_settings(host.values) | {
@@ -1210,6 +1231,14 @@ def test_pending_reloads_for_other_settings_the_udev_rule_or_log_limits(installe
     assert installer.pending(VALUES, SOURCE) == "reload"
     installed["files"][installer.UDEV] = installer.udev_rule("engsys-vm")
     assert installer.pending(VALUES | {"ENGSYS_LOG_RETENTION_DAYS": "3"}, SOURCE) == "reload"
+
+
+def test_pending_reloads_a_new_image_and_restarts_for_a_new_image_folder(installed):
+    folder = Path(VALUES["ENGSYS_VM_IMAGE"]).parent
+    same = {"ENGSYS_VM_IMAGE": str(folder / "next.qcow2"), "ENGSYS_VM_IMAGE_SHA256": "b" * 64}
+    assert installer.pending(VALUES | same, SOURCE) == "reload"
+    moved = {"ENGSYS_VM_IMAGE": str(folder.parent / "other" / "next.qcow2")}
+    assert installer.pending(VALUES | moved, SOURCE) == "restart"
 
 
 def test_installed_text_and_digest_read_quietly_as_root(monkeypatch):
