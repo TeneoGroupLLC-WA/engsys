@@ -1967,7 +1967,7 @@ def test_main_sets_an_invalid_state_file_aside_and_runs_the_pass(
     host_files.state.write_bytes(damaged)
     assert monitor.main(argv(host_files), clock=lambda: NOW, make=lambda s: None) == 1
     assert seen == [monitor.State()]
-    aside = host_files.state.with_name("state.json.invalid")
+    [aside] = host_files.state.parent.glob("state.json.invalid-*")
     assert aside.read_bytes() == damaged
     assert monitor.load_state(host_files.state) == monitor.State()
     assert "engsys_monitor_errors 1\n" in host_files.output.read_text()
@@ -1977,6 +1977,15 @@ def test_main_sets_an_invalid_state_file_aside_and_runs_the_pass(
     ) in capsys.readouterr().err
     # The next pass has a valid state again.
     assert monitor.main(argv(host_files), clock=lambda: NOW, make=lambda s: None) == 0
+
+
+def test_recover_state_keeps_every_invalid_file(tmp_path):
+    path = tmp_path / "state.json"
+    for damaged in ("{first", "{second"):
+        path.write_text(damaged)
+        assert monitor.recover_state(path) == (monitor.State(), 1)
+    kept = sorted(file.read_text() for file in tmp_path.glob("state.json.invalid-*"))
+    assert kept == ["{first", "{second"]
 
 
 def test_main_counts_an_invalid_state_file_with_the_pass_errors(host_files, monkeypatch):

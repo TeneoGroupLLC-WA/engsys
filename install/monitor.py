@@ -26,6 +26,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -601,7 +602,9 @@ def recover_state(path: Path) -> tuple[State, int]:
     try:
         return load_state(path), 0
     except SettingsError as error:
-        aside = path.with_name(f"{path.name}.invalid")
+        # A name of its own, so that a file kept earlier is never overwritten.
+        handle, aside = tempfile.mkstemp(prefix=f"{path.name}.invalid-", dir=path.parent)
+        os.close(handle)
         os.replace(path, aside)
         warn(f"{error} Starting with no record. The file is kept as {aside}.")
         return State(), 1
