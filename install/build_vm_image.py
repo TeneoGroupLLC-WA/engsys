@@ -33,7 +33,7 @@ VIRT_CAT = "/usr/bin/virt-cat"
 # The scanner that checks the finished image, and where it runs in the guest.
 TRIVY_VERSION = "0.77.0"
 TRIVY_SHA256 = "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
-SCAN_DIR = "/var/tmp/engsys-scan"
+SCAN_DIR = "/opt/engsys-scan"
 # The appliance's default memory is too small for the scanner.
 BUILD_MEMORY_MIB = 4096
 BASE_GIB = vm_controller.MIN_DISK_GIB

@@ -94,13 +94,13 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     npm = args.index(builder.remove_bundled_npm("/opt/actions-runner/externals/node24"))
     # The scan sees the finished image: after npm is gone and the last change to the system.
     scan = (
-        "tar -xzf /var/tmp/engsys-scan/trivy.tar.gz -C /var/tmp/engsys-scan trivy "
-        "&& python3 -I /var/tmp/engsys-scan/vm_image_scan.py /var/tmp/engsys-scan "
-        "&& rm -rf /var/tmp/engsys-scan"
+        "tar -xzf /opt/engsys-scan/trivy.tar.gz -C /opt/engsys-scan trivy "
+        "&& python3 -I /opt/engsys-scan/vm_image_scan.py /opt/engsys-scan "
+        "&& rm -rf /opt/engsys-scan"
     )
     assert extract < npm < args.index("apt-get clean") < args.index(scan) == len(args) - 3
     for name in ("trivy.tar.gz", "vm_image_scan.py"):
-        assert ("--upload", f"{tmp_path / name}:/var/tmp/engsys-scan/{name}") in pairs
+        assert ("--upload", f"{tmp_path / name}:/opt/engsys-scan/{name}") in pairs
     # Crash dumps are off: the packages go, the crash kernel goes, and no core file is written.
     assert builder.CRASH_PACKAGES == ("kdump-tools", "linux-crashdump")
     assert ("--run-command", builder.remove_packages(builder.CRASH_PACKAGES)) in pairs
