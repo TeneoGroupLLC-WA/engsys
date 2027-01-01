@@ -75,13 +75,20 @@ Before the first `--apply`, use `sudoedit /etc/nftables.conf` to add this final 
 include "/etc/engsys/runners/*/egress.nft"
 ```
 
-On a host that runs [single-use VM runners](vm-runners.md), also add this top-level line after any `flush ruleset`, so that a firewall reload restores the VM tables. The installer checks `/etc/nftables.conf` itself, not the files it includes, so keep any `flush ruleset` out of included files:
+On a host that runs [single-use VM runners](vm-runners.md), also add this top-level line after any `flush ruleset` and before the runner include, so that a firewall reload restores the VM tables. The installer checks `/etc/nftables.conf` itself, not the files it includes, so keep any `flush ruleset` out of included files:
 
 ```nftables
 include "/etc/engsys/vm/*.nft"
 ```
 
-Keep this include after all host rules and any `flush ruleset`. The Ubuntu service already uses one atomic transaction for start and reload. The installer checks the effective load commands and adds a drop-in for the stop transaction so it also preserves the runner tables. The installer checks syntax and reloads systemd's unit definitions. It leaves the host firewall service's enabled and active states under operator control. Do not start an inactive host firewall service just to test parsing. The host ruleset may be shared with other services. [Ubuntu nftables service](https://documentation.ubuntu.com/security/security-features/network/firewall/nftables/)
+Keep this include after all host rules and any `flush ruleset`. The runner include stays the last line, and the runner installer refuses a file where it is not. With both, the end of the file is:
+
+```nftables
+include "/etc/engsys/vm/*.nft"
+include "/etc/engsys/runners/*/egress.nft"
+```
+
+The Ubuntu service already uses one atomic transaction for start and reload. The installer checks the effective load commands and adds a drop-in for the stop transaction so it also preserves the runner tables. The installer checks syntax and reloads systemd's unit definitions. It leaves the host firewall service's enabled and active states under operator control. Do not start an inactive host firewall service just to test parsing. The host ruleset may be shared with other services. [Ubuntu nftables service](https://documentation.ubuntu.com/security/security-features/network/firewall/nftables/)
 
 If the watch stops the runner, inspect its systemd watch journal, then restore the expected mount, identity or firewall configuration before starting the listener. Starting the listener reloads its policy. Drain all runners before any manual full-ruleset operation outside the configured host service.
 
