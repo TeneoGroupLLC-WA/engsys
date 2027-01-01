@@ -220,8 +220,10 @@ def test_install_metrics_preserves_an_existing_runner_with_the_helper_name(tmp_p
     monkeypatch.setattr(install_metrics, "check_root", lambda *args, **kwargs: None)
     monkeypatch.setattr(install_metrics, "read_plan", lambda path: runner.plan(spec))
     monkeypatch.setattr(install_metrics, "directory", lambda *args: pytest.fail("changed runner"))
-    with pytest.raises(InstallError, match="reserved by a runner"):
-        install_metrics.install(spec, tmp_path.resolve(), apply=True)
+    # The preview refuses too: an upgrade runs it before it stops the listener.
+    for apply in (False, True):
+        with pytest.raises(InstallError, match="reserved by a runner"):
+            install_metrics.install(spec, tmp_path.resolve(), apply=apply)
 
 
 def test_install_rejects_noncanonical_exporter(tmp_path):
