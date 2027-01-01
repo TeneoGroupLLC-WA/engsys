@@ -88,7 +88,7 @@ The [fallback monitor](ci-cd.md#the-monitor) runs on the monitoring host. `insta
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `ENGSYS_MONITOR_APP_ID`, `ENGSYS_MONITOR_APP_KEY_FILE` | none | The monitor App's ID and the path of its private key, under `/etc`, root's, mode `0600`, in folders only root can change. Each pass checks the key and never logs its path. |
-| `ENGSYS_MONITOR_REPOSITORIES` | none | `all` for every repository the App is installed on, or `owner/name` entries that narrow them. Public, private, and internal repositories are all covered. Each pass reads every listed repository and changes nothing if one cannot be read. A private or internal repository's fallback uses the account's GitHub-hosted minutes. |
+| `ENGSYS_MONITOR_REPOSITORIES` | none | `all` for every repository the App is installed on, or `owner/name` entries that narrow them. Public, private, and internal repositories are all covered. Each pass reads every listed repository and changes nothing if one cannot be read. The monitor reads each GitHub list to its end. A list of more than 10,000 entries is an error, not a shorter list. A private or internal repository's fallback uses the account's GitHub-hosted minutes. |
 | `ENGSYS_MONITOR_RESTART` | none | The check workflows whose waiting runs the monitor may restart. Never list release, deployment, or promotion workflows. |
 | `ENGSYS_MONITOR_SCHEDULED` | none | Workflows whose last successful `schedule` run must be newer than `ENGSYS_MONITOR_SCHEDULE_MAX_AGE_SEC`. |
 | `ENGSYS_MONITOR_VM_METRICS`, `ENGSYS_MONITOR_HOST_METRICS` | none | Each pool's metrics endpoints, comma-separated `http` or `https` URLs. A pool without endpoints is not monitored. |

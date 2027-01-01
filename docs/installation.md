@@ -264,7 +264,7 @@ To upgrade installed admission code and units after updating the checkout, drain
 
 ## Upgrade a registered listener
 
-The [deploy service](deployment.md#deploy-the-engsys-host-services) upgrades each registered listener whose settings it holds. Copy the listener's private `.env` to `/etc/engsys/deploy/runner-NAME.env`, owned by root with mode `0600`, with a NAME unique on the host. To upgrade by hand instead, from an updated checkout:
+The [deploy service](deployment.md#deploy-the-engsys-host-services) upgrades each registered listener whose settings it holds. Copy the listener's private `.env` to `/etc/engsys/deploy/runner-NAME.env`, owned by root with mode `0600`, with a NAME unique on the host. When a release changes host job admission code, every listener on the host needs these settings or must be stopped, or the apply fails. [When an upgrade fails](deployment.md#when-an-upgrade-fails) lists what to do. To upgrade by hand instead, from an updated checkout:
 
 ```bash
 PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --upgrade
