@@ -327,7 +327,7 @@ Before a repository adds a gate, it answers these questions in its CI document:
 
 Then the repository adds the gate in this order:
 
-1. Run the check on the last 20 merged pull requests, and report how many it would have blocked and how long it took.
+1. Run the check on the last 20 merged pull requests, and report how many it would have blocked and how long it took. A repository with fewer than 20 runs it on all that it has, and reports how many that was.
 2. Prove that it works, with one bad change that it blocks and one good change that it passes.
 3. Add it to the list on `main` that the final gate reads. From then on, a missing result is a failure. This is a protected change, so a person approves it.
 

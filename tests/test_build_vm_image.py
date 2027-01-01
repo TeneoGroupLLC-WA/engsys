@@ -89,6 +89,18 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     assert "docker" not in builder.guest_unit()
     assert "ssh.service" in builder.MASKED and "systemd-resolved.service" in builder.MASKED
     assert args.index("--update") < args.index("--install")
+    assert ("--memsize", "4096") in pairs
+    extract = next(i for i, a in enumerate(args) if a.startswith("tar -xzf /tmp/actions"))
+    npm = args.index(builder.remove_bundled_npm("/opt/actions-runner/externals/node24"))
+    # The scan sees the finished image: after npm is gone and the last change to the system.
+    scan = (
+        "tar -xzf /opt/engsys-scan/trivy.tar.gz -C /opt/engsys-scan trivy "
+        "&& python3 -I /opt/engsys-scan/vm_image_scan.py /opt/engsys-scan "
+        "&& rm -rf /opt/engsys-scan"
+    )
+    assert extract < npm < args.index("apt-get clean") < args.index(scan) == len(args) - 3
+    for name in ("trivy.tar.gz", "vm_image_scan.py"):
+        assert ("--upload", f"{tmp_path / name}:/opt/engsys-scan/{name}") in pairs
     # Crash dumps are off: the packages go, the crash kernel goes, and no core file is written.
     assert builder.CRASH_PACKAGES == ("kdump-tools", "linux-crashdump")
     assert ("--run-command", builder.remove_packages(builder.CRASH_PACKAGES)) in pairs
@@ -123,7 +135,6 @@ def test_customize_installs_the_runner_and_locks_down_the_guest(tmp_path):
     # The report comes last, so it shows the finished image.
     assert args[-2:] == ["--run-command", builder.report()]
     upload = args.index(f"{tmp_path / 'actions-runner.tar.gz'}:/tmp/actions-runner.tar.gz")
-    extract = next(i for i, a in enumerate(args) if a.startswith("tar -xzf"))
     assert upload < extract
 
 
@@ -153,12 +164,23 @@ def host(monkeypatch, tmp_path):
 
     def command(*args, sudo=False, capture=False):
         calls.append((args, sudo))
+        if args[0] == str(tools / "virt-customize"):
+            stage = Path(args[4]).parent
+            assert (stage / "vm_guest.py").read_bytes() == (SOURCE / "vm_guest.py").read_bytes()
+            assert (stage / "vm_image_scan.py").read_bytes() == (
+                SOURCE / "vm_image_scan.py"
+            ).read_bytes()
+            assert (stage / builder.GUEST_UNIT).read_text(encoding="utf-8") == builder.guest_unit()
         if args[:2] == ("test", "!") and Path(args[-1]).exists():
             raise builder.subprocess.CalledProcessError(1, args)
         if args[:2] == (str(tools / "qemu-img"), "convert"):
             Path(args[-1]).write_bytes(b"image")
         if args[0] == str(tools / "virt-cat"):
             return REPORT_TEXT
+        if args[0] == "install":
+            Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
+        if args[0] in ("ln", "rm"):
+            builder.subprocess.run(args, check=True)
         return ""
 
     monkeypatch.setattr(builder, "download", download)
@@ -182,8 +204,14 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
     assert [item[1:] for item in downloads] == [
         ("cloud.img", "b" * 64),
         ("actions-runner.tar.gz", builder.RUNNER_SHA256),
+        ("trivy.tar.gz", builder.TRIVY_SHA256),
     ]
-    assert downloads[1][0].endswith(f"actions-runner-linux-x64-{builder.RUNNER_VERSION}.tar.gz")
+    assert [item[0] for item in downloads] == [
+        VALUES["ENGSYS_VM_BUILD_CLOUD_IMAGE_URL"],
+        "https://github.com/actions/runner/releases/download/"
+        f"v{builder.RUNNER_VERSION}/actions-runner-linux-x64-{builder.RUNNER_VERSION}.tar.gz",
+        "https://get.trivy.dev/trivy?type=tar.gz&version=0.77.0&os=linux&arch=amd64",
+    ]
     qemu = str(tools / "qemu-img")
     assert calls[0] == (("test", "!", "-e", str(target)), True)
     del calls[0]
@@ -193,16 +221,29 @@ def test_build_downloads_customizes_and_places_the_image(host, capsys):
         (builder.VIRT_CUSTOMIZE, "--format"),
         (str(tools / "virt-cat"), "-a"),
         ("install", "-m"),
+        ("ln", "-T"),
+        ("rm", "-f"),
     ]
-    assert calls[1][0][-1] == "16G"
+    work = calls[2][0][4]
+    cloud = str(Path(work).with_name("cloud.img"))
+    assert calls[0][0] == (qemu, "convert", "-O", "qcow2", cloud, work)
+    assert calls[1][0] == (qemu, "resize", "-q", work, "16G")
     assert calls[2][1] is True and calls[3][1] is True and calls[4][1] is True
     assert calls[3][0][2:] == (calls[2][0][4], builder.REPORT)
     assert calls[4][0][:6] == ("install", "-m", "0640", "-o", "root", "-g")
-    assert calls[4][0][6:][0] == "engsys-vm" and calls[4][0][-1] == str(target)
-    out = capsys.readouterr().out
-    assert REPORT_TEXT in out
-    assert f"ENGSYS_VM_IMAGE={target}" in out
-    assert f"ENGSYS_VM_IMAGE_SHA256={builder.hashlib.sha256(b'image').hexdigest()}" in out
+    part = calls[4][0][-1]
+    assert calls[4][0][6:][0] == "engsys-vm"
+    assert part.startswith(f"{target}.") and part.endswith(".part")
+    assert calls[5] == (("ln", "-T", part, str(target)), True)
+    assert calls[6] == (("rm", "-f", part), True)
+    assert list(image.parent.iterdir()) == [target] and target.read_bytes() == b"image"
+    # The report, then how to use the image: a new image in the same folder needs no restart.
+    assert capsys.readouterr().out.endswith(
+        f"{REPORT_TEXT}"
+        "Built. To use it, set these and run the VM installer with --apply:\n"
+        f"ENGSYS_VM_IMAGE={target}\n"
+        f"ENGSYS_VM_IMAGE_SHA256={builder.hashlib.sha256(b'image').hexdigest()}\n"
+    )
 
 
 def test_build_refuses_missing_tools_or_an_existing_target(host):
@@ -220,6 +261,30 @@ def test_build_refuses_missing_tools_or_an_existing_target(host):
     with pytest.raises(builder.InstallError, match="virt-customize is missing"):
         builder.build(values, apply=True, source=SOURCE, now=NOW)
     assert calls == []
+
+
+def test_build_keeps_the_image_that_another_build_placed_first(host, monkeypatch, capsys):
+    calls, _, image, tools = host
+    values = VALUES | {"ENGSYS_VM_IMAGE": str(image)}
+    target = image.parent / "base-202612220905.qcow2"
+    fake = builder.command
+
+    def command(*args, **kwargs):
+        if args[0] == str(tools / "virt-cat"):
+            # The other build places its image after this one's name check.
+            target.write_bytes(b"other")
+        return fake(*args, **kwargs)
+
+    monkeypatch.setattr(builder, "command", command)
+    with pytest.raises(builder.InstallError) as stopped:
+        builder.build(values, apply=True, source=SOURCE, now=NOW)
+    assert str(stopped.value) == (
+        f"Cannot place the image at {target}. If another build took that name, "
+        "run the build again in a minute."
+    )
+    assert target.read_bytes() == b"other" and list(image.parent.iterdir()) == [target]
+    assert calls[-1][0][:2] == ("rm", "-f")
+    assert "Built." not in capsys.readouterr().out
 
 
 def test_main_reports_failures(tmp_path, monkeypatch, capsys):
@@ -320,6 +385,24 @@ def test_remove_packages_stops_on_a_failed_query_or_a_refused_purge(tmp_path):
     # dpkg refuses to remove a package that another one needs.
     env = fake_tools(tmp_path / "refuse", {"dpkg-query": QUERY, "dpkg": "exit 1\n"})
     assert shell(builder.remove_packages(builder.CRASH_PACKAGES), env).returncode == 1
+
+
+def test_remove_bundled_npm_keeps_node_and_stops_without_it(tmp_path):
+    node = tmp_path / "node24"
+    gone = ("lib/node_modules/npm", "lib/node_modules/corepack")
+    for folder in (*gone, "lib/node_modules/kept", "bin"):
+        (node / folder).mkdir(parents=True)
+    (node / "lib/node_modules/npm/cli.js").write_text("")
+    (node / "bin/node").write_text("")
+    (node / "bin/node").chmod(0o755)
+    for name in ("npm", "npx", "corepack"):
+        (node / "bin" / name).symlink_to("../lib/node_modules/npm/cli.js")
+    command = builder.remove_bundled_npm(str(node))
+    assert shell(command, {"PATH": "/usr/bin:/bin"}).returncode == 0
+    assert [p.name for p in (node / "bin").iterdir()] == ["node"]
+    assert [p.name for p in (node / "lib/node_modules").iterdir()] == ["kept"]
+    (node / "bin/node").unlink()
+    assert shell(command, {"PATH": "/usr/bin:/bin"}).returncode != 0
 
 
 def crash_kernel_command(root: Path) -> str:

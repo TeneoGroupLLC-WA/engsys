@@ -64,7 +64,6 @@ RESTART_KEYS = (
     "ENGSYS_VM_DNS_RESOLVERS",
     "ENGSYS_VM_GROUP",
     "ENGSYS_VM_HOST_ID",
-    "ENGSYS_VM_IMAGE",
     "ENGSYS_VM_MEMORY_OVERHEAD_MIB",
     "ENGSYS_VM_SUBNET",
     "ENGSYS_VM_UID_BASE",
@@ -276,6 +275,10 @@ def installed_text(path: Path) -> str:
         return command("cat", "--", str(path), sudo=True, capture=True, quiet=True)
     except subprocess.CalledProcessError:
         return ""
+    except UnicodeDecodeError:
+        # A damaged file isn't missing: it must match no expected text, and an unfinished
+        # upgrade's record must still count.
+        return "\ufffd"
 
 
 def installed_digest(path: Path) -> str:
@@ -284,6 +287,18 @@ def installed_digest(path: Path) -> str:
     except subprocess.CalledProcessError:
         return ""
     return listing.split(" ", 1)[0]
+
+
+def restart_keys_changed(previous: dict[str, str], chosen: dict[str, str]) -> list[str]:
+    """The changed settings that need a drained restart. Without the running pool's settings,
+    assume that every one of them changed."""
+    changed = [key for key in RESTART_KEYS if not previous or previous.get(key) != chosen.get(key)]
+    # The controller reloads a new image file, but the launcher keeps the slots folder beside
+    # the image that it started with.
+    key = "ENGSYS_VM_IMAGE"
+    if Path(previous.get(key, "")).parent != Path(chosen[key]).parent:
+        changed.append("the VM image's folder")
+    return changed
 
 
 def pending(values: dict[str, str], source: Path) -> str:
@@ -297,7 +312,7 @@ def pending(values: dict[str, str], source: Path) -> str:
     exporter = Path(values.get("ENGSYS_METRICS_TEXTFILE_DIR", ""))
     previous = installed_settings()
     restart = (
-        any(previous.get(key) != chosen.get(key) for key in RESTART_KEYS)
+        bool(restart_keys_changed(previous, chosen))
         or installed_rules() != vm_network.rules(vm_network.parse(chosen))
         or installed_digest(PROGRAM) != hashlib.sha256(zipapp(source)).hexdigest()
         or installed_text(SYSTEMD / NETWORK_UNIT) != network_unit()
@@ -663,8 +678,7 @@ def install(
     missing = check_identities(uid_base, group)
     active = controller_active()
     previous = installed_settings()
-    # Without the running pool's settings, assume every restart-only value changes.
-    changed = [key for key in RESTART_KEYS if not previous or previous.get(key) != chosen.get(key)]
+    changed = restart_keys_changed(previous, chosen)
     # New code can generate different rules for the same settings.
     if installed_rules() != vm_network.rules(vm_network.parse(chosen)):
         changed.append("the VM network rules")

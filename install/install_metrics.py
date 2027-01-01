@@ -28,12 +28,68 @@ from .install_runner import (
 COLLECTORS = Path("/etc/engsys/metrics")
 
 
+def units(spec: HostSettings, exporter: Path) -> dict[Path, str]:
+    """The collector's systemd units for a listener, by installed path."""
+    service = f"{spec.unit}-metrics"
+    runtime = COLLECTORS / spec.registration_key / "metrics.py"
+    registration = CONTROL / spec.registration_key
+    output = exporter / f"{spec.unit}.prom"
+    scope = f"owner={spec.owner}" if spec.github_group else f"repository={spec.repository}"
+    exec_start = (
+        f"/usr/bin/python3 -I {runtime} {spec.unit} {spec.mount} "
+        f"{spec.uuid} {spec.free_bytes} {output} --label pool={spec.label} --label {scope} "
+        f"--registered {registration / 'registered'} --version {RUNNER_VERSION}"
+    )
+    return {
+        SYSTEMD / f"{service}.service": f"""[Unit]
+Description=Publish engsys host metrics
+
+[Service]
+Type=oneshot
+ExecStart={exec_start}
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths={exporter}
+TimeoutStartSec=20s
+LogNamespace={spec.journal_namespace}
+""",
+        SYSTEMD / f"{service}.timer": f"""[Unit]
+Description=Refresh engsys host metrics
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit={service}.service
+
+[Install]
+WantedBy=timers.target
+""",
+    }
+
+
+def files(spec: HostSettings, exporter: Path) -> dict[Path, str]:
+    """Every file the collector installs for a listener, by installed path."""
+    program = COLLECTORS / spec.registration_key / "metrics.py"
+    code = Path(metrics.__file__).resolve().read_text(encoding="utf-8")
+    return units(spec, exporter) | {program: code}
+
+
 def install(spec: HostSettings, exporter: Path, *, apply: bool) -> None:
     if not re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", str(exporter)):
         raise InstallError("Set ENGSYS_METRICS_TEXTFILE_DIR to the node exporter textfile path.")
     if exporter.resolve() != exporter:
         raise InstallError("The textfile directory must use its canonical path.")
     check_root(exporter, must_exist=True)
+    # Refused in the preview too, which an upgrade runs before it stops the listener.
+    other = CONTROL / f"{spec.registration_key}-metrics"
+    if other.exists() or other.is_symlink():
+        raise InstallError(f"The metrics service name is reserved by a runner: {other}.")
     output = exporter / f"{spec.unit}.prom"
     service = f"{spec.unit}-metrics"
     print(f"{service}.timer → {output}")
@@ -52,58 +108,17 @@ def install(spec: HostSettings, exporter: Path, *, apply: bool) -> None:
         raise InstallError(
             "The metrics settings differ from the prepared runner's scope or storage."
         )
-    other = CONTROL / f"{spec.registration_key}-metrics"
-    if other.exists() or other.is_symlink():
-        raise InstallError(f"The metrics service name is reserved by a runner: {other}.")
     data = COLLECTORS / spec.registration_key
     for path in (data.parent.parent, data.parent, data):
         check_root(path)
     directory(data)
-    runtime = data / "metrics.py"
-    put(Path(metrics.__file__).resolve(), runtime)
-    scope = f"owner={spec.owner}" if spec.github_group else f"repository={spec.repository}"
-    exec_start = (
-        f"/usr/bin/python3 -I {runtime} {spec.unit} {spec.mount} "
-        f"{spec.uuid} {spec.free_bytes} {output} --label pool={spec.label} --label {scope} "
-        f"--registered {registration / 'registered'} --version {RUNNER_VERSION}"
-    )
+    put(Path(metrics.__file__).resolve(), data / "metrics.py")
     with TemporaryDirectory(prefix="engsys-metrics-") as folder:
         stage = Path(folder)
-        units = {
-            f"{service}.service": f"""[Unit]
-Description=Publish engsys host metrics
-
-[Service]
-Type=oneshot
-ExecStart={exec_start}
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-ProtectHome=yes
-ProtectSystem=strict
-PrivateTmp=yes
-PrivateDevices=yes
-RestrictAddressFamilies=AF_UNIX
-ReadWritePaths={exporter}
-TimeoutStartSec=20s
-LogNamespace={spec.journal_namespace}
-""",
-            f"{service}.timer": f"""[Unit]
-Description=Refresh engsys host metrics
-
-[Timer]
-OnActiveSec=1s
-OnUnitActiveSec=30s
-AccuracySec=5s
-Unit={service}.service
-
-[Install]
-WantedBy=timers.target
-""",
-        }
-        for name, content in units.items():
-            source = stage / name
+        for path, content in units(spec, exporter).items():
+            source = stage / path.name
             source.write_text(content, encoding="utf-8")
-            put(source, SYSTEMD / name)
+            put(source, path)
     command("systemctl", "daemon-reload", sudo=True)
     command("systemctl", "start", f"{service}.service", sudo=True)
     command("systemctl", "enable", "--now", f"{service}.timer", sudo=True)

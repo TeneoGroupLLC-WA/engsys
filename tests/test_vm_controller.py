@@ -1563,6 +1563,25 @@ def test_reload_keeps_the_memory_overhead(loop, capsys):
     assert "Kept the memory overhead: it changes only on a restart." in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("image", "kept"),
+    [("/srv/example-ci/vm/next.qcow2", False), ("/srv/example-ci/other/next.qcow2", True)],
+)
+def test_reload_takes_a_new_image_only_from_the_same_folder(loop, capsys, image, kept):
+    def sleep(seconds):
+        values = {"ENGSYS_VM_IMAGE": image, "ENGSYS_VM_IMAGE_SHA256": "b" * 64}
+        write_settings(loop.path, VALUES | values | {"ENGSYS_VM_MAX": "1"})
+        loop.handlers[signal.SIGHUP]()
+
+    loop.go(sleep, passes=2)
+    settings = loop.clients[-1].settings
+    expected = (VALUES["ENGSYS_VM_IMAGE"], DIGEST) if kept else (image, "b" * 64)
+    assert (str(settings.image), settings.image_sha256) == expected
+    # The other changed settings apply either way.
+    assert settings.maximum == 1
+    assert ("Kept the image" in capsys.readouterr().err) is kept
+
+
 def test_run_keeps_the_client_when_reloaded_settings_are_unchanged(loop):
     loop.go(lambda seconds: loop.handlers[signal.SIGHUP](), passes=2)
     assert len(loop.clients) == 1

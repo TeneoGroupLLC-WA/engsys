@@ -81,8 +81,8 @@ def test_download_enforces_transport_and_optional_digest(tmp_path, monkeypatch):
     url = "https://example.invalid/release"
     data = b"verified binary"
 
-    def open_url(actual_url, *, timeout):
-        requests.append((actual_url, timeout))
+    def open_url(request, *, timeout):
+        requests.append((request.full_url, request.get_header("User-agent"), timeout))
         return io.BytesIO(data)
 
     def opener(handler):
@@ -95,7 +95,7 @@ def test_download_enforces_transport_and_optional_digest(tmp_path, monkeypatch):
     common.download(url, target, hashlib.sha256(data).hexdigest())
     with pytest.raises(common.InstallError, match="SHA-256 verification failed"):
         common.download(url, target, hashlib.sha256(b"invalid").hexdigest())
-    assert requests == [(url, 60)] * 3
+    assert requests == [(url, "engsys", 60)] * 3
 
 
 def test_redirects_check_scheme_before_reissuing_request():

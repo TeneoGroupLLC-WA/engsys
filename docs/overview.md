@@ -29,7 +29,7 @@ An outsider's pull request, from a fork, always runs on GitHub's runners. Anyone
 3. Each workflow ends with a gate, and `main` requires both gates. A gate passes only if every job that it covers ran and passed. A skipped job counts as a failure, because GitHub counts a skipped job as a passed required check.
 4. A maintainer approves the pull request, and a code owner approves too if it changes a restricted path, such as a workflow. The pull request merges.
 5. The push to `main` runs the checks again, except mutation, on the merged commit, so that a broken merge shows at once.
-6. A release is a pull request from `main` into `prod`. It runs every check again on its own merge commit, mutation over all of the code included, and trusts no earlier run. A release check makes sure that this run passed for that exact commit, and posts a check as its own App. A maintainer approves the release. This is the only human approval in a release.
+6. A release is a pull request from `main` into `prod`. It runs every check again, mutation over all of the code included, and trusts no earlier run. The tests and mutation run on the release's merge commit, which is what `prod` would get. The file checks read the pull request's head, the tip of `main`. A release check makes sure that both runs passed for that head, and posts a check on it as its own App. A maintainer approves the release. This is the only human approval in a release.
 7. Each host fetches `prod` with a read-only credential and installs it. No CI runner holds a deployment credential.
 
 ## What keeps it safe
