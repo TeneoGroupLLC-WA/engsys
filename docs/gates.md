@@ -50,6 +50,8 @@ A pull request can edit the code lane's workflow, because the code lane runs the
 - A change to a workflow, to `ci/`, or to the coverage and mutation code needs a code owner's approval.
 - A pull request that lowers a threshold, or changes a protected file such as a workflow, a gate script, the test settings or a test tool's version, fails `Protected changes` until a person whom the repository names for this, in an Actions variable, approves its current commit. The list of protected files comes from `main`, so a pull request cannot shorten it.
 
+One limit is known. `Protected changes` accepts an approval that GitHub shows as a listed person's. An App that acts with that person's user token posts reviews as that person, so the check cannot tell such a review from one that the person made. Keep the approvers' user tokens away from automated reviewers.
+
 Because the gate runs `main`'s copy of the script, removing a job takes two pull requests. The first removes the job from the script's list. After it merges, the second removes the job from the workflow.
 
 ### A release trusts no earlier result
@@ -104,10 +106,11 @@ A push to `main` runs no mutation, because each change already scored its own fu
 A release also needs one check that only the promotion App can post: `engsys / main CI verified`. In another repository, the check has that repository's own prefix. The job `Make sure that main's CI passed`, in `Release check` (`promotion.yml`), posts it. GitHub runs `main`'s copy of that workflow, so a pull request cannot change it. The job runs nothing from the pull request. It passes only if all of these are true:
 
 - The pull request's head is the current tip of `main`, from a branch of this repository and not from a fork.
-- The release pull request's own run of `Tests and quality` finished with success on its latest attempt.
-- Every expected job of that run succeeded, `Full mutation test plan` included. Only a mutation part may be skipped, and only when the plan has no mutants.
+- The release pull request's own runs of `Tests and quality` and `File checks` each finished with success on their latest attempt.
+- Each of those runs tested this release against `prod`'s current commit. A run from before `prod` moved does not count.
+- Every expected job of both runs succeeded, `Full mutation test plan` and each file check included. A release may skip only `Protected changes`, and a mutation part when the plan has no mutants.
 
-The check reruns when that run is rerun or finishes, so the check always follows the newest result. A pull request into `prod` from a fork gets `Refuse a fork's release`, which fails it.
+The check reruns when either workflow's run is rerun or finishes, so the check always follows the newest result. A pull request into `prod` from a fork gets `Refuse a fork's release`, which fails it.
 
 Gate names can be imitated, because any workflow can give a job the name `File checks gate`. The App's check closes that gap: it accepts only `main`'s reviewed tip as the head, so any job with a gate's name on that commit is reviewed code.
 
@@ -120,7 +123,7 @@ Each Monday, both workflows run on `main` for every check, with mutation over al
 | Branch | The ruleset requires |
 | --- | --- |
 | `main` | A pull request, `File checks gate`, `Tests and quality gate`, and one approval. A code owner approves a change to a restricted path, such as a workflow, `ci/`, or the coverage and mutation code. |
-| `prod` | A pull request from `main`, `engsys / main CI verified` from the promotion App, `File checks gate`, and a maintainer's approval. Merge commits only. |
+| `prod` | A pull request from `main`, `engsys / main CI verified` from the promotion App, and a maintainer's approval. Merge commits only. |
 
 Both rulesets block force pushes and deletion. An administrator can bypass each ruleset in an emergency. No App or bot has a bypass. The maintainer's approval of the release is the only human approval in a release: after the merge, each host pulls `prod` and installs it.
 

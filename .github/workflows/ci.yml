@@ -227,7 +227,7 @@ jobs:
       - working-directory: subject
         env:
           ENGSYS_COVERAGE_ATTEMPT: ${{ needs.unit.outputs.attempt }}
-        run: uv run --locked --project ../trusted engsys coverage --report "$RUNNER_TEMP/evidence/engsys-coverage.json"
+        run: uv run --locked --project ../trusted engsys coverage --report "$RUNNER_TEMP/evidence/engsys-coverage.json" --trusted ../trusted
 
   # A pull request into main mutates its changed functions, and a release, the weekly run
   # and a manual run mutate the whole package. A push to main runs no mutation: the release
