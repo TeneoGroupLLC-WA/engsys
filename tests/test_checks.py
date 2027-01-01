@@ -419,24 +419,37 @@ def test_a_trusted_checkout_without_a_valid_threshold_fails(
     assert path.exists() == (command == "coverage")
 
 
-@pytest.mark.parametrize("command", ["coverage", "mutation-score"])
+@pytest.mark.parametrize("command", ["coverage", "mutation-score", "mutation-merge"])
 def test_a_score_uses_the_trusted_threshold(tmp_path, monkeypatch, mutation_checkout, command):
     root, _, _ = mutation_checkout
     trusted = tmp_path / "default"
     add_settings(trusted)
     path = tmp_path / "report.json"
+    args = [command, "--report", str(path), "--trusted", str(trusted)]
     if command == "coverage":
         evidence = {"schema": "engsys-coverage/1", "identity": asdict(checkout_identity(root))}
         write_json(path, evidence | {"covered": 19, "total": 20})
+        passing, failing = (95, 100), (96, 100)
     else:
-        plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1, root)
-        write_json(path, plan_report(plan, "killed"))
-    args = [command, "--report", str(path), "--trusted", str(trusted)]
-    write_gates(trusted, 95, 100)
+        plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1, trusted)
+        # One of two mutants survives, so engsys's own threshold would fail this score.
+        killed, survived = plan.shards[0]
+        fragment = mutation.Fragment(plan.digest(), 0, {killed: "killed", survived: "survived"})
+        passing, failing = (100, 50), (100, 51)
+        if command == "mutation-score":
+            write_json(path, mutation.merge(plan, [fragment]))
+        else:
+            plan_file = tmp_path / "plan.json"
+            write_json(plan_file, mutation.plan_data(plan))
+            fragments = tmp_path / "fragments"
+            fragments.mkdir()
+            data = {"fragments": [mutation.fragment_data(fragment)]}
+            write_json(fragments / "job.json", data)
+            args += ["--plan", str(plan_file), "--fragments", str(fragments)]
+    write_gates(trusted, *passing)
     assert cli.main(args) == 0
-    if command == "coverage":
-        write_gates(trusted, 96, 100)
-        assert cli.main(args) == 1
+    write_gates(trusted, *failing)
+    assert cli.main(args) == 1
 
 
 def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
