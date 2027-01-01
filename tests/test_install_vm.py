@@ -1293,3 +1293,107 @@ def test_install_checks_the_uplink_before_it_drains_a_running_pool(host, monkeyp
     assert seen == [("uplink0", "172.16.3.1")]
     assert ("drain",) not in host.commands
     assert not any(call[:2] == ("systemctl", "stop") for call in host.commands)
+
+
+def recorded(monkeypatch, answer=""):
+    """Record each host command with its options."""
+    calls = []
+    monkeypatch.setattr(installer, "command", lambda *a, **kw: calls.append((a, kw)) or answer)
+    return calls
+
+
+def test_controller_active_asks_systemd_for_the_unit_state(monkeypatch):
+    calls = recorded(monkeypatch, "inactive\n")
+    assert installer.controller_active() is False
+    show = ("systemctl", "show", "-p", "ActiveState", "--value", "engsys-vm.service")
+    assert calls == [(show, {"capture": True})]
+
+
+def test_installed_settings_and_slot_lifetimes_read_as_root(monkeypatch):
+    calls = recorded(monkeypatch, '{"slots": {}}')
+    assert installer.installed_settings() == {}
+    assert installer.slot_lifetimes() == []
+    options = {"sudo": True, "capture": True, "quiet": True}
+    assert calls == [
+        (("cat", "--", str(installer.vm_controller.SETTINGS)), options),
+        (("cat", "--", str(installer.vm_controller.STATE)), options),
+    ]
+
+
+@pytest.mark.parametrize("state", ["{}", '{"slots": {"0": {"lifetime_sec": null}}}'])
+def test_slot_lifetimes_treats_a_state_without_caps_as_empty(monkeypatch, state):
+    recorded(monkeypatch, state)
+    assert installer.slot_lifetimes() == []
+
+
+def test_running_slots_lists_every_state_that_can_hold_a_vm(monkeypatch):
+    listed = "engsys-vm-slot1.service loaded active running x\n"
+    calls = recorded(monkeypatch, listed)
+    assert installer.running_slots() == ["engsys-vm-slot1.service"]
+    listing = (
+        "systemctl",
+        "list-units",
+        "--plain",
+        "--no-legend",
+        "--state=active,activating,deactivating,reloading",
+        "engsys-vm-slot*.service",
+    )
+    assert calls == [(listing, {"capture": True})]
+
+
+@pytest.mark.parametrize("units", [False, True])
+def test_disable_runs_every_change_as_root(monkeypatch, tmp_path, units):
+    monkeypatch.setattr(installer, "PROGRAM", tmp_path / "engsys-vm.pyz")
+    monkeypatch.setattr(installer, "SYSTEMD", tmp_path)
+    monkeypatch.setattr(installer, "controller_active", lambda: True)
+    monkeypatch.setattr(installer, "require_slots_stopped", lambda: None)
+    (tmp_path / "engsys-vm.pyz").write_bytes(b"")
+    if units:
+        (tmp_path / "engsys-vm.service").write_text("")
+        (tmp_path / "engsys-vm-network.service").write_text("")
+    calls = recorded(monkeypatch)
+    installer.disable()
+    assert len(calls) == (3 if units else 4)
+    assert all(options == {"sudo": True} for _, options in calls)
+
+
+def test_zipapp_entries_are_compressed_and_carry_a_fixed_date(tmp_path):
+    path = tmp_path / "engsys-vm.pyz"
+    path.write_bytes(installer.zipapp(SOURCE))
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        assert {item.date_time for item in entries} == {(1980, 1, 1, 0, 0, 0)}
+        assert archive.read("__main__.py").decode() == installer.ENTRY
+
+
+def test_installed_digest_and_end_drain_run_exact_commands(monkeypatch):
+    calls = recorded(monkeypatch, "abc  /x\n")
+    assert installer.installed_digest(Path("/x")) == "abc"
+    installer.end_drain()
+    assert calls[0] == (("sha256sum", "--", "/x"), {"sudo": True, "capture": True, "quiet": True})
+    assert calls[1] == (("rm", "-f", "--", str(installer.vm_controller.DRAIN)), {"sudo": True})
+
+
+def test_drain_writes_its_token_as_root_and_polls_while_vms_run(monkeypatch, capsys):
+    calls = recorded(monkeypatch)
+    running = iter([["engsys-vm-slot1.service"], []])
+    monkeypatch.setattr(installer, "confirmed", lambda token: token == "t" * 32)
+    monkeypatch.setattr(installer, "running_slots", lambda: next(running))
+    slept = []
+    installer.drain(100, 60, sleep=slept.append, clock=lambda: 0.0, token="t" * 32)
+    write = ("tee", "--", str(installer.vm_controller.DRAIN))
+    assert calls == [(write, {"stdin": "t" * 32, "sudo": True, "capture": True})]
+    assert slept == [installer.DRAIN_POLL_SEC]
+    assert capsys.readouterr().out == "Draining: waiting for 1 VM job(s) to finish.\n"
+
+
+def test_main_allows_both_supported_releases(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("")
+    env.chmod(0o600)
+    seen = []
+    monkeypatch.setattr(installer, "guard_operator", lambda: None)
+    monkeypatch.setattr(installer, "require_ubuntu", lambda *versions: seen.append(versions))
+    monkeypatch.setattr(installer, "install", lambda values, **kw: seen.append(values))
+    assert installer.main(["--env-file", str(env)]) == 0
+    assert seen == [("24.04", "26.04"), {}]
