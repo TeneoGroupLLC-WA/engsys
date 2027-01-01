@@ -192,8 +192,9 @@ def report(send: Send, repository: str, run_id: str) -> list[str]:
             done.append(f"opened #{created['number']}")
             continue
         path = f"/repos/{repository}/issues/{issues[0]['number']}"
-        send("POST", f"{path}/comments", {"body": "\n".join(["It failed again.", *lines])})
+        # The newer run's number goes in first, so a failed comment cannot lose it.
         send("PATCH", path, {"body": body})
+        send("POST", f"{path}/comments", {"body": "\n".join(["It failed again.", *lines])})
         done.append(f"updated #{issues[0]['number']}")
     return done
 

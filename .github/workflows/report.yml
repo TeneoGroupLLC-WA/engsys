@@ -12,6 +12,13 @@ on:
 
 permissions: {}
 
+# One report at a time, so that none reads an issue while another changes it. Every waiting
+# report is kept: by default a newer one would replace it.
+concurrency:
+  group: report-failed-runs
+  cancel-in-progress: false
+  queue: max
+
 defaults:
   run:
     shell: bash

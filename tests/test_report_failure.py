@@ -102,9 +102,25 @@ def test_a_second_failure_updates_the_issue(last, kept):
     body = "\n".join(["<!-- engsys-failure:tests -->", f"<!-- engsys-run:{kept} -->", *LINES])
     comment = "\n".join(["It failed again.", *LINES])
     assert github.changes == [
-        ("POST", f"{BASE}/issues/5/comments", {"body": comment}),
         ("PATCH", f"{BASE}/issues/5", {"body": body}),
+        ("POST", f"{BASE}/issues/5/comments", {"body": comment}),
     ]
+
+
+def test_a_failed_comment_still_records_the_newer_run():
+    class NoComments(GitHub):
+        def __call__(self, method, path, payload):
+            if path.endswith("/comments"):
+                raise OSError("refused")
+            return super().__call__(method, path, payload)
+
+    github = NoComments(run(), jobs(Unit_tests="failure"), [issue(last=6)])
+    with pytest.raises(OSError, match="refused"):
+        report.report(github, REPO, "99")
+    body = github.changes[-1][2]["body"]
+    older = GitHub(run(run_number=6), jobs(), [issue() | {"body": body}])
+    assert report.report(older, REPO, "99") == []
+    assert older.changes == []
 
 
 @pytest.mark.parametrize("last", [6, 7])

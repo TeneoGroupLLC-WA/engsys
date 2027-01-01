@@ -369,3 +369,41 @@ def test_the_canary_targets_the_named_pool(pool):
     routed = route_script().route(env)
     runner = routed[chosen.group(1) if pool == "host" else chosen.group(2)]
     assert runner == f'{{"group": "{pool}-group", "labels": "engsys-{pool}"}}'
+
+
+def test_reports_run_one_at_a_time_and_none_is_dropped():
+    found = yaml.safe_load((WORKFLOWS / "report.yml").read_text())
+    assert found["concurrency"] == {
+        "group": "report-failed-runs",
+        "cancel-in-progress": False,
+        "queue": "max",
+    }
+    assert "concurrency" not in found["jobs"]["report"]
+
+
+def test_the_report_refuses_other_runs_and_runs_only_mains_script():
+    found = yaml.safe_load((WORKFLOWS / "report.yml").read_text())
+    assert found[True] == {
+        "workflow_run": {
+            "workflows": ["Tests and quality"],
+            "branches": ["main"],
+            "types": ["completed"],
+        }
+    }
+    job = found["jobs"]["report"]
+    assert " ".join(job["if"].split()) == (
+        "${{ (github.event.workflow_run.event == 'push'"
+        " || github.event.workflow_run.event == 'schedule'"
+        " || github.event.workflow_run.event == 'workflow_dispatch')"
+        " && github.event.workflow_run.head_branch == github.event.repository.default_branch"
+        " && github.event.workflow_run.head_repository.full_name == github.repository }}"
+    )
+    checkout, script = job["steps"]
+    assert checkout["with"] == {
+        "ref": "${{ github.workflow_sha }}",
+        "path": "trusted",
+        "persist-credentials": False,
+        "sparse-checkout": "ci/report_failure.py",
+        "sparse-checkout-cone-mode": False,
+    }
+    assert script["run"] == "python3 -I trusted/ci/report_failure.py"

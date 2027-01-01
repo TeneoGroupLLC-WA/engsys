@@ -106,7 +106,7 @@ A pull request can edit `ci.yml`, including `Tests and quality gate`, and could 
 
 ## Failed runs
 
-`report.yml` keeps one open issue for each type of failed check on `main`, as the [standard](pipeline.md#when-something-fails) asks. It runs when a run of `ci.yml` finishes after a push, on the weekly `schedule` or from `workflow_dispatch`, and runs `ci/report_failure.py` from `main` on a GitHub-hosted runner, with permission to write issues.
+`report.yml` keeps one open issue for each type of failed check on `main`, as the [standard](pipeline.md#when-something-fails) asks. It runs when a run of `ci.yml` finishes after a push, on the weekly `schedule` or from `workflow_dispatch`, and runs `ci/report_failure.py` from `main` on a GitHub-hosted runner, with permission to write issues. Reports run one at a time, and each waits its turn, up to GitHub's limit of 100 waiting, so none closes an issue while another records a newer failure.
 
 | Type | Jobs | Events | Label |
 | --- | --- | --- | --- |
