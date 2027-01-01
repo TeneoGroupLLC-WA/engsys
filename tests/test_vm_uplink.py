@@ -693,6 +693,7 @@ OFF = "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n"
         (KEEP + "[DHCPv4]\nManageForeignRoutes=yes\n", False),
         (KEEP + "ManageForeignRoutes=\n", False),
         ("[Network]\n" + OFF + "# a note \\\n", True),
+        (KEEP + "SpeedMeter=yes\n", True),
     ],
 )
 def test_networkd_settings_are_refused_in_doubt(network, text, ok):
