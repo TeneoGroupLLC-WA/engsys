@@ -495,8 +495,9 @@ def networkd_problems(run: Runner) -> list[str]:
     section = ""
     off: set[str] = set()
     overridden = False
-    for raw in shown.stdout.splitlines():
-        line = raw.strip()
+    # systemd ends a line and strips it at these characters only, not at other Unicode spaces.
+    for raw in shown.stdout.split("\n"):
+        line = raw.strip(" \t\r")
         if line.startswith("# /"):
             # cat-config starts each file with its path: sections do not carry over.
             section = ""
@@ -512,10 +513,10 @@ def networkd_problems(run: Runner) -> list[str]:
             section = line[1:-1]
             continue
         key, _, value = line.partition("=")
-        key = key.strip()
+        key = key.strip(" \t\r")
         if key not in NETWORKD_KEEP:
             continue
-        if value.strip().lower() not in ("no", "false", "0", "off"):
+        if value.strip(" \t\r").lower() not in ("no", "false", "0", "off"):
             overridden = True
         elif section == "Network":
             off.add(key)

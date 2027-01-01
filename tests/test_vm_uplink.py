@@ -714,6 +714,20 @@ OFF = "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n"
         # Every spelling of off that the check accepts.
         (KEEP.replace("= no", "= 0"), True),
         (KEEP.replace("= no", "= off"), True),
+        # systemd keeps a non-breaking space, so this is no comment and it swallows a line.
+        (
+            "[Network]\nManageForeignRoutingPolicyRules=no\n\u00a0# note\\\n"
+            "ManageForeignRoutes=no\n",
+            False,
+        ),
+        # Only a newline ends a line, not another Unicode line separator.
+        (
+            "[Network]\nManageForeignRoutingPolicyRules=no\n# note\u2028ManageForeignRoutes=no\n",
+            False,
+        ),
+        # A non-breaking space is part of the value or the name that it touches.
+        (KEEP + "ManageForeignRoutes=no\u00a0\n", False),
+        (KEEP + "ManageForeignRoutes\u00a0=yes\n", True),
     ],
 )
 def test_networkd_settings_are_refused_in_doubt(network, text, ok):
