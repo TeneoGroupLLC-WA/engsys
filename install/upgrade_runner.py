@@ -224,6 +224,8 @@ def changes(item: Listener) -> list[str]:
     expected = {path: text for path, (text, _, _) in placed(item).items()}
     expected[item.data / "egress.nft"] = egress(item)
     expected |= loopback_files(item)
+    if item.exporter is not None:
+        expected |= install_metrics.files(item.spec, item.exporter)
     found += [path.name for path, text in expected.items() if installed_text(path) != text]
     return found
 
@@ -257,6 +259,9 @@ def check(item: Listener) -> None:
             "registration. Prepare and register a new listener by hand."
         )
     check_firewall(installed=True)
+    # A bad textfile directory must fail here, not after the listener has stopped.
+    if item.exporter is not None:
+        install_metrics.install(spec, item.exporter, apply=False)
 
 
 def state(service: str) -> str:
