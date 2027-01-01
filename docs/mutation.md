@@ -32,7 +32,9 @@ The persistent pilot executes reviewed tests and consumes their mutmut output un
 
 `mutation`, `mutation-plan`, `mutation-merge` and `mutation-score` require `--trusted <checkout>`, a checkout of the default branch. In the workflow that is `trusted/`, never the pull request's checkout. In a local run, `--trusted .` uses the checkout's own copy. `mutation-job` takes no such option: it runs the commit's own code and tests, so it reads the commit's copy, and the score job rebuilds the plan with both.
 
-Two copies count: the trusted checkout's, and the one in the commit being scored.
+The score's threshold comes from `ci/gates.toml` in the same trusted checkout, so that file must be there. `coverage` takes `--trusted` too, and reads its threshold there. Without it, `coverage` reads the file of the checkout that engsys runs from, until the workflow passes the option ([#87](https://github.com/TeneoGroupLLC-WA/engsys/issues/87)).
+
+For `ci/engsys.toml`, two copies count: the trusted checkout's, and the one in the commit being scored.
 
 - **The scored folders are both lists together.** A pull request can add a source folder, and its changed files are scored at once. It can't take its own files out of scope: the plan fails if a file in scope is in no source folder of the pull request's copy. A renamed folder passes, because no file is left under the old name.
 - **The engine's own settings** in `pyproject.toml` must match the pull request's copy exactly.

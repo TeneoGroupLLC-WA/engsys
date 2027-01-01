@@ -76,6 +76,7 @@ def repository(tmp_path):
     git(root, "init", "-q")
     configure(root)
     configure(trusted)
+    write(trusted, {"ci/gates.toml": "[thresholds]\nmutation = 85\n"})
     write(root, {"lib/sample.py": BODY, "checks/test_sample.py": "", "other/tool.py": BODY})
     return root, trusted, commit(root)
 
