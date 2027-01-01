@@ -799,3 +799,65 @@ UNSAFE_EDITS = {
 @pytest.mark.parametrize("before, after", UNSAFE_EDITS.values(), ids=UNSAFE_EDITS)
 def test_an_exemption_that_moves_or_grows_selects_the_function(before, after):
     assert changed_functions(before, after) == {("", "f")}
+
+
+@pytest.mark.parametrize("value", [None, [1], ["a", None]])
+def test_a_plan_names_only_strings(value):
+    with pytest.raises(EvidenceError) as raised:
+        mutation.names(value)
+    assert str(raised.value) == "The mutation plan is malformed."
+
+
+def test_a_plan_field_must_be_text():
+    with pytest.raises(EvidenceError) as raised:
+        mutation.text({"run": 1}, "run")
+    assert str(raised.value) == "The mutation plan is malformed."
+
+
+def test_a_shard_runs_in_its_own_copy_of_the_source(tmp_path):
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+    seen = []
+
+    def invoke(workspace, arguments):
+        seen.append((workspace.name, workspace.parent.name, (workspace / "file").read_text()))
+        return 2
+
+    with pytest.raises(EvidenceError, match="exit code 2"):
+        mutation.run_shard(tmp_path, sample_plan((("a",),)), 0, invoke)
+    name, parent, content = seen[0]
+    assert (name, content) == ("source", "x")
+    assert parent.startswith("engsys-shard-")
+
+
+def test_a_report_is_verified_against_a_plan_built_in_a_temporary_folder(tmp_path, monkeypatch):
+    seen = []
+
+    def plan(root, directory, scope, base, shards, trusted):
+        seen.append((directory.name, shards))
+        return "plan"
+
+    monkeypatch.setattr(mutation, "make_plan", plan)
+    monkeypatch.setattr(mutation, "verify_report", lambda report, plan: plan)
+    assert mutation.score_report(tmp_path, {"shards": 2}, "full", None, tmp_path) == "plan"
+    assert seen[0][0].startswith("engsys-verify-mutation-")
+    assert seen[0][1] == 2
+
+
+def test_an_unexplained_exemption_says_so(tmp_path):
+    after = BODY.replace(b"  # pragma: no mutate - old", b"").replace(
+        b"w = z and y", b"w = z and y  # pragma: no mutate"
+    )
+    root, base, head = exempting_history(tmp_path, BODY.replace(b"- old", b""), after)
+    assert exemptions(root, "functions", base, head, root) == [
+        "src/engsys/sample.py x_a: 2 mutants; reason: no reason given"
+    ]
+
+
+def test_a_new_exemption_before_a_kept_one_counts_alone(tmp_path):
+    first = b"def first(x, y):\n    return x or y\n"
+    kept = b"\n\ndef second(x, y):\n    return x and y  # pragma: no mutate - kept\n"
+    new = first.replace(b"x or y", b"x or y  # pragma: no mutate - new")
+    root, base, head = exempting_history(tmp_path, first + kept, new + kept)
+    assert exemptions(root, "files", base, head, root) == [
+        "src/engsys/sample.py x_first: 1 mutants; reason: new"
+    ]
