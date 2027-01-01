@@ -120,7 +120,6 @@ def module_units(source: bytes) -> tuple[Symbols, str, Symbols]:
     tree = ast.parse(source)
     lines = source.splitlines()
     covered = engine_lines(source)
-    codes = [line.partition(b"#")[0].strip() for line in lines]
     units: Symbols = {}
     marks: Symbols = {}
 
@@ -130,17 +129,14 @@ def module_units(source: bytes) -> tuple[Symbols, str, Symbols]:
             raise EvidenceError("Ambiguous function identity.")
         # The tree omits comments, so a unit also carries the exemptions inside it.
         start, end = function.lineno, function.end_lineno or function.lineno
-        # A comment's place is the code line that it is on or before, and which one of the
-        # function's lines like it that is. So a new line elsewhere moves no comment.
-        exempt = []
-        for index in range(start - 1, end):
-            if PRAGMA.search(lines[index]):
-                at = next(number for number in range(index, end) if codes[number])
-                place = codes[start - 1 : at].count(codes[at])
-                # The indentation stays: it decides what a block comment covers.
-                exempt.append((lines[index].rstrip(), codes[at], place))
-        # A range or a block that starts outside the function can still cover it.
-        marks[key] = repr(exempt) + repr(start in covered)
+        exempt = [
+            (number - start, lines[number - 1].strip())
+            for number in range(start, end + 1)
+            if PRAGMA.search(lines[number - 1])
+        ]
+        # A range or a block that starts outside the function can still cover its lines.
+        inside = [number - start for number in range(start, end + 1) if number in covered]
+        marks[key] = repr(exempt) + repr(inside)
         units[key] = ast.dump(function) + marks[key]
 
     body = []
