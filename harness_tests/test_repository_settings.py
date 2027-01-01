@@ -64,3 +64,11 @@ def test_the_mutation_extra_pins_the_engine_that_engsys_is_tested_with():
     engine = [item for item in data["dependency-groups"]["dev"] if item.startswith("mutmut")]
     assert len(engine) == 1 and engine[0].startswith("mutmut==")
     assert data["project"]["optional-dependencies"]["mutation"] == engine
+
+
+def test_size_limits_match_the_pipeline_standard():
+    table = tomllib.loads((ROOT / "ci" / "gates.toml").read_text())["size"]
+    assert table["production_lines"] == 400
+    assert table["production_files"] == 10
+    assert table["total_lines"] == 1000
+    assert all((ROOT / path).is_file() for path in table["generated"])

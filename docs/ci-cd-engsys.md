@@ -71,6 +71,10 @@ The values of the labels, groups, and mutation settings are deployment settings.
 
 The host pool's runner group lists three workflows exactly: `data-checks.yml`, `ci.yml`, and `canary.yml`, each at `refs/heads/main`. A pull request's `ci.yml` runs from a merge ref and never matches. Neither workflow is reusable, and each host-pool job fails at once on an event its workflow does not allow. The VM pool's group allows engsys and its other enrolled repositories, with all workflows.
 
+## Size check
+
+`ci/size.py` measures a diff against the [standard's size rules](pipeline.md#rules-for-some-gates), with the limits and the list of generated files in the `[size]` table of `ci/gates.toml`. A test is a file under `tests/` or `harness_tests/`, or a `conftest.py`. A document is a `.md` file, or a file under `docs/` that is not Python. Everything else is production. **No workflow runs it yet,** and it has no way to record an approved exception: [#146](https://github.com/TeneoGroupLLC-WA/engsys/issues/146) adds both.
+
 ## Review and rulesets
 
 engsys follows the guidance's [oversight model](ci-cd.md#human-oversight).
