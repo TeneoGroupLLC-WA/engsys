@@ -186,6 +186,13 @@ def test_unfinished_reads_the_record_and_assumes_the_worst(monkeypatch, text, fo
     assert paths == [listener.data / "upgrade.json"]
 
 
+def test_a_damaged_upgrade_record_still_marks_the_upgrade_unfinished(monkeypatch, tmp_path):
+    (tmp_path / "upgrade.json").write_bytes(b"\xff")
+    # As root, the command runs without sudo.
+    monkeypatch.setattr(upgrade.os, "geteuid", lambda: 0)
+    assert upgrade.unfinished(item(data=tmp_path)) == {"running": True}
+
+
 def test_mark_writes_a_root_only_record(monkeypatch, tmp_path):
     puts = []
     monkeypatch.setattr(upgrade, "put", lambda *args: puts.append(args))

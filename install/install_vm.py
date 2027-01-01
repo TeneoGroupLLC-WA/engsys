@@ -275,6 +275,10 @@ def installed_text(path: Path) -> str:
         return command("cat", "--", str(path), sudo=True, capture=True, quiet=True)
     except subprocess.CalledProcessError:
         return ""
+    except UnicodeDecodeError:
+        # A damaged file isn't missing: it must match no expected text, and an unfinished
+        # upgrade's record must still count.
+        return "\ufffd"
 
 
 def installed_digest(path: Path) -> str:
