@@ -53,10 +53,37 @@ def test_local_coverage_identity_tracks_source_tests_and_lockfile(tmp_path, monk
     assert checkout_identity(tmp_path) != after
     marker = tmp_path / "src" / "alias.py"
     marker.symlink_to(module)
-    with pytest.raises(EvidenceError, match="inside the checkout"):
+    with pytest.raises(EvidenceError, match=r"^Coverage inputs must stay inside the checkout\.$"):
         checkout_identity(tmp_path)
     monkeypatch.setenv("GITHUB_SHA", "ci-revision")
     assert checkout_identity(tmp_path).revision == "ci-revision"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "src/nested/module.py",
+        "install/nested/module.py",
+        "ci/nested/module.py",
+        "ci/settings.toml",
+        "ci/settings.ini",
+        "tests/nested/test_module.py",
+        "harness_tests/nested/test_module.py",
+        "pyproject.toml",
+        "uv.lock",
+        ".python-version",
+        ".env.example",
+        "conftest.py",
+    ],
+)
+def test_local_coverage_identity_covers_the_fixed_list(tmp_path, monkeypatch, name):
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("value = 3\n")
+    before = checkout_identity(tmp_path)
+    path.write_text("value = 4\n")
+    assert checkout_identity(tmp_path) != before
 
 
 OWN_FOLDERS = """[mutation]
