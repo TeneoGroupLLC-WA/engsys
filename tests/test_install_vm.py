@@ -1380,7 +1380,13 @@ def test_drain_writes_its_token_as_root_and_polls_while_vms_run(monkeypatch, cap
     monkeypatch.setattr(installer, "confirmed", lambda token: token == "t" * 32)
     monkeypatch.setattr(installer, "running_slots", lambda: next(running))
     slept = []
-    installer.drain(100, 60, sleep=slept.append, clock=lambda: 0.0, token="t" * 32)
+
+    def sleep(seconds):
+        # The clock never moves, so a drain that keeps waiting would loop until memory ran out.
+        assert not slept, "the drain waited more than once"
+        slept.append(seconds)
+
+    installer.drain(100, 60, sleep=sleep, clock=lambda: 0.0, token="t" * 32)
     write = ("tee", "--", str(installer.vm_controller.DRAIN))
     assert calls == [(write, {"stdin": "t" * 32, "sudo": True, "capture": True})]
     assert slept == [installer.DRAIN_POLL_SEC]
