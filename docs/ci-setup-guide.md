@@ -174,7 +174,7 @@ Mutation tests on every pull request can take long. A faster plan tests only wha
 
 This is the [recommended test plan](ci-cd.md#test-plan-by-event). The [mutation contract](mutation.md) defines each scope. A changed-code run scores only the mutants that it selects, so only a full run measures the score of the whole code. The weekly run rechecks that score, and it finds drift that no single change shows, for example a new version of a tool that the lockfile does not pin.
 
-The starter workflow tests all of the code on every run, so it needs no weekly run. To test only what changed, you need more than a new trigger. The plan, the score check, the gate, and the release check must accept a run that selects no mutants, which the starter's score check refuses. engsys's `ci/` scripts and its mutation commands do this, but they only work on engsys itself: `src/engsys/scope.py` names engsys's own source folders, and the commands refuse any mutation engine settings but engsys's. Another repository copies their approach into its own CI. The [mutation contract](mutation.md) defines the rules: what is in scope, when a whole file is, and when one surviving mutant is allowed. Read `src/engsys/scope.py` and `src/engsys/mutation.py` for the details.
+The starter workflow tests all of the code on every run, so it needs no weekly run. To test only what changed, you need more than a new trigger. The plan, the score check, the gate, and the release check must accept a run that selects no mutants, which the starter's score check refuses. engsys's mutation commands and workflow do this, and another Python repository can [install the commands](#score-changed-functions-with-engsys). The [mutation contract](mutation.md) defines the rules: what is in scope, when a whole file is, and when one surviving mutant is allowed. Read `src/engsys/scope.py` and `src/engsys/mutation.py` for the details.
 
 To add the weekly run:
 
@@ -258,6 +258,89 @@ Make a ruleset for `prod`:
 - Block force pushes and deletion.
 
 Give an administrator a bypass on each ruleset for emergencies. Do not give a bypass to any App or bot.
+
+## Score changed functions with engsys
+
+A Python repository can install engsys and score only the functions that a pull request changes. These steps replace the starter's coverage and mutation jobs. [The mutation contract](mutation.md) says what is scored, and engsys's own [workflow](../.github/workflows/ci.yml) is a full example. [`harness_tests/test_installed_engsys.py`](../harness_tests/test_installed_engsys.py) installs engsys this way and scores a small repository.
+
+**Limits.** The `Mutation tests` jobs run the pull request's code and report their own results, so this suits reviewed contributors only. Tests inside a source folder, such as `src/app/tests`, and modules at the root of the repository aren't supported yet.
+
+### The files
+
+In this example the code is in `lib/` and its tests are in `checks/`.
+
+1. Pin engsys to a full commit SHA in `pyproject.toml`, then run `uv lock`. The `mutation` extra brings the mutation engine at the version that engsys needs.
+
+   ```toml
+   [dependency-groups]
+   dev = [
+     "engsys[mutation] @ git+https://github.com/TeneoGroupLLC-WA/engsys@<full commit SHA>",
+     "coverage>=7.12,<8",
+     "pytest>=9,<10",
+   ]
+   ```
+
+2. Name your folders in `ci/engsys.toml`. **List a test folder in `also_copy` too, unless it is named `tests` or `test`.** The engine copies only those two by itself, and without its tests every mutation run fails.
+
+   ```toml
+   [mutation]
+   source_folders = ["lib"]
+   test_folders = ["checks"]
+   also_copy = ["pyproject.toml", "checks"]
+   ```
+
+3. Give the engine the same lists in `pyproject.toml`. The check fails if they differ, or if the table has another key.
+
+   ```toml
+   [tool.mutmut]
+   source_paths = ["lib"]
+   pytest_add_cli_args_test_selection = ["checks"]
+   also_copy = ["pyproject.toml", "checks"]
+   pytest_add_cli_args = ["-p", "no:cacheprovider"]
+   ```
+
+4. Set the thresholds in `ci/gates.toml`, and what coverage measures in `ci/coverage.toml`.
+
+   ```toml
+   # ci/gates.toml
+   [thresholds]
+   coverage = 90
+   mutation = 85
+   ```
+
+   ```toml
+   # ci/coverage.toml
+   [tool.coverage.run]
+   source = ["lib"]
+   ```
+
+   The starter's `Threshold changes` check reads only `ci/thresholds.json`, so it doesn't protect the thresholds in `ci/gates.toml`: a pull request that lowers them passes it. Only a required maintainer's approval for `ci/**` protects them.
+
+### The jobs
+
+Every job that scores installs engsys from a checkout of the default branch in `trusted/`, with that branch's lockfile, and reads the settings there. The pull request is checked out into `subject/` with its full history, and the command runs inside it. So a pull request can't change the pin, the engine or a threshold for its own score.
+
+| Job | Runs in | Command |
+| --- | --- | --- |
+| `Unit tests` | The pull request's checkout and environment | `uv run --locked engsys unit --report <coverage.json>` |
+| `Coverage threshold` | `subject/`, with the default branch's engsys | `uv run --locked --project ../trusted engsys coverage --report <coverage.json> --trusted ../trusted` |
+| `Mutation test plan` | `subject/`, with the default branch's engsys | `uv run --locked --project ../trusted engsys mutation-plan --plan <plan.json> --min-mutants <n> --shards-per-job <n> --max-jobs <n> --trusted ../trusted` |
+| `Mutation tests` | The pull request's checkout and environment, once for each job number in the plan's `jobs` output | `uv run --locked engsys mutation-job --plan <plan.json> --job <n> --shards-per-job <n> --report <job.json>` |
+| `Mutation score threshold` | `subject/`, with the default branch's engsys | `uv run --locked --project ../trusted engsys mutation-merge --plan <plan.json> --fragments <folder of job reports> --scope <scope> --base <base> --report <mutation.json> --trusted ../trusted` |
+
+- Install `trusted/` with `uv sync --locked --dev --project trusted`.
+- `mutation-plan` prints `scope`, `base`, `mutants` and `jobs` for the later jobs. Leave out `--base` when `base` is empty.
+- When `jobs` is `[]`, `mutation-merge` still runs. Create the empty folder of job reports first.
+- Pass `--scope full` to `mutation-plan` on every event but a pull request, and still run every job. Without it, a push to the default branch fails or scores only what the push changed. A release needs the full score, and the starter's release check passes only a push run whose jobs all passed.
+- On a pull request, `mutation-plan` needs the merge commit checked out, and the event's head and base commits in `ENGSYS_PR_HEAD_SHA` and `ENGSYS_PR_BASE_SHA`.
+- Make the gate pass only if each job ran and passed. Let `Mutation tests` be skipped only when `jobs` is `[]`.
+
+### Add it in two pull requests
+
+1. Add the pin, the lockfile, the settings files and the workflow, without making the checks required. This pull request can't pass them, because the default branch has no settings yet.
+2. After it merges, make the checks required.
+
+Require a maintainer's approval for the workflows, `ci/**`, `pyproject.toml` and `uv.lock`. A pull request that can edit its own workflow can skip the check, and the pin and the lockfile decide which engsys and which engine score the next one.
 
 ## Move from an existing CI
 

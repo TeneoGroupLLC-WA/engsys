@@ -90,6 +90,11 @@ def check_firewall(*, installed: bool) -> None:
         if line.strip() and not line.lstrip().startswith("#")
     ]
     if lines[-1:] != [firewall.HOST_INCLUDE]:
+        if firewall.HOST_INCLUDE in lines:
+            raise InstallError(
+                f"This line is in {NFT_CONFIG} but is not its last line. Move it to the end: "
+                f"{firewall.HOST_INCLUDE}"
+            )
         raise InstallError(
             f"Add this top-level line at the end of {NFT_CONFIG}: {firewall.HOST_INCLUDE}"
         )
