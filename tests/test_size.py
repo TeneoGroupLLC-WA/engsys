@@ -1,5 +1,6 @@
 """The size check counts a pull request's diff against its limits."""
 
+import os
 import subprocess
 
 import pytest
@@ -266,3 +267,54 @@ def test_a_failed_diff_fails_the_check(tmp_path, capsys):
     head = repository.commit({})
     assert size.main(repository.arguments("0" * 40, head)) == 1
     assert capsys.readouterr().err == "Size check failed: git diff failed.\n"
+
+
+@pytest.mark.parametrize(
+    ("environ", "path"),
+    [({"PATH": "/fictional/bin", "GIT_DIR": "elsewhere"}, "/fictional/bin"), ({}, os.defpath)],
+)
+def test_git_gets_only_a_closed_environment(monkeypatch, tmp_path, environ, path):
+    calls = []
+
+    def run(command, **options):
+        calls.append((command, options))
+        return subprocess.CompletedProcess(command, 0, b"")
+
+    repository = Repository(tmp_path)
+    monkeypatch.setattr(size.subprocess, "run", run)
+    assert size.main(repository.arguments("a" * 40, "b" * 40), environ) == 0
+    [(command, options)] = calls
+    assert command[:3] == ("git", "--git-dir", str(repository.root / ".git"))
+    assert options == {
+        "env": {
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1",
+            "HOME": os.devnull,
+            "PATH": path,
+        },
+        "check": True,
+        "capture_output": True,
+    }
+
+
+def test_the_path_comes_from_the_process_environment_by_default(monkeypatch, tmp_path):
+    seen = []
+    repository = Repository(tmp_path)
+    monkeypatch.setattr(size, "changes", lambda *args: seen.append(args[3]["PATH"]) or [])
+    monkeypatch.setenv("PATH", "/fictional/bin")
+    assert size.main(repository.arguments("a" * 40, "b" * 40)) == 0
+    assert seen == ["/fictional/bin"]
+
+
+@pytest.mark.parametrize("option", ["--git-dir", "--base", "--head", "--settings"])
+def test_every_argument_is_required(tmp_path, capsys, option):
+    arguments = ["--git-dir", "g", "--base", "b", "--head", "h", "--settings", "s"]
+    position = arguments.index(option)
+    del arguments[position : position + 2]
+    with pytest.raises(SystemExit) as stopped:
+        size.main(arguments)
+    assert stopped.value.code == 2
+    assert capsys.readouterr().err.endswith(
+        f"size: error: the following arguments are required: {option}\n"
+    )
