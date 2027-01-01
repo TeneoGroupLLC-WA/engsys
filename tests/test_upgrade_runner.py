@@ -186,6 +186,13 @@ def test_unfinished_reads_the_record_and_assumes_the_worst(monkeypatch, text, fo
     assert paths == [listener.data / "upgrade.json"]
 
 
+def test_a_damaged_upgrade_record_still_marks_the_upgrade_unfinished(monkeypatch, tmp_path):
+    (tmp_path / "upgrade.json").write_bytes(b"\xff")
+    # As root, the command runs without sudo.
+    monkeypatch.setattr(upgrade.os, "geteuid", lambda: 0)
+    assert upgrade.unfinished(item(data=tmp_path)) == {"running": True}
+
+
 def test_mark_writes_a_root_only_record(monkeypatch, tmp_path):
     puts = []
     monkeypatch.setattr(upgrade, "put", lambda *args: puts.append(args))
@@ -201,6 +208,25 @@ def test_changes_installs_an_enabled_loopback(installed):
         "60-engsys-private-loopback.conf",
         loopback.LAUNCHER,
     ]
+
+
+def test_changes_finds_a_collector_that_writes_to_another_directory(installed):
+    old = item({"ENGSYS_METRICS_TEXTFILE_DIR": "/var/old"})
+    installed.texts.update(upgrade.install_metrics.files(old.spec, old.exporter))
+    assert upgrade.changes(old) == []
+    moved = item({"ENGSYS_METRICS_TEXTFILE_DIR": "/var/new"})
+    assert upgrade.changes(moved) == [f"{moved.spec.unit}-metrics.service"]
+
+
+def test_changes_finds_a_missing_or_outdated_collector(installed):
+    enabled = item({"ENGSYS_METRICS_TEXTFILE_DIR": "/var/m"})
+    unit = enabled.spec.unit
+    every = [f"{unit}-metrics.service", f"{unit}-metrics.timer", "metrics.py"]
+    assert upgrade.changes(enabled) == every
+    installed.texts.update(upgrade.install_metrics.files(enabled.spec, enabled.exporter))
+    program = next(path for path in installed.texts if path.name == "metrics.py")
+    installed.texts[program] = "old"
+    assert upgrade.changes(enabled) == ["metrics.py"]
 
 
 @pytest.fixture
@@ -245,6 +271,11 @@ def test_check_accepts_a_registered_listener(checks):
 def test_check_accepts_settings_a_reinstall_can_change(checks):
     upgrade.check(item({"ENGSYS_DNS_RESOLVER": "192.0.2.53", "ENGSYS_FREE_BYTES": "1"}))
     assert checks.log[-1] == ("fw", True)
+
+
+def test_check_refuses_a_bad_textfile_directory(checks):
+    with pytest.raises(InstallError, match="ENGSYS_METRICS_TEXTFILE_DIR"):
+        upgrade.check(item({"ENGSYS_METRICS_TEXTFILE_DIR": "relative"}))
 
 
 UNREGISTERED = (

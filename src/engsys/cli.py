@@ -205,10 +205,8 @@ def report_score(label: str, outcome: tuple[bool, str], minimum: int, stream: Te
     return 0 if passed else 1
 
 
-def minimum_score(name: str, trusted: Path | None) -> int:
-    """Read a threshold from the trusted checkout, or without one from engsys's own."""
-    if trusted is None:
-        return threshold(name)
+def minimum_score(name: str, trusted: Path) -> int:
+    """Read a threshold from the trusted checkout."""
     return threshold(name, trusted / "ci" / "gates.toml")
 
 
@@ -221,7 +219,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
         command = commands.add_parser(name)
         command.add_argument("--report", type=Path, required=True)
         if name == "coverage":
-            command.add_argument("--trusted", type=Path)
+            command.add_argument("--trusted", type=Path, required=True)
     for name in ("mutation", "mutation-score"):
         check = commands.add_parser(name)
         check.add_argument("--report", type=Path, required=True)
