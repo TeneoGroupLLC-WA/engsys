@@ -362,6 +362,29 @@ def test_lock_requirements_do_not_print_an_invalid_dependency_name():
     assert str(caught.value) == "A dependency entry has an invalid name."
 
 
+def test_lock_requirements_name_every_missing_package_from_each_dependency_list():
+    lists = (
+        'dependencies = [{ name = "gamma" }]\noptional-dependencies = { x = [{ name = "delta" }] }'
+    )
+    text = LOCK.replace('name = "beta"\n', f'name = "beta"\n{lists}\n')
+    with pytest.raises(lock_audit.LockError) as caught:
+        lock_audit.requirements(text)
+    assert str(caught.value) == "A dependency has no package entry: delta, gamma"
+
+
+@pytest.mark.parametrize(
+    ("qualifiers", "message"),
+    [
+        ("version = 2", "A dependency entry has an invalid version."),
+        ('source = "pypi"', "A source is not a table."),
+    ],
+)
+def test_lock_requirements_explain_an_invalid_dependency(qualifiers, message):
+    with pytest.raises(lock_audit.LockError) as caught:
+        lock_audit.requirements(beta_entry(qualifiers))
+    assert str(caught.value) == message
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [
