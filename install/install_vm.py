@@ -438,7 +438,8 @@ def check_include(text: str) -> None:
     includes = [index for index, item in enumerate(commands) if item == vm_network.HOST_INCLUDE]
     if not includes or (flushes and includes[-1] < flushes[-1]):
         raise InstallError(
-            f"Add this top-level line to {NFT_CONFIG}, after any flush ruleset: "
+            f"Add this top-level line to {NFT_CONFIG}, after any flush ruleset and before "
+            "the runner include, which stays last: "
             f"{vm_network.HOST_INCLUDE}"
         )
 
