@@ -265,6 +265,7 @@ An operator can set or clear `ENGSYS_FALLBACK_FORCE` in every covered repository
 - A job is taken when GitHub reports a job with the pool's label started in a covered repository, or, for the VM pool, when `engsys_vm_busy` rises.
 - A canary that has not finished by the next canary interval counts as failed, and the monitor cancels it.
 - When `ENGSYS_FALLBACK` is set and the monitor has no record of setting it, for example after its state was lost, it treats every pool as down until each pool's canary passes.
+- A state file that is not valid does not stop the monitor. The monitor renames it to `state.json.invalid`, counts one pass error, and goes on with no record, as after a lost state. Restarts that were still pending are not carried over, so check that file for runs that were cancelled and not rerun.
 - In alert-only mode it runs no canary, so a pool's alert clears once no down condition has held for `RECOVER_SEC`.
 - It reports through its journal and the `engsys_monitor_` metrics in the node exporter's textfile directory: each pool's state and conditions, the repositories with `ENGSYS_FALLBACK` set, pending restarts, pass errors, and each scheduled workflow's last success.
 

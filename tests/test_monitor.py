@@ -1953,6 +1953,41 @@ def test_main_runs_a_pass_and_saves_state_and_metrics(host_files, monkeypatch):
     assert host_files.output.stat().st_mode & 0o777 == 0o644
 
 
+@pytest.mark.parametrize("damaged", [b"{", b"\xff", b"[]"])
+def test_main_sets_an_invalid_state_file_aside_and_runs_the_pass(
+    host_files, monkeypatch, capsys, damaged
+):
+    seen = []
+
+    def run_pass(settings, state, github, *, now, save):
+        seen.append(state)
+        return monitor.Report(now=now, act=False)
+
+    monkeypatch.setattr(monitor, "run_pass", run_pass)
+    host_files.state.write_bytes(damaged)
+    assert monitor.main(argv(host_files), clock=lambda: NOW, make=lambda s: None) == 1
+    assert seen == [monitor.State()]
+    aside = host_files.state.with_name("state.json.invalid")
+    assert aside.read_bytes() == damaged
+    assert monitor.load_state(host_files.state) == monitor.State()
+    assert "engsys_monitor_errors 1\n" in host_files.output.read_text()
+    assert (
+        f"engsys monitor: The monitor state file is invalid: {host_files.state}. "
+        f"Starting with no record. The file is kept as {aside}.\n"
+    ) in capsys.readouterr().err
+    # The next pass has a valid state again.
+    assert monitor.main(argv(host_files), clock=lambda: NOW, make=lambda s: None) == 0
+
+
+def test_main_counts_an_invalid_state_file_with_the_pass_errors(host_files, monkeypatch):
+    monkeypatch.setattr(
+        monitor, "run_pass", lambda *a, now, save: monitor.Report(now=now, act=False, errors=2)
+    )
+    host_files.state.write_text("{")
+    assert monitor.main(argv(host_files), clock=lambda: NOW, make=lambda s: None) == 1
+    assert "engsys_monitor_errors 3\n" in host_files.output.read_text()
+
+
 def test_main_reports_pass_errors(host_files, monkeypatch):
     monkeypatch.setattr(
         monitor, "run_pass", lambda *a, now, save: monitor.Report(now=now, act=True, errors=1)
