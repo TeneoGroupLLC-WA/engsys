@@ -86,6 +86,10 @@ def install(spec: HostSettings, exporter: Path, *, apply: bool) -> None:
     if exporter.resolve() != exporter:
         raise InstallError("The textfile directory must use its canonical path.")
     check_root(exporter, must_exist=True)
+    # Refused in the preview too, which an upgrade runs before it stops the listener.
+    other = CONTROL / f"{spec.registration_key}-metrics"
+    if other.exists() or other.is_symlink():
+        raise InstallError(f"The metrics service name is reserved by a runner: {other}.")
     output = exporter / f"{spec.unit}.prom"
     service = f"{spec.unit}-metrics"
     print(f"{service}.timer → {output}")
@@ -104,9 +108,6 @@ def install(spec: HostSettings, exporter: Path, *, apply: bool) -> None:
         raise InstallError(
             "The metrics settings differ from the prepared runner's scope or storage."
         )
-    other = CONTROL / f"{spec.registration_key}-metrics"
-    if other.exists() or other.is_symlink():
-        raise InstallError(f"The metrics service name is reserved by a runner: {other}.")
     data = COLLECTORS / spec.registration_key
     for path in (data.parent.parent, data.parent, data):
         check_root(path)
