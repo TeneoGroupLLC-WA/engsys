@@ -653,13 +653,14 @@ def exemption_groups(source: str) -> list[tuple[tuple[int, ...], str]]:
     """Return the comment lines and the reason of each exemption.
 
     A range's `start` and `end` comments are one exemption. Its reason is the one that
-    `start` gives, or else the one that `end` gives.
+    `start` gives, or else the one that `end` gives. An `end` closes the latest open
+    `start`, so ranges can nest.
     """
     from libcst import Comment
     from mutmut.mutation.pragma_handling import _parse_pragma_token
 
     groups: list[tuple[tuple[int, ...], str]] = []
-    opened: tuple[int, str] | None = None
+    opened: list[tuple[int, str]] = []
     for token in tokenize.generate_tokens(io.StringIO(source).readline):
         if token.type != tokenize.COMMENT or (reason := exemption_reason(token.string)) is None:
             continue
@@ -668,11 +669,10 @@ def exemption_groups(source: str) -> list[tuple[tuple[int, ...], str]]:
         alone = not token.line[: token.start[1]].strip()
         kind = _parse_pragma_token(Comment(token.string)) if alone else None
         if kind == "start":
-            opened = (row, reason)
+            opened.append((row, reason))
         elif kind == "end" and opened:
-            first, given = opened
+            first, given = opened.pop()
             groups.append(((first, row), reason if given == "no reason given" else given))
-            opened = None
         else:
             groups.append(((row,), reason))
     return groups

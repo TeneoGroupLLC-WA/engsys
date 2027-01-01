@@ -72,6 +72,24 @@ def test_a_range_is_one_exemption_with_one_reason(start, end, reason):
     assert reasons("sample.py", source) == {"x_a": [reason]}
 
 
+def test_each_end_closes_the_latest_open_start():
+    source = (
+        "# pragma: no mutate start - outer\n"
+        "def a(x):\n"
+        "    y = x + 1\n"
+        "    # pragma: no mutate start - inner\n"
+        "    z = y + 2\n"
+        "    # pragma: no mutate end\n"
+        "    return z * 3\n"
+        "\n"
+        "# pragma: no mutate end - outer close\n"
+        "def b(x):\n"
+        "    return x - 5\n"
+    )
+    assert exemption_groups(source) == [((4, 6), "inner"), ((1, 9), "outer")]
+    assert reasons("sample.py", source) == {"x_a": ["inner", "outer"]}
+
+
 def test_a_start_after_code_is_its_own_exemption_as_the_engine_reads_it():
     source = (
         "def a(x):\n"
