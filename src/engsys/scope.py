@@ -10,6 +10,7 @@ scope gives the reason. The release's full run scores every mutant of every file
 from __future__ import annotations
 
 import ast
+import io
 import os
 import re
 import tomllib
@@ -82,33 +83,25 @@ def inside(path: Path, folders: tuple[Path, ...]) -> bool:
     return any(folder in path.parents for folder in folders)
 
 
-def range_marker(line: bytes) -> str | None:
-    """Return start or end for a range marker, read as the engine reads it, or None.
+def engine_lines(source: bytes) -> set[int]:
+    """Return the lines that exemption comments cover, as the mutation engine reads them.
 
-    The engine takes a range marker only from a comment alone on its line, whose first word
-    after "no mutate" is start or end. An inline one is a line exemption.
+    A range or a block can cover a function from a comment outside it.
     """
-    text = line.decode("utf-8", "replace").lstrip("\ufeff").strip()
-    if not text.startswith("#") or "# pragma:" not in text or "no mutate" not in text:
-        return None
-    words = text.partition("no mutate")[2].strip().lstrip(": ").split(",", 1)[0].split()
-    return words[0] if words and words[0] in ("start", "end") else None
+    if not PRAGMA.search(source):
+        return set()
+    # The engine is an optional dependency, which only a file with an exemption needs.
+    import libcst as cst
+    from mutmut.mutation.pragma_handling import PragmaVisitor
 
-
-def ranged_lines(lines: list[bytes]) -> set[int]:
-    """Return the line numbers inside exemption ranges, which may lie outside any function."""
-    covered: set[int] = set()
-    opened = None
-    for number, line in enumerate(lines, 1):
-        mark = range_marker(line)
-        if mark == "start":
-            opened = number
-        elif mark and opened is not None:
-            covered.update(range(opened, number + 1))
-            opened = None
-    if opened is not None:
-        covered.update(range(opened, len(lines) + 1))
-    return covered
+    try:
+        # The engine reads a file as UTF-8, whatever encoding it declares.
+        text = io.TextIOWrapper(io.BytesIO(source), encoding="utf-8").read()
+        visitor = PragmaVisitor("source")
+        cst.MetadataWrapper(cst.parse_module(text)).visit(visitor)
+    except Exception as error:  # noqa: BLE001 - any failure to read leaves the lines unknown
+        raise EvidenceError("The engine cannot read the exemption comments.") from error
+    return visitor.no_mutate_lines | visitor.ignore_node_lines
 
 
 def module_functions(source: bytes) -> tuple[Symbols, str]:
@@ -118,7 +111,7 @@ def module_functions(source: bytes) -> tuple[Symbols, str]:
 
 
 def exemption_marks(source: bytes) -> Symbols:
-    """Return each function's exemption comments and the lines that ranges cover in it."""
+    """Return each function's exemption comments and the lines that they cover in it."""
     return module_units(source)[2]
 
 
@@ -126,7 +119,7 @@ def module_units(source: bytes) -> tuple[Symbols, str, Symbols]:
     """Return the units, the module structure, and each unit's exemption marks."""
     tree = ast.parse(source)
     lines = source.splitlines()
-    covered = ranged_lines(lines)
+    covered = engine_lines(source)
     units: Symbols = {}
     marks: Symbols = {}
 
@@ -141,7 +134,7 @@ def module_units(source: bytes) -> tuple[Symbols, str, Symbols]:
             for number in range(start, end + 1)
             if PRAGMA.search(lines[number - 1])
         ]
-        # A range that starts or ends outside the function can still cover its lines.
+        # A range or a block that starts outside the function can still cover its lines.
         inside = [number - start for number in range(start, end + 1) if number in covered]
         marks[key] = repr(exempt) + repr(inside)
         units[key] = ast.dump(function) + marks[key]
