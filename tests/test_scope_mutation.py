@@ -19,7 +19,12 @@ from engsys.mutation import (
     run,
     strip_exemptions,
 )
-from engsys.scope import changed_functions, changed_sources, exemption_marks
+from engsys.scope import (
+    changed_functions,
+    changed_sources,
+    exemption_marks,
+    renamed_functions,
+)
 from engsys.workspace import git, snapshot_commit
 
 SOURCE = Path("src/engsys")
@@ -576,6 +581,76 @@ def test_an_exemption_moved_within_a_function_counts_in_full(tmp_path):
     root, base, head = exempting_history(tmp_path, before, after)
     found = exemptions(root, "functions", base, head, root)
     assert found == ["src/engsys/sample.py x_a: 2 mutants; reason: new"]
+
+
+KEPT = b"    z = x or y  # pragma: no mutate - old\n"
+BODY = b"def a(x, y):\n" + KEPT + b"    w = z and y\n    return w\n"
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        # The kept exemption moves down a line, and only its reason changes.
+        BODY.replace(KEPT, b"    y = y\n" + KEPT),
+        BODY.replace(b"- old", b"- a better reason"),
+        # The function is renamed, with and without a comment on its header line.
+        BODY.replace(b"def a(", b"def renamed("),
+    ],
+)
+def test_an_exemption_of_the_same_mutants_does_not_count_again(tmp_path, after):
+    root, base, head = exempting_history(tmp_path, BODY, after)
+    assert exemptions(root, "functions", base, head, root) == []
+
+
+def test_only_the_added_exemption_counts(tmp_path):
+    after = BODY.replace(b"w = z and y", b"w = z and y  # pragma: no mutate - new")
+    root, base, head = exempting_history(tmp_path, BODY, after)
+    assert exemptions(root, "functions", base, head, root) == [
+        "src/engsys/sample.py x_a: 2 mutants; reason: old; new"
+    ]
+
+
+def test_an_exemption_moved_to_the_same_text_on_another_line_counts(tmp_path):
+    line = b"    z = x or y\n"
+    marked = b"    z = x or y  # pragma: no mutate - old\n"
+    before = b"def a(x, y):\n" + marked + line + b"    return z\n"
+    after = b"def a(x, y):\n" + line + marked + b"    return z\n"
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head, root) == [
+        "src/engsys/sample.py x_a: 2 mutants; reason: old"
+    ]
+
+
+def test_a_renamed_method_keeps_its_exemption(tmp_path):
+    before = b"class K:\n    def m(self, x, y):\n    " + KEPT + b"        return z\n"
+    root, base, head = exempting_history(tmp_path, before, before.replace(b"def m(", b"def n("))
+    assert exemptions(root, "functions", base, head, root) == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # Two removed functions could each be the source, or two new ones could claim it.
+        (b"def a(x):\n    return x\ndef b(x):\n    return x\n", b"def c(x):\n    return x\n"),
+        (b"def a(x):\n    return x\n", b"def b(x):\n    return x\ndef c(x):\n    return x\n"),
+        # A copy of a function that stays, a changed body, and another class.
+        (b"def a(x):\n    return x\n", b"def a(x):\n    return x\ndef b(x):\n    return x\n"),
+        (b"def a(x):\n    return x\n", b"def b(x):\n    return -x\n"),
+        (
+            b"class K:\n    def a(self):\n        return 1\n",
+            b"class L:\n    def b(self):\n        return 1\n",
+        ),
+    ],
+)
+def test_only_a_plain_rename_is_a_rename(before, after):
+    assert renamed_functions(before, after) == {}
+
+
+def test_a_rename_is_matched_to_its_source():
+    assert renamed_functions(
+        b"def a(x):\n    return x\n\n\ndef k():\n    pass\n",
+        b"def k():\n    pass\n\n\ndef b(x):\n    return x\n",
+    ) == {("", "b"): ("", "a")}
 
 
 def test_a_base_that_the_engine_cannot_read_counts_as_having_no_exemptions(tmp_path):

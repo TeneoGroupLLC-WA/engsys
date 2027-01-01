@@ -115,6 +115,33 @@ def exemption_marks(source: bytes) -> Symbols:
     return module_units(source)[2]
 
 
+def renamed_functions(before: bytes, after: bytes) -> dict[tuple[str, str], tuple[str, str]]:
+    """Map each new function to the only removed function that differs from it in name alone."""
+    old, new = shapes(before), shapes(after)
+    gone = [(key, shape) for key, shape in old.items() if key not in new]
+    added = [(key, shape) for key, shape in new.items() if key not in old]
+    found = {}
+    for key, shape in added:
+        # The owner is part of the shape, so a function does not move between classes.
+        sources = [earlier for earlier, other in gone if other == shape]
+        if len(sources) == 1 and sum(other == shape for _, other in added) == 1:
+            found[key] = sources[0]
+    return found
+
+
+def shapes(source: bytes) -> Symbols:
+    """Return each function's class and syntax tree without its own name."""
+    found: Symbols = {}
+    for node in ast.parse(source).body:
+        owner = node.name if isinstance(node, ast.ClassDef) else ""
+        for member in node.body if isinstance(node, ast.ClassDef) else [node]:
+            if isinstance(member, Function):
+                key = (owner, member.name)
+                member.name = ""
+                found[key] = owner + "." + ast.dump(member)
+    return found
+
+
 def module_units(source: bytes) -> tuple[Symbols, str, Symbols]:
     """Return the units, the module structure, and each unit's exemption marks."""
     tree = ast.parse(source)
