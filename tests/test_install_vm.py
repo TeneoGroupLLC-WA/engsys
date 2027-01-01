@@ -103,6 +103,8 @@ def test_enabled_reads_a_strict_flag():
 
 
 def test_zipapp_bundles_the_modules_and_runs_under_isolated_mode(tmp_path):
+    # Each child compiles the zipped modules, which is slow when they hold mutants.
+    signal.alarm(60)
     data = installer.zipapp(SOURCE)
     assert installer.zipapp(SOURCE) == data
     path = tmp_path / "engsys-vm.pyz"
