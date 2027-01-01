@@ -1219,7 +1219,7 @@ def test_threshold_reads_whole_percentages(tmp_path):
     missing = tmp_path / "missing.toml"
     with pytest.raises(EvidenceError, match="Cannot read") as caught:
         gates.threshold("coverage", missing)
-    assert str(missing) in str(caught.value) and "editable mode" in str(caught.value)
+    assert str(missing) in str(caught.value) and "--trusted" in str(caught.value)
 
 
 # gate

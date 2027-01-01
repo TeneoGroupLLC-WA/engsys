@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -1903,6 +1904,22 @@ def test_runtime_output_preserves_argument_boundaries(monkeypatch):
     assert calls == [(("command", "arg with spaces"), {"text": True})]
 
 
+@pytest.fixture
+def bounded_time():
+    """Fail a test that never ends. A mutant that loops can fill the CI runner's memory."""
+
+    def expired(signum, frame):
+        # Not an Exception, so the code's own error handling can't catch it.
+        pytest.fail("The test ran for 5 seconds: the code under test is looping.")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(5)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.usefixtures("bounded_time")
 def test_both_installers_accept_the_documented_include_order(monkeypatch):
     both = f"flush ruleset\n{vm_network.HOST_INCLUDE}\n{runner.firewall.HOST_INCLUDE}\n"
     swapped = f"flush ruleset\n{runner.firewall.HOST_INCLUDE}\n{vm_network.HOST_INCLUDE}\n"
