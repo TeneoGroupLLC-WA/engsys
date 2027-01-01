@@ -775,10 +775,12 @@ def job(status, labels, created=NOW - 100, started=None):
 
 def add_runs(api, name, queued=(), running=(), jobs=None):
     base = f"/repos/{name}/actions/runs"
-    api.add("GET", f"{base}?status=queued&per_page=100&page=1", {"workflow_runs": list(queued)})
-    api.add(
-        "GET", f"{base}?status=in_progress&per_page=100&page=1", {"workflow_runs": list(running)}
-    )
+    for status, runs in (("queued", queued), ("in_progress", running)):
+        api.add(
+            "GET",
+            f"{base}?status={status}&per_page=100&page=1",
+            {"total_count": len(runs), "workflow_runs": list(runs)},
+        )
     for identifier, items in (jobs or {}).items():
         api.add(
             "GET", f"{base}/{identifier}/jobs?filter=latest&per_page=100&page=1", {"jobs": items}
@@ -1491,6 +1493,51 @@ def run(world, state, chosen=SETTINGS, now=NOW):
 
 def writes(api):
     return [call for call in api.actions() if call[0] != "GET"]
+
+
+def queued_pages(api, total, read):
+    """GitHub's pages for a queued-run list of TOTAL runs, of which it gives READ."""
+    path = "/repos/example-org/alpha/actions/runs?status=queued"
+    for page in range(1, read // 100 + 2):
+        ids = range((page - 1) * 100, min(page * 100, read))
+        api.add(
+            "GET",
+            f"{path}&per_page=100&page={page}",
+            # A page past GitHub's limit reports no runs at all.
+            {"total_count": total if ids else 0, "workflow_runs": [{"id": n} for n in ids]},
+        )
+    return path
+
+
+@pytest.mark.parametrize(
+    ("total", "read", "left_out"),
+    [(1038, 1000, 38), (1001, 1000, 1), (1000, 999, 0), (1001, 1001, 0), (1001, 1002, 0)],
+)
+def test_status_runs_counts_what_github_left_out(total, read, left_out):
+    api = Api()
+    path = queued_pages(api, total, read)
+    runs, missing = monitor.status_runs(client(api), path)
+    assert [item["id"] for item in runs] == list(range(read))
+    assert missing == left_out
+
+
+def test_a_pass_reports_a_run_list_that_github_cut_short(world, monkeypatch, capsys):
+    monkeypatch.setattr(monitor, "FILTERED_LIMIT", 1)
+    base = "/repos/example-org/beta/actions/runs"
+    world.api.add(
+        "GET",
+        f"{base}?status=queued&per_page=100&page=1",
+        {"total_count": 3, "workflow_runs": [run_answer(9)]},
+    )
+    world.api.add("GET", f"{base}/9/jobs?filter=latest&per_page=100&page=1", {"jobs": []})
+    report = run(world, monitor.State())
+    assert report.errors == 1
+    # The pass goes on with the runs that it did read.
+    assert report.pools == {"vm": [], "host": []}
+    assert (
+        "engsys monitor: GitHub left out 2 queued runs of example-org/beta.\n"
+        in capsys.readouterr().err
+    )
 
 
 def test_a_healthy_pass_changes_nothing(world, capsys):
