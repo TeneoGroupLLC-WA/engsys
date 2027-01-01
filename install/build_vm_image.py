@@ -331,7 +331,7 @@ def build(values: dict[str, str], *, apply: bool, source: Path, now: datetime) -
         command(
             "install", "-m", "0640", "-o", "root", "-g", group, str(work), str(target), sudo=True
         )
-    print("Built. To use it, set these and run the VM installer with --apply --restart:")
+    print("Built. To use it, set these and run the VM installer with --apply:")
     print(f"ENGSYS_VM_IMAGE={target}")
     print(f"ENGSYS_VM_IMAGE_SHA256={built}")
     return target
