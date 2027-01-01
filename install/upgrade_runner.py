@@ -308,9 +308,10 @@ def drain(
 
     The listener is paused (frozen) before the last checks, so it cannot take a job, and it
     stays paused for longer than GitHub's job poll. It is stopped only if then neither the
-    host nor GitHub shows a job. It is killed while still paused, because a plain stop first
-    resumes it, and a job GitHub hands over in that moment would be cancelled. A job that
-    GitHub had not yet handed over waits in its queue until the listener is back.
+    host nor GitHub shows a job. It is resumed before it is killed: systemd 259 refuses to
+    stop or resume a unit that was killed while frozen, until the host reboots. A job that
+    GitHub hands over between the resume and the kill is lost. A job that GitHub had not yet
+    handed over waits in its queue until the listener is back.
     """
     if os.geteuid() != 0:
         raise InstallError(
@@ -322,16 +323,13 @@ def drain(
         # A listener that systemd is starting or reloading cannot be paused yet.
         if state(item.service) == "active" and not busy(item.service):
             command("systemctl", "freeze", item.service, sudo=True)
-            killed = False
             try:
                 sleep(item.quiet_sec)
-                if not busy(item.service) and not remote(item):
-                    command("systemctl", "kill", "--signal=SIGKILL", item.service, sudo=True)
-                    killed = True
+                idle = not busy(item.service) and not remote(item)
             finally:
-                if not killed:
-                    command("systemctl", "thaw", item.service, sudo=True)
-            if killed:
+                command("systemctl", "thaw", item.service, sudo=True)
+            if idle:
+                command("systemctl", "kill", "--signal=SIGKILL", item.service, sudo=True)
                 # The kill counts as a failure, so stop also cancels the automatic restart.
                 command("systemctl", "stop", item.service, sudo=True)
                 command("systemctl", "reset-failed", item.service, sudo=True)
