@@ -47,11 +47,11 @@ The deploy log says what stopped. Fix the cause, then run the `--retry` command 
 | What the log shows | What to do |
 | --- | --- |
 | A listener still has a job after `ENGSYS_RUNNER_DRAIN_SEC`. It keeps running unchanged. | Retry at a quieter time, or raise `ENGSYS_RUNNER_DRAIN_SEC`. If that isn't enough, see [a listener that is always busy](#a-listener-that-is-always-busy). |
-| New host job admission code needs every listener stopped, and some have no deploy settings. | Add a `runner-NAME.env` for each listener that the message names, or stop it. One listener's settings are enough to bring in all the others on the host this way. |
+| New host job admission code needs every listener stopped, and some have no deploy settings. | Add a `runner-NAME.env` for each listener that the message names, or stop it when it has no job, and start it again after the deploy. One listener's settings are enough to bring in all the others on the host this way. |
 | A listener stopped on an error. | Read `journalctl --namespace=NAMESPACE -u UNIT`, where NAMESPACE is the unit's `LogNamespace`. Run `sudo systemctl reset-failed UNIT`, and start the unit if it should run. |
 | Publishing files or the sandbox probe failed. | Fix the cause. The retry finishes the upgrade and starts the listeners that were running. |
 | A listener did not start after its upgrade. | Read its journal, fix the cause, and run `sudo systemctl reset-failed UNIT`. The retry starts it. |
-| `systemctl thaw` fails for a listener that an earlier release killed while it was paused. | Reboot the host. systemd 259 can't resume or stop that unit. |
+| `systemctl thaw` fails for a listener that an earlier release killed while it was paused. | When no other listener or VM on the host runs a job, reboot the host. systemd 259 can't resume or stop that unit. |
 
 #### A listener that is always busy
 
