@@ -745,6 +745,65 @@ def test_mutation_arguments_select_explicit_scope_and_preserve_defaults():
     assert cli.arguments(full).scope == "full"
 
 
+R, P, T = Path("r.json"), Path("p.json"), Path("t")
+SCORED = {"report": R, "scope": "full", "base": None, "trusted": T}
+LAYOUT = ["--min-mutants", "1", "--shards-per-job", "2", "--max-jobs", "3"]
+PARSED = [
+    *([name, [], {}] for name in (*cli.PYTHON_CHECKS, "secret-scan", "dependency-audit")),
+    ["runner-target", [], {}],
+    ["unit", ["--report", "r.json"], {"report": R}],
+    ["coverage", ["--report", "r.json", "--trusted", "t"], {"report": R, "trusted": T}],
+    ["mutation", ["--report", "r.json", "--trusted", "t"], SCORED | {"shards": 1, "parallel": 1}],
+    [
+        "mutation",
+        ["--report", "r.json", "--trusted", "t", "--shards", "4", "--parallel", "2"],
+        SCORED | {"shards": 4, "parallel": 2},
+    ],
+    ["mutation-score", ["--report", "r.json", "--trusted", "t"], SCORED],
+    [
+        "mutation-merge",
+        ["--plan", "p.json", "--fragments", "f", "--report", "r.json", "--trusted", "t"],
+        SCORED | {"plan": P, "fragments": Path("f")},
+    ],
+    [
+        "mutation-plan",
+        ["--plan", "p.json", *LAYOUT, "--trusted", "t"],
+        {"plan": P, "scope": "auto", "base": None, "trusted": T}
+        | {"min_mutants": 1, "shards_per_job": 2, "max_jobs": 3},
+    ],
+    [
+        "mutation-job",
+        ["--plan", "p.json", "--job", "0", "--shards-per-job", "2", "--report", "r.json"],
+        {"plan": P, "job": 0, "shards_per_job": 2, "report": R},
+    ],
+    ["config", [], {"env_file": None, "example": False, "deployed": False}],
+    [
+        "config",
+        ["--env-file", "r.json", "--example"],
+        {"env_file": R, "example": True, "deployed": False},
+    ],
+    ["config", ["--deployed"], {"env_file": None, "example": False, "deployed": True}],
+]
+
+
+@pytest.mark.parametrize(("name", "options", "expected"), PARSED)
+def test_each_command_parses_its_options(name, options, expected):
+    assert vars(cli.arguments([name, *options])) == {"check": name, **expected}
+
+
+@pytest.mark.parametrize(
+    ("name", "options"),
+    [(name, options) for name, options, _ in PARSED if options and name != "config"],
+)
+def test_each_required_option_is_required(name, options, capsys):
+    for at in range(0, len(options), 2):
+        if options[at] in ("--shards", "--parallel"):
+            continue
+        with pytest.raises(SystemExit):
+            cli.arguments([name, *options[:at], *options[at + 2 :]])
+        assert f"required: {options[at]}" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "command",
     [
