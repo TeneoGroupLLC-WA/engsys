@@ -1,6 +1,6 @@
 # Install the host runner
 
-The pilot runs on an existing Ubuntu host. Use a repository-scoped registration for an approved private repository. Public repositories use the [VM runner pool](vm-runners.md), which costs more for each job but gives each one its own kernel. A public repository can also run default-branch jobs on a host listener in a dedicated organization runner group. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. Install `libarchive-tools` on Ubuntu 26.04.
+A host listener runs on an existing Ubuntu host. With engsys's workflows, it runs only the data checks, which read files with trusted tools from the default branch. Every job that executes a repository's code runs on the [VM runner pool](vm-runners.md), in public and private repositories alike ([decision 6](architecture.md#decision-6--run-untrusted-jobs-in-single-use-vms)). The [routing guard](ci-cd.md) sends jobs to a host listener only for an organization repository. A repository under a personal account runs on GitHub-hosted runners, so a listener registered to one gets no jobs from these workflows. An operator runs the Python installer and supplies sudo for host provisioning. The runner listens as a direct `systemd` service under its dedicated Linux UID and primary GID. Use a supported Ubuntu 24.04 or 26.04 x86-64 host with `nft`, Git, CA certificates, and the pinned runner's Linux libraries installed. Install `libarchive-tools` on Ubuntu 26.04.
 
 On Ubuntu 26.04, the installer puts `bsdtar` first on the executable search path used by the listener and its jobs. Systemd's `RestrictSUIDSGID` blocks `openat2`, which Ubuntu 26.04's GNU tar uses to extract nested files. Use options supported by `bsdtar` when a job uses `tar` on that release. The sandbox probe extracts a nested archive with the runner's search path and checks that the pinned runner and scanner start. [systemd documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RestrictSUIDSGID=)
 
@@ -12,7 +12,7 @@ PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --apply
 PYTHONPATH=src python3 -B -m install.install_runner --env-file .env --register
 ```
 
-`--apply` installs the pinned files and starts the UID-scoped egress policy so a transient unit can verify the sandbox. `--register` checks the prepared settings and repeats that probe before asking for the short-lived token and starting the listener. Confirm that the repository writers are trusted. For a repository-scoped pilot, confirm the repository is private and fork workflows are disabled. For a public pilot, follow the organization-group setup below before obtaining a token.
+`--apply` installs the pinned files and starts the UID-scoped egress policy so a transient unit can verify the sandbox. `--register` checks the prepared settings and repeats that probe before asking for the short-lived token and starting the listener. Confirm that the repository writers are trusted. For a repository-scoped pilot, confirm the repository is private and fork workflows are disabled. For a public repository, follow the organization-group setup below before obtaining a token.
 
 If you are upgrading an installed runner to Ubuntu 26.04 or prepared a 26.04 runner before the installer selected `bsdtar`, install `libarchive-tools` and add the link in the existing runner's control directory. Substitute the lowercase GitHub owner for `example-org`. Skip creating the link if it already points to `/usr/bin/bsdtar`. A running service will find the link on its next job.
 
@@ -21,51 +21,19 @@ sudo apt-get install libarchive-tools
 sudo ln -sT /usr/bin/bsdtar /etc/engsys/runners/example-org/tar
 ```
 
-## Enroll a public repository through an organization group
+## Enroll a repository through an organization group
 
-Prefer the [VM runner pool](vm-runners.md) for public repositories. Use a host listener only for default-branch jobs, when the VM overhead matters more than a separate kernel.
+Use this for an organization repository, public or private. Its host listener runs only the data checks.
 
-Create a dedicated organization runner group. Select just the enrolled repository and allow public access on that group. Restrict workflows to the reviewed workflows that use the group, each as `OWNER/REPO/.github/workflows/NAME.yml@refs/heads/DEFAULT-BRANCH`, and verify the default branch is protected. Keep pull request workflows on GitHub-hosted runners or, when enabled, on the separate [VM runner pool](vm-runners.md#routing-for-a-public-repository). [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
+Create a dedicated organization runner group. Select just the enrolled repository. For a public repository, allow public access on that group. Keep public and private repositories in separate groups and on separate listeners. Restrict workflows to the reviewed workflows that use the group, each as `OWNER/REPO/.github/workflows/NAME.yml@refs/heads/DEFAULT-BRANCH`, and verify the default branch is protected. Keep every job that executes the pull request's code off this group. Such jobs run on the [VM runner pool](vm-runners.md#routing-for-a-public-repository) or on GitHub-hosted runners. [GitHub runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
 Set `ENGSYS_GITHUB_RUNNER_GROUP` in the host's settings and the repository's Actions variables. Set the `ENGSYS_RUNNER_LABEL` Actions variable. Use the organization's runner registration token for the configured group. Confirm the runner appears in that group before dispatching the workflow.
 
-## Protect the CI definition when pull requests use the runner
+## Keep pull request code off a listener
 
-For a `pull_request` run, GitHub uses the workflow from the PR's merge commit. A PR from a branch in the same repository can edit the workflow and every guard inside it, such as event, author, or label checks, and the edited copy runs. In-file checks only stop mistakes by people who cannot change the file. A runner group restricted to a workflow on the default branch does not match a PR ref, so it does not allow PR runs. [GitHub pull request events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+Don't route a job that executes a pull request's code to a host listener, in a private repository either. For a `pull_request` run, GitHub uses the workflow from the pull request's merge commit, so a branch can edit the workflow and every guard inside it. The control is the runner group's workflow restriction: a group limited to reviewed workflows on the default branch does not match a pull request's ref. [GitHub pull request events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) · [Trust boundary](architecture.md#decision-2--protect-the-host-and-control-what-can-queue)
 
-Route same-repository PRs to the runner only in a private repository that meets the [trust boundary](architecture.md#decision-2--protect-the-host-and-control-what-can-queue). Protect the CI definition with three layers:
-
-1. **Push ruleset.** Restrict the workflow directory and CI tooling paths with a push ruleset. GitHub enforces it before any workflow runs, so a PR cannot weaken it. Give bypass only to the repository role trusted to maintain CI, such as **Maintain** or **Admin**, and the App that publishes CI changes. Push rulesets apply to private and internal repositories and their fork networks. If the repository is public or its plan lacks push rulesets, keep PR workflows off the persistent runner: use GitHub-hosted runners or the [VM runner pool](vm-runners.md). [Push rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-file-paths)
-2. **Hosted routing for CI changes.** The consumer workflow's routing job sends a PR that changes a CI path to the hosted fallback. A reviewed CI change runs on the self-hosted runner only after it reaches the default branch. The consumer repository owns this job. [Consumer workflow](technical-design.md)
-3. **Required CI-change gate.** A required hosted check fails when a PR changes a CI path. The change can merge only through a deliberate maintainer bypass. Auto-merge waits only for required checks, so make this check required. Give the maintainer role a pull request bypass on the default-branch ruleset.
-
-Only the push ruleset is outside a PR's reach. The routing job and the gate live in files a PR could edit if the ruleset were missing. The gate acts at merge time, after the PR's own CI has run, so it does not protect the runner by itself.
-
-The writers of the repository are the real trust boundary. Anyone who can push a branch can run code on the runner through tests and build scripts, even when CI paths are locked. Keep **Run workflows from fork pull requests** disabled, as the [trust boundary](architecture.md#decision-2--protect-the-host-and-control-what-can-queue) requires. If fork runs are ever allowed, run them on GitHub-hosted runners or the [VM runner pool](vm-runners.md) and require approval for fork pull request workflows. [Fork pull request settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)
-
-A modified PR workflow can read every secret available to PR runs. Store a routing credential, such as a read-only App key that checks whether a runner is online, in an environment limited to the default branch. PR runs then cannot use it, so PR routing must work without it, for example by routing to the hosted fallback. The remaining risk is a compromised bypass account, App credential, or repository administrator, since administrators can edit or delete the ruleset. [Deployment environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
-
-Create the ruleset under the repository's **Settings > Rules > Rulesets**, or send this body to `POST /repos/OWNER/REPO/rulesets`. A push ruleset needs no branch conditions. Replace the paths with the repository's CI paths, and take the role and App IDs from the repository's existing rulesets or the GitHub UI. [Repository rules API](https://docs.github.com/en/rest/repos/rules)
-
-```json
-{
-  "name": "Protect CI definition",
-  "target": "push",
-  "enforcement": "active",
-  "bypass_actors": [
-    {"actor_type": "RepositoryRole", "actor_id": 0, "bypass_mode": "always"},
-    {"actor_type": "Integration", "actor_id": 0, "bypass_mode": "always"}
-  ],
-  "rules": [
-    {
-      "type": "file_path_restriction",
-      "parameters": {"restricted_file_paths": [".github/workflows/**", "tools/ci/**"]}
-    }
-  ]
-}
-```
-
-Replace the zero placeholder IDs before sending the body.
+A repository-scoped registration has no runner group, so it has no such restriction. Anyone who can push a branch to that repository can edit a workflow to name the listener's label and run code on the host. This is true under a personal account too. Move such a listener to a restricted organization group, or retire it. Until then, keep any push ruleset that protects it.
 
 ## Prepare the host firewall
 
@@ -124,7 +92,7 @@ Create only the pilot directory initially. The installer stages program files an
 1. **Preview.** Read the owner-only settings file and show the runner name, repository, paths, identity, and resource limits. Verify the mount, UUID, available storage, and the proposed UID and GID. Refuse symlinks, unexpected ownership, and storage paths outside the validated mount. An existing identity can be reused when the installer has a root-owned record and the configured UID, GID, home, and group membership still match. Inspect GitHub for a registration already using the intended label. If replacing a registration, drain it, retain bounded diagnostics, and confirm its removal before creating the replacement.
 2. **Install.** Verify pinned runner and scan-tool releases and install under the validated runner directory. Create a non-login account with a private primary group. Populate the tree behind a root-only directory and hand off the writable subtrees when the copy is complete. Bind the root-owned unit to the mount. Check its UUID and writable state at startup and periodically while the listener runs. Apply CPU, memory, task, and log limits, and configure the free-space reserve. Verify the service's read and write boundaries and network access before enrollment. [systemd unit dependencies](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
 3. **Register.** Prompt the operator for a short-lived registration token from the approved repository or organization. Deliver it through the configurator's protected input, keeping it out of arguments, history, and logs. Register the dedicated label and disable automatic binary updates for the checksum-pinned package. The root-owned control directory records the attempt before the configurator starts. The listener requires a ready marker written after the credentials have been sealed. Keep GitHub App keys, operator SSH keys, and deployment credentials outside the service's accessible paths. If a registration is interrupted, reconcile its GitHub entry and locally staged credential state before clearing the attempt marker. If credentials are sealed and the service fails to start, inspect the named service and policy journal before restarting. [GitHub runner registration](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
-4. **Start and smoke-test.** Confirm the runner is online and its label exactly matches `ENGSYS_RUNNER_LABEL` in GitHub. Set the mutation variables in the [configuration contract](configuration.md) from the runner's measured capacity. Verify the automatic run on protected `main` or dispatch the reviewed workflow manually. Check the exact checkout SHA, distinct check results, the hosted gate, and no more shard workers in one mutation job than `ENGSYS_MUTATION_SHARDS_PER_JOB`. Require the gates on `main` after verifying their names and source. [Promotion](deployment.md#protect-the-deployment-branch) to `prod` requires only the verifier's check.
+4. **Start and smoke-test.** Confirm the runner is online and its label exactly matches `ENGSYS_RUNNER_LABEL` in GitHub. Open a test pull request, and check that its data checks run on the listener and that no job that executes its code does. Require the gates on `main` after verifying their names and source. [Promotion](deployment.md#protect-the-deployment-branch) to `prod` requires only the verifier's check.
 
 ## Verify before expanding
 
