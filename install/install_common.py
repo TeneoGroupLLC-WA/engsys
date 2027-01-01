@@ -222,7 +222,9 @@ def download(url: str, target: Path, expected: str | None = None) -> None:
     if not url.startswith("https://"):
         raise InstallError("Artifact downloads require HTTPS.")
     opener = urllib.request.build_opener(HttpsRedirects())
-    with opener.open(url, timeout=60) as source, target.open("wb") as output:
+    # Some download services refuse the default Python user agent.
+    request = urllib.request.Request(url, headers={"User-Agent": "engsys"})
+    with opener.open(request, timeout=60) as source, target.open("wb") as output:
         shutil.copyfileobj(source, output)
     if expected is not None:
         verify(target, expected)
