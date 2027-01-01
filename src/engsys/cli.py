@@ -205,13 +205,23 @@ def report_score(label: str, outcome: tuple[bool, str], minimum: int, stream: Te
     return 0 if passed else 1
 
 
+def minimum_score(name: str, trusted: Path | None) -> int:
+    """Read a threshold from the trusted checkout, or without one from engsys's own."""
+    if trusted is None:
+        return threshold(name)
+    return threshold(name, trusted / "ci" / "gates.toml")
+
+
 def arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="engsys")
     commands = parser.add_subparsers(dest="check", required=True)
     for name in (*PYTHON_CHECKS, "secret-scan", "dependency-audit"):
         commands.add_parser(name)
     for name in ("unit", "coverage"):
-        commands.add_parser(name).add_argument("--report", type=Path, required=True)
+        command = commands.add_parser(name)
+        command.add_argument("--report", type=Path, required=True)
+        if name == "coverage":
+            command.add_argument("--trusted", type=Path)
     for name in ("mutation", "mutation-score"):
         check = commands.add_parser(name)
         check.add_argument("--report", type=Path, required=True)
@@ -263,8 +273,7 @@ def execute(args: argparse.Namespace, root: Path) -> int:
                 raise EvidenceError("Deployed settings come from the job environment.")
             validate_routing(dict(os.environ), deployed=True)
         else:
-            checkout = Path(__file__).resolve().parents[2]
-            path = args.env_file or checkout / (".env.example" if args.example else ".env")
+            path = args.env_file or root / (".env.example" if args.example else ".env")
             values = read_env(path, example=args.example)
             validate_runner(values)
             if args.example:
@@ -278,7 +287,7 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         if args.check == "unit":
             return unit(root, args.report.resolve(), identity)
         identity = replace(identity, attempt=os.getenv("ENGSYS_COVERAGE_ATTEMPT", identity.attempt))
-        minimum = threshold("coverage")
+        minimum = minimum_score("coverage", args.trusted)
         score, files = coverage_evidence(args.report, identity)
         coverage = score.evaluate(minimum)
         code = report_score("Coverage", coverage, minimum, sys.stdout)
@@ -314,8 +323,12 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         fragments = mutation.run_job(root, planned, args.job, args.shards_per_job, mutmut)
         write_json(args.report, {"fragments": [mutation.fragment_data(f) for f in fragments]})
         return 0
-    if args.check == "mutation-merge":
+    # A report is removed and the threshold read first, so a missing or invalid setting
+    # fails before a long run and leaves no report from an earlier one.
+    if args.check != "mutation-score":
         args.report.unlink(missing_ok=True)
+    minimum = minimum_score("mutation", args.trusted)
+    if args.check == "mutation-merge":
         planned = mutation.load_plan(read_json(args.plan))
         fragments = [
             mutation.load_fragment(object_data(item))
@@ -331,7 +344,6 @@ def execute(args: argparse.Namespace, root: Path) -> int:
         score = mutation_result(results, identity, args.scope, args.base)
         write_json(args.report, results)
     elif args.check == "mutation":
-        args.report.unlink(missing_ok=True)
         identity = mutation.check_identity(root, args.scope, args.base)
         results = mutation.run(
             root, args.scope, args.base, args.shards, args.parallel, mutmut, args.trusted
@@ -341,7 +353,6 @@ def execute(args: argparse.Namespace, root: Path) -> int:
     else:
         results = read_json(args.report)
         score = mutation.score_report(root, results, args.scope, args.base, args.trusted)
-    minimum = threshold("mutation")
     if args.scope == "full":
         return report_score("Mutation", score.evaluate(minimum), minimum, sys.stdout)
     # A pull request names every mutant left and every exemption in its scope, even when it

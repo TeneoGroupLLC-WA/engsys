@@ -54,7 +54,7 @@ def initialize_mutation_checkout(root):
 def add_settings(root):
     """Give a fixture engsys's own settings, and every folder that they name."""
     checkout = Path(__file__).resolve().parents[1]
-    for name in ("pyproject.toml", "ci/engsys.toml"):
+    for name in ("pyproject.toml", "ci/engsys.toml", "ci/gates.toml"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         copyfile(checkout / name, root / name)
     for folder in ("src/engsys", "install", "tests"):
