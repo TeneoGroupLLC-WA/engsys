@@ -380,7 +380,7 @@ def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
     output.write_text("stale")
 
     def run(root, scope, base, shards, parallel, invoke, trusted):
-        assert root == tmp_path and trusted is None
+        assert root == tmp_path and trusted == Path("default")
         assert not output.exists()
         assert (scope, base, shards, parallel) == ("full", None, 1, 1)
         assert invoke(tmp_path, ("bad",)) == 9
@@ -393,7 +393,7 @@ def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(mutation, "run", run)
     monkeypatch.setattr(cli, "python", python)
-    assert cli.main(["mutation", "--report", str(output)]) == 0
+    assert cli.main(["mutation", "--report", str(output), "--trusted", "default"]) == 0
     assert read_json(output) == mutation_report(tmp_path)
     assert capsys.readouterr().out == "Mutation: 85.00% (17/20), required 85% — PASS\n"
 
@@ -425,16 +425,16 @@ def test_only_a_verified_changed_scope_may_be_empty(
 ):
     root, base, source = mutation_checkout
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", scope, base, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", scope, base, 1, root)
     empty = plan_report(plan, "killed")
     monkeypatch.setattr(mutation, "run", lambda *args: empty)
-    args = ["--scope", scope, "--base", base, "--report", str(path)]
+    args = ["--scope", scope, "--base", base, "--report", str(path), "--trusted", str(root)]
     assert cli.main(["mutation", *args]) == 0
     assert cli.main(["mutation-score", *args]) == 0
 
     source.write_text("def adjust(value):\n    return value + 2\n")
     commit(root)
-    changed = mutation.make_plan(root, tmp_path / "changed", scope, base, 1)
+    changed = mutation.make_plan(root, tmp_path / "changed", scope, base, 1, root)
     assert changed.shards
     write_json(path, empty | {"identity": asdict(changed.identity), "revision": changed.revision})
     assert cli.main(["mutation-score", *args]) == 2
@@ -459,11 +459,12 @@ def test_a_pull_request_may_leave_one_surviving_mutant(tmp_path, mutation_checko
     source.write_text("def adjust(value):\n    return value + 2\n")
     commit(root)
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1, root)
     report, names = survivors(plan, 1)
     assert 1 < len(names) <= 6
     write_json(path, report)
     args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    args += ["--trusted", str(root)]
     assert cli.main(args) == 0
     killed = len(names) - 1
     assert capsys.readouterr().out == (
@@ -498,9 +499,10 @@ def test_one_exempted_mutant_and_no_survivor_passes_and_is_named(
     root, base, source = mutation_checkout
     exempting(root, source, "    return scaled + 2\n")
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1, root)
     write_json(path, survivors(plan, 0)[0])
     args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    args += ["--trusted", str(root)]
     assert cli.main(args) == 0
     out = capsys.readouterr().out
     assert EXEMPTED.search(out)
@@ -515,11 +517,12 @@ def test_exemptions_are_read_from_the_scored_commit_not_the_files_on_disk(
     root, base, source = mutation_checkout
     exempting(root, source, "    return scaled + 2\n")
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1, root)
     write_json(path, survivors(plan, 0)[0])
     # An uncommitted edit removes the exemption on disk. The scored commit still has it.
     source.write_text("def adjust(value):\n    scaled = value * 2\n    return scaled + 2\n")
     args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    args += ["--trusted", str(root)]
     assert cli.main(args) == 0
     assert EXEMPTED.search(capsys.readouterr().out)
 
@@ -528,11 +531,12 @@ def test_an_exempted_mutant_uses_up_the_one_survivor_allowance(tmp_path, mutatio
     root, base, source = mutation_checkout
     exempting(root, source, "    return scaled + 2\n")
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1, root)
     report, names = survivors(plan, 1)
     assert 100 * (len(names) - 1) < 85 * len(names)
     write_json(path, report)
     args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    args += ["--trusted", str(root)]
     assert cli.main(args) == 1
     out = capsys.readouterr().out
     assert f"Mutation: survived: {names[0]}\n" in out
@@ -547,11 +551,12 @@ def test_an_exempted_mutant_and_a_survivor_pass_on_the_score_and_both_are_named(
     body = "".join(f"    scaled = scaled + {n} - {n} * {n}\n" for n in range(2, 7))
     exempting(root, source, body + "    return scaled\n")
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1, root)
     report, names = survivors(plan, 1)
     assert 100 * (len(names) - 1) >= 85 * len(names)
     write_json(path, report)
     args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    args += ["--trusted", str(root)]
     assert cli.main(args) == 0
     out = capsys.readouterr().out
     assert f"Mutation: survived: {names[0]}\n" in out
@@ -564,12 +569,13 @@ def test_a_timeout_is_not_a_survivor_that_the_allowance_covers(tmp_path, mutatio
     source.write_text("def adjust(value):\n    return value + 2\n")
     commit(root)
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", "functions", base, 1, root)
     report, names = survivors(plan, 1)
     report["findings"] = {names[0]: "timeout"}
     report["survived"], report["timeout"] = 0, 1
     write_json(path, report)
     args = ["mutation-score", "--scope", "functions", "--base", base, "--report", str(path)]
+    args += ["--trusted", str(root)]
     assert cli.main(args) == 1
     out = capsys.readouterr().out
     assert f"Mutation: timeout: {names[0]}\n" in out
@@ -579,11 +585,11 @@ def test_a_timeout_is_not_a_survivor_that_the_allowance_covers(tmp_path, mutatio
 def test_a_release_scores_one_surviving_mutant_like_any_other(tmp_path, mutation_checkout, capsys):
     root, _, _ = mutation_checkout
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1, root)
     report, names = survivors(plan, 1)
     assert 100 * (len(names) - 1) < 85 * len(names)
     write_json(path, report)
-    assert cli.main(["mutation-score", "--report", str(path)]) == 1
+    assert cli.main(["mutation-score", "--report", str(path), "--trusted", str(root)]) == 1
     assert capsys.readouterr().out.endswith("required 85% — FAIL\n")
 
 
@@ -592,10 +598,10 @@ def test_mutation_score_reports_failure_and_rejects_a_truncated_plan(
 ):
     root, _, _ = mutation_checkout
     path = tmp_path / "report.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 2)
+    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 2, root)
     report = plan_report(plan, "survived")
     write_json(path, report)
-    args = ["mutation-score", "--report", str(path)]
+    args = ["mutation-score", "--report", str(path), "--trusted", str(root)]
     assert cli.main(args) == 1
     assert f"Mutation: 0.00% (0/{report['total']}), required 85% — FAIL" in capsys.readouterr().out
 
@@ -633,7 +639,7 @@ def test_report_argument_is_required(command, capsys):
 
 
 def test_mutation_arguments_select_explicit_scope_and_preserve_defaults():
-    defaults = cli.arguments(["mutation", "--report", "mutation.json"])
+    defaults = cli.arguments(["mutation", "--report", "mutation.json", "--trusted", "main"])
     assert (defaults.scope, defaults.base, defaults.shards, defaults.parallel) == (
         "full",
         None,
@@ -642,10 +648,30 @@ def test_mutation_arguments_select_explicit_scope_and_preserve_defaults():
     )
     parsed = cli.arguments(
         ["mutation", "--report", "result.json", "--base", "a" * 40, "--scope", "functions"]
+        + ["--trusted", "main"]
     )
     assert parsed.report == Path("result.json") and parsed.base == "a" * 40
     assert parsed.scope == "functions"
-    assert cli.arguments(["mutation", "--scope", "full", "--report", "report.json"]).scope == "full"
+    full = ["mutation", "--scope", "full", "--report", "report.json", "--trusted", "main"]
+    assert cli.arguments(full).scope == "full"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["mutation", "--report", "r.json"],
+        ["mutation-score", "--report", "r.json"],
+        ["mutation-merge", "--plan", "p.json", "--fragments", "f", "--report", "r.json"],
+        ["mutation-plan", "--plan", "p.json", "--min-mutants", "1"]
+        + ["--shards-per-job", "1", "--max-jobs", "1"],
+    ],
+)
+def test_the_mutation_commands_require_a_trusted_checkout(command, capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.arguments(command)
+    assert error.value.code == 2
+    assert "the following arguments are required: --trusted\n" in capsys.readouterr().err
+    assert cli.arguments([*command, "--trusted", "main"]).trusted == Path("main")
 
 
 def test_missing_executable_is_an_error(monkeypatch, capsys):
@@ -690,11 +716,12 @@ def test_coverage_allows_retry_of_only_the_threshold_check(tmp_path, monkeypatch
 def test_scoring_rejects_mutation_report_after_local_edit(tmp_path, mutation_checkout):
     root, _, _ = mutation_checkout
     path = tmp_path / "mutation.json"
-    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1)
+    plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1, root)
     write_json(path, plan_report(plan, "killed"))
-    assert cli.main(["mutation-score", "--report", str(path)]) == 0
+    score = ["mutation-score", "--report", str(path), "--trusted", str(root)]
+    assert cli.main(score) == 0
     (root / ".env.example").write_text("ENGSYS_TEST=new-value\n")
-    assert cli.main(["mutation-score", "--report", str(path)]) == 2
+    assert cli.main(score) == 2
 
 
 def test_cli_validates_deployed_values_without_an_env_file(tmp_path, monkeypatch, capsys):
