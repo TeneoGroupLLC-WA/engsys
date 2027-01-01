@@ -660,6 +660,7 @@ def test_the_gateway_must_be_reachable_directly_on_the_uplink(network, hop):
     [
         ("activating", True, None),
         ("reloading", True, None),
+        ("refreshing", True, None),
         ("failed", False, None),
         ("", False, "The state of systemd-networkd could not be read."),
         ("unknown", False, "The state of systemd-networkd could not be read."),
@@ -673,6 +674,14 @@ def test_networkd_state_decides_whether_its_settings_matter(network, state, chec
     assert problems == ([problem] if problem else [])
     read = any(call[0] == net.SYSTEMD_ANALYZE for call in host.calls)
     assert read is checked
+
+
+def test_networkd_is_asked_about_its_own_unit_and_settings_file(network):
+    host = Host()
+    host.networkd = KEEP
+    assert net.uplink_conflicts(network, host) == []
+    assert (net.SYSTEMCTL, "is-active", "systemd-networkd.service") in host.calls
+    assert (net.SYSTEMD_ANALYZE, "cat-config", "systemd/networkd.conf") in host.calls
 
 
 OFF = "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n"
@@ -694,6 +703,17 @@ OFF = "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n"
         (KEEP + "ManageForeignRoutes=\n", False),
         ("[Network]\n" + OFF + "# a note \\\n", True),
         (KEEP + "SpeedMeter=yes\n", True),
+        # Another setting does not end the search for the two.
+        ("[Network]\nSpeedMeter=yes\n" + OFF, True),
+        # A comment of either kind may end with a backslash.
+        (KEEP + "; a note \\\n", True),
+        # Only a line in brackets names a section.
+        ("[Network]\nLogTarget=a]\n" + OFF, True),
+        # The value is everything after the first "=".
+        (KEEP + "ManageForeignRoutes=yes=no\n", False),
+        # Every spelling of off that the check accepts.
+        (KEEP.replace("= no", "= 0"), True),
+        (KEEP.replace("= no", "= off"), True),
     ],
 )
 def test_networkd_settings_are_refused_in_doubt(network, text, ok):
