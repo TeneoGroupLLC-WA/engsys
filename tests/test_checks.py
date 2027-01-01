@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_config import VALID
-from test_scope_mutation import commit, initialize_mutation_checkout
+from test_scope_mutation import add_settings, commit, initialize_mutation_checkout
 
 from engsys import cli, evidence, mutation
 from engsys.evidence import MUTATION_STATES, EvidenceError, read_json, write_json
@@ -126,6 +126,18 @@ def test_config_mode_keeps_file_values_out_of_output(tmp_path, capsys):
     assert cli.main(["config", "--env-file", str(path)]) == 0
     assert capsys.readouterr().out == "Runner settings: PASS\n"
     assert cli.main(["config", "--example"]) == 0
+
+
+@pytest.mark.parametrize(("arguments", "name"), [([], ".env"), (["--example"], ".env.example")])
+def test_config_reads_the_settings_of_the_current_folder(
+    tmp_path, monkeypatch, capsys, arguments, name
+):
+    body = Path(".env.example").read_text() if arguments else VALID
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["config", *arguments]) == 2
+    (tmp_path / name).write_text(body)
+    (tmp_path / name).chmod(0o600)
+    assert cli.main(["config", *arguments]) == 0
 
 
 @pytest.mark.parametrize(
@@ -374,10 +386,77 @@ def mutation_report(directory, scope="full", base=None):
     }
 
 
+def write_gates(checkout, coverage, mutants):
+    (checkout / "ci").mkdir(parents=True, exist_ok=True)
+    text = f"[thresholds]\ncoverage = {coverage}\nmutation = {mutants}\n"
+    (checkout / "ci" / "gates.toml").write_text(text)
+
+
+@pytest.mark.parametrize("command", ["coverage", "mutation"])
+@pytest.mark.parametrize("settings", [None, "[thresholds]\n"])
+def test_a_trusted_checkout_without_a_valid_threshold_fails(
+    tmp_path, monkeypatch, capsys, command, settings
+):
+    trusted = tmp_path / "default"
+    if settings is not None:
+        write_gates(trusted, 90, 85)
+        (trusted / "ci" / "gates.toml").write_text(settings)
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "report.json"
+    write_json(
+        path,
+        {
+            "schema": "engsys-coverage/1",
+            "identity": asdict(checkout_identity(tmp_path)),
+            "covered": 10,
+            "total": 10,
+        },
+    )
+    monkeypatch.setattr(mutation, "run", lambda *_: pytest.fail("it must fail before the run"))
+    assert cli.main([command, "--report", str(path), "--trusted", str(trusted)]) == 2
+    assert f"{command}: ERROR:" in capsys.readouterr().err
+    assert path.exists() == (command == "coverage")
+
+
+@pytest.mark.parametrize("command", ["coverage", "mutation-score", "mutation-merge"])
+def test_a_score_uses_the_trusted_threshold(tmp_path, monkeypatch, mutation_checkout, command):
+    root, _, _ = mutation_checkout
+    trusted = tmp_path / "default"
+    add_settings(trusted)
+    path = tmp_path / "report.json"
+    args = [command, "--report", str(path), "--trusted", str(trusted)]
+    if command == "coverage":
+        evidence = {"schema": "engsys-coverage/1", "identity": asdict(checkout_identity(root))}
+        write_json(path, evidence | {"covered": 19, "total": 20})
+        passing, failing = (95, 100), (96, 100)
+    else:
+        plan = mutation.make_plan(root, tmp_path / "plan", "full", None, 1, trusted)
+        # One of two mutants survives, so engsys's own threshold would fail this score.
+        killed, survived = plan.shards[0]
+        fragment = mutation.Fragment(plan.digest(), 0, {killed: "killed", survived: "survived"})
+        passing, failing = (100, 50), (100, 51)
+        if command == "mutation-score":
+            write_json(path, mutation.merge(plan, [fragment]))
+        else:
+            plan_file = tmp_path / "plan.json"
+            write_json(plan_file, mutation.plan_data(plan))
+            fragments = tmp_path / "fragments"
+            fragments.mkdir()
+            data = {"fragments": [mutation.fragment_data(fragment)]}
+            write_json(fragments / "job.json", data)
+            args += ["--plan", str(plan_file), "--fragments", str(fragments)]
+    write_gates(trusted, *passing)
+    assert cli.main(args) == 0
+    write_gates(trusted, *failing)
+    assert cli.main(args) == 1
+
+
 def test_mutation_command_writes_verified_report(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("GITHUB_SHA", raising=False)
     output = tmp_path / "report.json"
     output.write_text("stale")
+    write_gates(tmp_path / "default", 90, 85)
 
     def run(root, scope, base, shards, parallel, invoke, trusted):
         assert root == tmp_path and trusted == Path("default")
