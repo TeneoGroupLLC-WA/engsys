@@ -17,7 +17,6 @@ from collections import Counter
 from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
-from difflib import SequenceMatcher
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -535,7 +534,7 @@ def event_scope(root: Path, environ: dict[str, str]) -> tuple[str, str | None]:
 
 
 # What a mutant changes, as mutant_changes describes it.
-Change = tuple[tuple[tuple[str, ...], int, int, tuple[str, ...]], ...]
+Change = tuple[tuple[str, ...], int, int, tuple[str, ...]]
 
 
 def strip_exemptions(source: str, keep: Collection[int] = ()) -> str:
@@ -674,8 +673,9 @@ def exempted_changes(name: str, source: str) -> dict[str, Counter[Change]]:
 def mutant_changes(name: str, source: str) -> dict[str, Counter[Change]]:
     """Describe each mutant by the lines that it changes, whatever the function's name.
 
-    The lines are the syntax tree's, so comments and layout add nothing. A line also carries
-    which one it is of the lines with the same text, and how many there are.
+    The lines are the syntax tree's, so comments and layout add nothing. The change is all
+    between the first and the last line that differ. Its first line also carries which one it
+    is of the lines with the same text, and how many there are.
     """
     from mutmut.mutation.file_mutation import mutate_file_contents
 
@@ -698,19 +698,23 @@ def mutant_changes(name: str, source: str) -> dict[str, Counter[Change]]:
         if key not in originals:
             originals[key] = lines(f"{key}__mutmut_orig")
         old, new = originals[key], lines(mutant)
-        matcher = SequenceMatcher(None, old, new, False)
-        change = tuple(
-            (
-                tuple(old[first:last]),
-                old[:first].count(old[first]) if first < len(old) else 0,
-                old.count(old[first]) if first < len(old) else 0,
-                tuple(new[start:stop]),
-            )
-            for tag, first, last, start, stop in matcher.get_opcodes()
-            if tag != "equal"
+        first = common_start(old, new)
+        after = common_start(old[first:][::-1], new[first:][::-1])
+        anchor = old[first : first + 1]
+        change = (
+            tuple(old[first : len(old) - after]),
+            old[:first].count(anchor[0]) if anchor else 0,
+            old.count(anchor[0]) if anchor else 0,
+            tuple(new[first : len(new) - after]),
         )
         found.setdefault(key, Counter())[change] += 1
     return found
+
+
+def common_start(old: list[str], new: list[str]) -> int:
+    """Return how many lines the two lists share at their start."""
+    pairs = enumerate(zip(old, new, strict=False))
+    return next((index for index, (a, b) in pairs if a != b), min(len(old), len(new)))
 
 
 def exemption_groups(source: str) -> list[tuple[tuple[int, ...], str]]:

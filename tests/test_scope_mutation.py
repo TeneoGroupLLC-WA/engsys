@@ -593,13 +593,31 @@ BODY = b"def a(x, y):\n" + KEPT + b"    w = z and y\n    return w\n"
         # The kept exemption moves down a line, and only its reason changes.
         BODY.replace(KEPT, b"    y = y\n" + KEPT),
         BODY.replace(b"- old", b"- a better reason"),
-        # The function is renamed, with and without a comment on its header line.
+        # The function is renamed.
         BODY.replace(b"def a(", b"def renamed("),
     ],
 )
 def test_an_exemption_of_the_same_mutants_does_not_count_again(tmp_path, after):
     root, base, head = exempting_history(tmp_path, BODY, after)
     assert exemptions(root, "functions", base, head, root) == []
+
+
+def test_a_rename_keeps_an_exemption_on_the_header_line(tmp_path):
+    before = b"def a(x=1):  # pragma: no mutate - old\n    return x\n"
+    root, base, head = exempting_history(tmp_path, before, before.replace(b"def a(", b"def b("))
+    assert exemptions(root, "functions", base, head, root) == []
+
+
+def test_an_exemption_moved_to_another_of_several_equal_lines_counts(tmp_path):
+    plain, false = b"    yield True\n", b"    yield False\n"
+    old = b"    yield True  # pragma: no mutate - old\n"
+    new = b"    yield True  # pragma: no mutate - new\n"
+    before = b"def f():\n" + plain + false + old + plain * 3
+    after = b"def f():\n" + false + new + plain * 4
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head, root) == [
+        "src/engsys/sample.py x_f: 1 mutants; reason: new"
+    ]
 
 
 def test_only_the_added_exemption_counts(tmp_path):
