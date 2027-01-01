@@ -328,9 +328,21 @@ def build(values: dict[str, str], *, apply: bool, source: Path, now: datetime) -
             checked_report(command(VIRT_CAT, "-a", str(work), REPORT, sudo=True, capture=True)),
             end="",
         )
-        command(
-            "install", "-m", "0640", "-o", "root", "-g", group, str(work), str(target), sudo=True
-        )
+        # Another build may have taken the name since the check above. Copy beside the
+        # target, then link: a link never replaces a file, and the name never holds part
+        # of an image.
+        part = f"{target}.{stage.name}.part"
+        try:
+            command("install", "-m", "0640", "-o", "root", "-g", group, str(work), part, sudo=True)
+            try:
+                command("ln", "-T", part, str(target), sudo=True)
+            except subprocess.CalledProcessError:
+                raise InstallError(
+                    f"Cannot place the image at {target}. If another build took that name, "
+                    "run the build again in a minute."
+                ) from None
+        finally:
+            command("rm", "-f", part, sudo=True)
     print("Built. To use it, set these and run the VM installer with --apply:")
     print(f"ENGSYS_VM_IMAGE={target}")
     print(f"ENGSYS_VM_IMAGE_SHA256={built}")
