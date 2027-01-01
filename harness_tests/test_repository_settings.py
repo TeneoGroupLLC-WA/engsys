@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from engsys import gates
@@ -56,3 +57,10 @@ def test_gitleaks_pin_matches_the_runner_installer():
 
     assert install_tool.VERSION == install_runner.GITLEAKS_VERSION == data_lane.GITLEAKS_VERSION
     assert install_tool.SHA256 == install_runner.GITLEAKS_SHA256
+
+
+def test_the_mutation_extra_pins_the_engine_that_engsys_is_tested_with():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    engine = [item for item in data["dependency-groups"]["dev"] if item.startswith("mutmut")]
+    assert len(engine) == 1 and engine[0].startswith("mutmut==")
+    assert data["project"]["optional-dependencies"]["mutation"] == engine

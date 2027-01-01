@@ -349,6 +349,11 @@ name = "engsys"
 version = "0.1.0"
 source = { editable = "." }
 
+[package.optional-dependencies]
+mutation = [
+    { name = "mutmut", marker = "sys_platform != 'win32'" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "bandit" },
@@ -362,6 +367,8 @@ dev = [
 ]
 
 [package.metadata]
+requires-dist = [{ name = "mutmut", marker = "sys_platform != 'win32' and extra == 'mutation'", specifier = "==3.10.0" }]
+provides-extras = ["mutation"]
 
 [package.metadata.requires-dev]
 dev = [
