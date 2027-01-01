@@ -46,6 +46,8 @@ SCRAPE_BYTES = 16 << 20
 OPENSSL = "/usr/bin/openssl"
 PAGE = 100
 MAX_PAGES = 100
+# GitHub gives at most this many results for a run list filtered by status.
+FILTERED_LIMIT = 1000
 # Restarted runs are remembered, so a rerun that waits again is not cancelled again.
 REMEMBER = 500
 VARIABLE = "ENGSYS_FALLBACK"
@@ -470,6 +472,25 @@ class Jobs:
     started: dict[str, float] = field(default_factory=dict)
     # Runs with a job that waits for a self-hosted runner.
     waiting: list[dict[str, Any]] = field(default_factory=list)
+    # One message for each run list that GitHub cut short.
+    short: list[str] = field(default_factory=list)
+
+
+def status_runs(github: GitHub, path: str) -> tuple[list[Any], int]:
+    """The runs of the status-filtered list at PATH, and how many GitHub left out."""
+    totals: list[int] = []
+
+    def fetch(page: str) -> list[Any]:
+        found = github.call("GET", page)
+        totals.append(int(found["total_count"]))
+        runs: list[Any] = found["workflow_runs"]
+        return runs
+
+    runs = every_page(fetch, path)
+    # A page past the limit reports no runs at all, so take the largest total. Below the limit,
+    # a difference only means that runs changed between two pages.
+    total = max(totals)
+    return runs, max(total - len(runs), 0) if total > FILTERED_LIMIT else 0
 
 
 def scan(github: GitHub, repositories: list[str], labels: set[str]) -> Jobs:
@@ -478,7 +499,10 @@ def scan(github: GitHub, repositories: list[str], labels: set[str]) -> Jobs:
         base = f"/repos/{name}/actions/runs"
         runs: dict[int, Any] = {}
         for status in ("queued", "in_progress"):
-            for run in github.pages(f"{base}?status={status}", "workflow_runs"):
+            listed, left_out = status_runs(github, f"{base}?status={status}")
+            if left_out:
+                jobs.short.append(f"GitHub left out {left_out} {status} runs of {name}.")
+            for run in listed:
                 runs[int(run["id"])] = run
         for identifier, run in runs.items():
             found = github.pages(f"{base}/{identifier}/jobs?filter=latest", "jobs")
@@ -986,6 +1010,10 @@ def run_pass(
         report.errors = 1
         return report
     report.repositories = len(repositories)
+    # The runs that were read still count: a list this long is itself a sign of an outage.
+    for message in jobs.short:
+        warn(message)
+        report.errors += 1
     for pool in settings.pools:
         pool_state = state.pools.setdefault(pool.name, PoolState())
         texts = [read(url) for url in pool.endpoints]
