@@ -1262,6 +1262,14 @@ def test_pending_reloads_a_new_image_and_restarts_for_a_new_image_folder(install
     assert installer.pending(VALUES | moved, SOURCE) == "restart"
 
 
+def test_installed_text_marks_a_damaged_file_as_present(monkeypatch, tmp_path):
+    damaged = tmp_path / "damaged"
+    damaged.write_bytes(b"\xff\xfe")
+    # As root, the command runs without sudo.
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 0)
+    assert installer.installed_text(damaged) == "\ufffd"
+
+
 def test_installed_text_and_digest_read_quietly_as_root(monkeypatch):
     seen = []
 
