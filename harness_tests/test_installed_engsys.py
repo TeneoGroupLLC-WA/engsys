@@ -14,7 +14,8 @@ SAMPLE = "def alpha(x):\n    return x + 5\n\n\ndef beta(x):\n    return x - 2\n"
 CHANGED = SAMPLE.replace("x + 5", "x + 9")
 STRONG = (
     "from lib.sample import alpha, beta\n\n\n"
-    "def test_sample():\n    assert alpha(1) == 10\n    assert beta(5) == 3\n"
+    # beta runs unchecked, so its mutants would survive and show if the run scored it.
+    "def test_sample():\n    assert alpha(1) == 10\n    beta(5)\n"
 )
 # The base commit's test, which holds before the change.
 BEFORE = STRONG.replace("== 10", "== 6")

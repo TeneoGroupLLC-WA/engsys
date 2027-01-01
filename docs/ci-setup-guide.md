@@ -314,6 +314,8 @@ In this example the code is in `lib/` and its tests are in `checks/`.
    source = ["lib"]
    ```
 
+   The starter's `Threshold changes` check reads only `ci/thresholds.json`, so it doesn't protect the thresholds in `ci/gates.toml`: a pull request that lowers them passes it. Only a required maintainer's approval for `ci/**` protects them.
+
 ### The jobs
 
 Every job that scores installs engsys from a checkout of the default branch in `trusted/`, with that branch's lockfile, and reads the settings there. The pull request is checked out into `subject/` with its full history, and the command runs inside it. So a pull request can't change the pin, the engine or a threshold for its own score.
@@ -329,6 +331,7 @@ Every job that scores installs engsys from a checkout of the default branch in `
 - Install `trusted/` with `uv sync --locked --dev --project trusted`.
 - `mutation-plan` prints `scope`, `base`, `mutants` and `jobs` for the later jobs. Leave out `--base` when `base` is empty.
 - When `jobs` is `[]`, `mutation-merge` still runs. Create the empty folder of job reports first.
+- Pass `--scope full` to `mutation-plan` on every event but a pull request, and still run every job. Without it, a push to the default branch fails or scores only what the push changed. A release needs the full score, and the starter's release check passes only a push run whose jobs all passed.
 - On a pull request, `mutation-plan` needs the merge commit checked out, and the event's head and base commits in `ENGSYS_PR_HEAD_SHA` and `ENGSYS_PR_BASE_SHA`.
 - Make the gate pass only if each job ran and passed. Let `Mutation tests` be skipped only when `jobs` is `[]`.
 
