@@ -205,6 +205,20 @@ def test_a_test_waits_for_a_slot_until_its_time_limit(boot, settings):
     assert answer(controller) == ("not run", "No test VM could start: limit.")
 
 
+def test_a_test_request_stops_no_running_job(boot):
+    controller, github, launcher, _ = boot()
+    controller.limits.write_text(json.dumps({"generated": START, "limits": {"vm": 1}}))
+    test_vm_controller.running(controller, launcher, 0, 5)
+    github.status = {5: True}
+    job = controller.slots[0].name
+    controller.tick(START)
+    controller.tick(START)
+    assert launcher.stopped == [] and github.removed == []
+    assert list(controller.slots) == [0] and controller.slots[0].name == job
+    # The test waits for the slot.
+    assert launcher.tokens == [] and not controller.answer.exists()
+
+
 def test_a_full_pool_starts_no_test(boot):
     controller, *_ = boot()
     controller.settings = replace(controller.settings, maximum=0)
