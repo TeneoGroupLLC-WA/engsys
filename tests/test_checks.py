@@ -53,10 +53,89 @@ def test_local_coverage_identity_tracks_source_tests_and_lockfile(tmp_path, monk
     assert checkout_identity(tmp_path) != after
     marker = tmp_path / "src" / "alias.py"
     marker.symlink_to(module)
-    with pytest.raises(EvidenceError, match="inside the checkout"):
+    with pytest.raises(EvidenceError, match=r"^Coverage inputs must stay inside the checkout\.$"):
         checkout_identity(tmp_path)
     monkeypatch.setenv("GITHUB_SHA", "ci-revision")
     assert checkout_identity(tmp_path).revision == "ci-revision"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "src/nested/module.py",
+        "install/nested/module.py",
+        "ci/nested/module.py",
+        "ci/settings.toml",
+        "ci/settings.ini",
+        "tests/nested/test_module.py",
+        "harness_tests/nested/test_module.py",
+        "pyproject.toml",
+        "uv.lock",
+        ".python-version",
+        ".env.example",
+        "conftest.py",
+    ],
+)
+def test_local_coverage_identity_covers_the_fixed_list(tmp_path, monkeypatch, name):
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("value = 3\n")
+    before = checkout_identity(tmp_path)
+    path.write_text("value = 4\n")
+    assert checkout_identity(tmp_path) != before
+
+
+OWN_FOLDERS = """[mutation]
+source_folders = ["app"]
+test_folders = ["specs"]
+also_copy = ["fixtures", "notes.txt"]
+"""
+
+
+def own_folders_checkout(root, monkeypatch):
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    (root / "ci").mkdir()
+    (root / "ci" / "engsys.toml").write_text(OWN_FOLDERS)
+
+
+@pytest.mark.parametrize(
+    "name", ["app/main.py", "specs/nested/test_main.py", "fixtures/data.json", "notes.txt"]
+)
+def test_local_coverage_identity_covers_a_repositorys_own_folders(tmp_path, monkeypatch, name):
+    own_folders_checkout(tmp_path, monkeypatch)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("value = 3\n")
+    before = checkout_identity(tmp_path)
+    path.write_text("value = 4\n")
+    assert checkout_identity(tmp_path) != before
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "app/report.json",
+        "fixtures/__pycache__/data.pyc",
+        "fixtures/.pytest_cache/state",
+        "elsewhere/main.py",
+    ],
+)
+def test_local_coverage_identity_leaves_out_other_files(tmp_path, monkeypatch, name):
+    own_folders_checkout(tmp_path, monkeypatch)
+    (tmp_path / "fixtures").mkdir()
+    before = checkout_identity(tmp_path)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("value = 3\n")
+    assert checkout_identity(tmp_path) == before
+
+
+def test_local_coverage_identity_rejects_invalid_settings(tmp_path, monkeypatch):
+    own_folders_checkout(tmp_path, monkeypatch)
+    (tmp_path / "ci" / "engsys.toml").write_text("[mutation]\n")
+    with pytest.raises(EvidenceError, match="needs one"):
+        checkout_identity(tmp_path)
 
 
 @pytest.mark.parametrize("external", [False, True])
