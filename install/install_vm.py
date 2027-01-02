@@ -49,6 +49,8 @@ LEGACY_UDEV = Path("/etc/udev/rules.d/60-engsys-vm-kvm.rules")
 DRAIN_POLL_SEC = 15
 # How long the controller may take to confirm a drain: a few of its passes.
 DRAIN_ACK_SEC = 120
+# A test boot waits for a slot and then runs, each within the controller's limit.
+TEST_WAIT_SEC = 2 * vm_controller.TEST_SEC + DRAIN_ACK_SEC
 NETWORK_UNIT = "engsys-vm-network.service"
 CONTROLLER_UNIT = "engsys-vm.service"
 WANTS = "multi-user.target.wants"
@@ -260,6 +262,56 @@ def drain(
                 f"sudo rm -f {vm_controller.DRAIN}."
             ) from None
         raise InstallError(f"{reason} The pool takes jobs again; nothing was changed.") from None
+
+
+def test_image(
+    image: Path,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    token: str | None = None,
+) -> None:
+    """Have the controller boot one VM from the image with no job. Raise unless it passed."""
+    if not image.is_absolute():
+        raise InstallError("Give --test-image an absolute path.")
+    if not controller_active():
+        raise InstallError(f"Start {CONTROLLER_UNIT} before testing an image.")
+    digest = installed_digest(image)
+    if not digest:
+        raise InstallError(f"The image {image} could not be read.")
+    token = token or secrets.token_hex(16)
+    request = json.dumps({"image": str(image), "sha256": digest, "token": token})
+    answer = vm_controller.TEST.with_name(vm_controller.TEST.name + ".result")
+    deadline = clock() + TEST_WAIT_SEC
+    try:
+        command(
+            "install",
+            "-m",
+            "0600",
+            "/dev/stdin",
+            str(vm_controller.TEST),
+            stdin=request,
+            sudo=True,
+            capture=True,
+        )
+        while True:
+            try:
+                found = json.loads(installed_text(answer))
+            except ValueError:
+                found = {}
+            if found.get("token") == token:
+                break
+            if clock() >= deadline:
+                raise InstallError(
+                    "Test boot not run: the controller did not answer. It may predate test "
+                    "boots; otherwise check its journal."
+                )
+            sleep(DRAIN_POLL_SEC)
+    finally:
+        # Withdrawing the request also stops a test VM that still runs.
+        command("rm", "-f", "--", str(vm_controller.TEST), sudo=True)
+    if found.get("result") != "pass" or found.get("sha256") != digest:
+        raise InstallError(f"Test boot {found.get('result')}: {found.get('reason')}")
+    print(f"Test boot passed: {image} with SHA-256 {digest}.")
 
 
 def controller_active() -> bool:
@@ -787,12 +839,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="with --restart, restart at once, ending running VM jobs",
     )
+    parser.add_argument(
+        "--test-image",
+        type=Path,
+        help="boot one VM from this image with no job, and change nothing",
+    )
     args = parser.parse_args(argv)
+    if args.test_image and (args.apply or args.restart):
+        parser.error("--test-image applies alone")
     if args.now and not args.restart:
         parser.error("--now applies only with --restart")
     try:
         guard_operator()
         require_ubuntu("24.04", "26.04")
+        if args.test_image:
+            test_image(args.test_image)
+            return 0
         install(
             settings(args.env_file),
             apply=args.apply,

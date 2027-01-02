@@ -37,6 +37,26 @@ Build the base image from a checksum-verified cloud image, the pinned and checks
 
 Each VM gets `ENGSYS_VM_MEMORY_MIB` of fixed memory, `ENGSYS_VM_VCPUS` virtual CPUs, and an overlay that can grow to `ENGSYS_VM_DISK_GIB`. Enable virtio-balloon free page reporting so the guest returns freed pages to the host while the job runs. Set `CPUWeight=` on the VM units so that host services and host runner jobs keep their share under contention. [virtio-balloon free page reporting](https://docs.kernel.org/mm/free_page_reporting.html)
 
+## Test boot of a new image
+
+Before you switch to a new image, boot one VM from it with no job. This changes no setting and switches nothing. Put the image in the current image's folder, then run, with the controller active:
+
+```bash
+PYTHONPATH=src python3 -B -m install.install_vm --env-file .env --test-image /path/to/new-image.qcow2
+```
+
+The installer writes the path, the image's SHA-256 and a random token to `/run/engsys-vm-test`, which only root can read, and waits. The controller boots the image in one of its own slots, with the same admission limits, account checks and network drift check as a job VM. The test VM takes the next free slot before queued jobs, and no running VM is stopped for it. It registers no runner. Its seed disk holds the token in `engsys/test`. The guest reads the seed, grows the disk, configures the network and starts the container engine as usual. Then it runs the runner program only to print its version, as `runner`, opens a verified TLS connection to `api.github.com`, prints `engsys-vm-test-passed` and the token on its console, and powers off.
+
+The controller writes the result, with the token and the digest, to `/run/engsys-vm-test.result`. The command exits with status 0 only on a pass:
+
+- **pass:** the VM ended by itself, systemd reports success, and the slot's console in the VM journal holds the line with this token.
+- **fail:** anything else, such as the VM reaching its 10-minute limit, a missing line, an unreadable journal, a controller restart, a digest that doesn't match, or an image outside the current image's folder. An image built before test boots never prints the line.
+- **not run:** the pool is draining, or no slot was free for 10 minutes.
+
+When the installer stops waiting, it removes the request, and the controller stops a test VM that still runs. A failed test adds nothing to `engsys_vm_deaths_total`. A test VM counts in `engsys_vm_running`.
+
+The test shows that the image boots, reaches GitHub and can start the runner program. It doesn't show that a job passes. The token guards against reading an old result. It is no defense against a hostile image, which can read the token from its seed.
+
 ## Network
 
 Each VM connects through its own tap device, `engsys-vmt<N>`, to the bridge `engsys-vmbr`, with port isolation and no MAC learning between VMs. Each tap has a static forwarding entry for its guest's MAC address and receives no flooded unknown-unicast or multicast frames, so a guest cannot see traffic meant for another slot. The bridge has an operator-chosen private IPv4 subnet, `ENGSYS_VM_SUBNET`, from /16 to /27. The host takes the subnet's first address, and slot N takes the address N + 2. It must not overlap any route on the host or any `ENGSYS_PRIVATE_NETWORKS` range. The seed disk assigns each guest a static address, so the host runs no DHCP service for the bridge. The host masquerades guest traffic. A bridge table pins each tap to its slot's MAC and IPv4 address and drops other protocols, so a guest cannot pose as another guest. A dedicated inet table applies these rules:

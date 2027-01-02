@@ -47,6 +47,15 @@ DRAIN = Path("/run/engsys-vm-drain")
 DRAIN_ACK = DRAIN.with_name(DRAIN.name + ".ack")
 # A request older than a VM's lifetime and this margin was abandoned by its installer.
 DRAIN_STALE_SEC = 600
+# The installer asks for a test boot of a new image here. The controller answers beside it.
+TEST = Path("/run/engsys-vm-test")
+# How long a test waits for a slot, and how long its VM may run.
+TEST_SEC = 600
+# The guest's console line when its test passed, followed by the request's token.
+TEST_PASSED = "engsys-vm-test-passed"
+# A test VM registers no runner, so its seed holds this in place of a configuration.
+TEST_CONFIG = "TEST"
+TOKEN = re.compile(r"[0-9a-f]{32}")
 PROC = Path("/proc")
 API = "https://api.github.com"
 POOL = "vm"
@@ -586,8 +595,19 @@ class Launcher(Protocol):
     """
 
     def start(
-        self, slot: int, name: str, config: str, memory_mib: int, disk_gib: int, image: Path
+        self,
+        slot: int,
+        name: str,
+        config: str,
+        memory_mib: int,
+        disk_gib: int,
+        image: Path,
+        test: str = "",
     ) -> None: ...
+
+    def console_holds(self, slot: int, line: str, since: float) -> bool:
+        """Whether the slot's VM printed the line on its console since the given time."""
+        ...
 
     def network_problems(self) -> list[str]: ...
 
@@ -621,11 +641,14 @@ class Slot:
     assigned: bool = False
     removed_at: float | None = None
     stopped: bool = False
+    # For a test boot, the request's token and the image's SHA-256. It has no runner.
+    test: str = ""
+    digest: str = ""
 
     @property
     def waiting(self) -> bool:
         """The VM can still take a queued job."""
-        return not (self.assigned or self.stopped or self.removed_at is not None)
+        return not (self.test or self.assigned or self.stopped or self.removed_at is not None)
 
 
 def write_atomic(path: Path, content: str, mode: int = 0o600) -> None:
@@ -696,6 +719,9 @@ def load_state(path: Path, legacy_owner: str | None = None) -> dict[int, Slot]:
                     "to the organization that served those VMs."
                 )
             record = record | {"organization": legacy_owner}
+        if isinstance(record, dict):
+            # Only a test boot's record holds these.
+            record = {"test": "", "digest": ""} | record
         if not isinstance(record, dict) or set(record) != {item.name for item in fields(Slot)}:
             raise ValueError("The VM state file has an invalid slot.")
         slot = Slot(**record)
@@ -711,6 +737,8 @@ def load_state(path: Path, legacy_owner: str | None = None) -> dict[int, Slot]:
                 for value in (slot.memory_mib, slot.disk_gib, slot.idle_sec, slot.lifetime_sec)
             )
             or type(slot.assigned) is not bool
+            or not isinstance(slot.test, str)
+            or not isinstance(slot.digest, str)
             or type(slot.stopped) is not bool
             or not (slot.removed_at is None or moment(slot.removed_at))
             or not re.fullmatch(r"[0-9]{1,2}", index)
@@ -719,6 +747,37 @@ def load_state(path: Path, legacy_owner: str | None = None) -> dict[int, Slot]:
             raise ValueError("The VM state file has an invalid slot.")
         slots[int(index)] = slot
     return slots
+
+
+@dataclass(frozen=True)
+class TestRequest:
+    image: Path
+    sha256: str
+    token: str
+    asked: float
+
+
+def read_request(path: Path) -> TestRequest | None:
+    """Return the installer's test request, or None without a usable one."""
+    try:
+        asked = path.stat().st_mtime
+        data = json.loads(path.read_text(encoding="utf-8"))
+        image, sha256, token = Path(data["image"]), data["sha256"], data["token"]
+        if not DIGEST.fullmatch(sha256) or not TOKEN.fullmatch(token):
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not image.is_absolute() or ".." in image.parts:
+        return None
+    return TestRequest(image, sha256, token, asked)
+
+
+def answered(path: Path) -> str:
+    """The token of the last test result, or nothing."""
+    try:
+        return str(json.loads(path.read_text(encoding="utf-8"))["token"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
 
 
 def read_limit(path: Path, now: float, stale_after: float) -> int | None:
@@ -799,6 +858,7 @@ class Controller:
         state: Path = STATE,
         limits: Path = LIMITS,
         drain: Path = DRAIN,
+        request: Path = TEST,
         clock: Callable[[], float] = time.time,
         memory: Callable[[], int] = available_bytes,
         free_disk: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free,
@@ -811,6 +871,8 @@ class Controller:
         self.state = state
         self.limits = limits
         self.drain = drain
+        self.request = request
+        self.answer = request.with_name(request.name + ".result")
         self.clock = clock
         self.memory = memory
         self.free_disk = free_disk
@@ -855,6 +917,10 @@ class Controller:
         # When each organization whose registration failed may register again. Meanwhile
         # the other organizations' jobs still start.
         self.paused: dict[str, float] = {}
+        # Test VMs that an earlier controller started. Their tests fail.
+        self.interrupted = {slot.name for slot in self.slots.values() if slot.test}
+        # How each ended test VM did, by name, until its result is written.
+        self.verdicts: dict[str, str] = {}
         if loaded:
             # Record the owner given to records from before slots named theirs, so a later
             # change of the default organization cannot reassign them.
@@ -862,6 +928,10 @@ class Controller:
 
     def save(self) -> None:
         records = {str(index): asdict(slot) for index, slot in sorted(self.slots.items())}
+        for record in records.values():
+            # Keep a job's record as an earlier controller reads it.
+            if not record["test"]:
+                del record["test"], record["digest"]
         orphans = {str(runner): owner for runner, owner in sorted(self.orphans.items())}
         write_atomic(self.state, json.dumps({"slots": records, "orphans": orphans}, sort_keys=True))
 
@@ -926,16 +996,21 @@ class Controller:
                     f"Slot {index} is free; reconciliation removes runner {slot.name} "
                     f"once GitHub allows it: {error}"
                 )
+        if slot.test:
+            problem = self.verdicts.pop(slot.name, f"The test VM was torn down: {reason}.")
+            if reason != "withdrawn":
+                self.conclude(slot.test, slot.digest, "fail" if problem else "pass", problem)
         del self.slots[index]
         self.reported.discard(slot.name)
         self.save()
-        Counters.bump(self.counters.teardowns, reason)
+        if not slot.test:
+            Counters.bump(self.counters.teardowns, reason)
         self.log(f"Slot {index} torn down: {reason}.")
 
     def observe(self, now: float) -> None:
         changed = False
         for index, slot in sorted(self.slots.items()):
-            if slot.runner is None and not slot.stopped:
+            if slot.runner is None and not slot.stopped and not slot.test:
                 # Reconciliation decides whether a pending registration exists.
                 continue
             known = False
@@ -965,9 +1040,17 @@ class Controller:
                 continue
             if slot.stopped:
                 reason = "retry"
+            elif slot.name in self.interrupted:
+                reason = "restart"
             elif not active:
                 reason = "exited"
-                self.inspect(index)
+                if slot.test:
+                    # Before the teardown, which forgets how the unit ended. Judge once: a
+                    # retried teardown must not turn a failure into a pass.
+                    if slot.name not in self.verdicts:
+                        self.verdicts[slot.name] = self.judge(index)
+                else:
+                    self.inspect(index)
             elif age >= slot.lifetime_sec:
                 reason = "lifetime"
             elif known and not slot.assigned and age >= slot.idle_sec:
@@ -994,6 +1077,93 @@ class Controller:
             Counters.bump(self.counters.deaths, result)
             during = " during a job" if self.slots[index].assigned else ""
             self.log(f"The VM in slot {index} died{during}: {result}.")
+
+    def judge(self, index: int) -> str:
+        """Why the ended test VM failed, or nothing when it passed."""
+        slot = self.slots[index]
+        try:
+            result = self.launcher.outcome(index)
+            if result != "success":
+                return f"The test VM ended with {result}."
+            line = f"{TEST_PASSED} {slot.test}"
+            if not self.launcher.console_holds(index, line, slot.started):
+                return "The test VM's console does not hold the line of a passed test."
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return f"How the test VM ended is unknown: {error}"
+        return ""
+
+    def conclude(self, token: str, digest: str, result: str, reason: str) -> None:
+        """Write a test's result for the installer."""
+        content = {"token": token, "sha256": digest, "result": result, "reason": reason}
+        try:
+            write_atomic(self.answer, json.dumps(content, sort_keys=True))
+        except OSError as error:
+            self.log(f"The test result was not written: {error}")
+        self.log(f"Test boot: {result}. {reason}".rstrip())
+
+    def test(self) -> None:
+        """Boot the image the installer asks to test, in the next free slot."""
+        request = read_request(self.request)
+        token = request.token if request else ""
+        for index, slot in sorted(self.slots.items()):
+            if slot.test and slot.test != token:
+                self.teardown(index, "withdrawn")
+        if (
+            request is None
+            or self.stopping
+            or answered(self.answer) == token
+            or any(slot.test == token for slot in self.slots.values())
+        ):
+            return
+
+        def end(result: str, reason: str) -> None:
+            self.conclude(token, request.sha256, result, reason)
+
+        def wait(reason: str) -> None:
+            if reason == "draining" or self.clock() - request.asked > TEST_SEC:
+                end("not run", f"No test VM could start: {reason}.")
+
+        # A reload keeps the old image when the folder changes, so a pass there proves nothing.
+        if request.image.parent != self.settings.image.parent:
+            return end("fail", "The image is outside the current image's folder.")
+        free = set(range(self.settings.maximum)) - set(self.slots)
+        reason = self.admit(self.clock()) if free else "limit"
+        if reason:
+            return wait(reason)
+        image = request.image.resolve()
+        if not self.image_check(image, request.sha256):
+            return end("fail", "The image does not match its SHA-256.")
+        # Check admission again after the slow image check.
+        now = self.clock()
+        reason = self.admit(now)
+        if reason:
+            return wait(reason)
+        index = min(free)
+        name = f"{self.settings.prefix}{index}-{secrets.token_hex(4)}"
+        self.slots[index] = Slot(
+            runner=None,
+            name=name,
+            organization=self.settings.organizations[0],
+            started=now,
+            memory_mib=self.settings.memory_mib,
+            disk_gib=self.settings.disk_gib,
+            idle_sec=TEST_SEC,
+            lifetime_sec=TEST_SEC,
+            test=token,
+            digest=request.sha256,
+        )
+        self.save()
+        record = self.slots[index]
+        try:
+            self.launcher.start(
+                index, name, TEST_CONFIG, record.memory_mib, record.disk_gib, image, token
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            self.verdicts[name] = f"The test VM failed to boot: {error}"
+            self.teardown(index, "boot")
+            return None
+        self.log(f"Slot {index} started a test boot.")
+        return None
 
     def admit(self, now: float, exclude: int | None = None) -> str | None:
         """Return why another VM cannot start now, or None when it can."""
@@ -1130,7 +1300,7 @@ class Controller:
         pending = {
             (slot.organization.lower(), slot.name): index
             for index, slot in self.slots.items()
-            if slot.runner is None
+            if slot.runner is None and not slot.test
         }
         tracked = {(slot.organization.lower(), slot.name) for slot in self.slots.values()}
         # Registered names by organization, for the organizations whose listing succeeded.
@@ -1219,13 +1389,15 @@ class Controller:
         if periodic or not self.swept:
             self.sweep()
         self.guard()
-        if periodic or any(slot.runner is None for slot in self.slots.values()):
+        if periodic or any(slot.runner is None and not slot.test for slot in self.slots.values()):
             try:
                 self.reconcile()
             except ApiError as error:
                 # Teardown and admission still run; the next reconciliation retries.
                 self.log(f"Reconciliation failed: {error}")
         self.observe(now)
+        # A test goes before queued jobs, or a busy pool could put it off for too long.
+        self.test()
         queued, failed = self.github.queued()
         for problem in failed:
             self.counters.poll_errors += 1
@@ -1269,7 +1441,7 @@ class Controller:
         """Tear down every VM when the operator stops the pool: local VMs first, so a
         stop timeout cannot leave a VM running while registrations are removed."""
         self.sweep()
-        if any(slot.runner is None for slot in self.slots.values()):
+        if any(slot.runner is None and not slot.test for slot in self.slots.values()):
             # Find registrations whose creation was not confirmed, so they are removed too.
             try:
                 self.reconcile()
@@ -1410,7 +1582,14 @@ def run(
 ) -> None:
     settings = load_settings(settings_path, total, disk)
     controller = Controller(
-        settings, client(settings), launcher, state=STATE, limits=LIMITS, drain=DRAIN, clock=clock
+        settings,
+        client(settings),
+        launcher,
+        state=STATE,
+        limits=LIMITS,
+        drain=DRAIN,
+        request=TEST,
+        clock=clock,
     )
     reload = sleeping = False
 
