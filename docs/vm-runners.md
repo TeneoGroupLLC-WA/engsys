@@ -65,7 +65,7 @@ The host must:
 
 - give the uplink a static IPv4 address on that network, and no default route;
 - keep its own traffic off the uplink: no router advertisements and no DNS servers from that interface. The inet table drops the host's own traffic on the uplink, so `load` refuses an uplink that carries a default route of the host, IPv4 or IPv6. This stops an operator from naming the host's main interface by mistake and cutting the host off;
-- when it runs systemd-networkd, keep routing that networkd did not make. By default networkd removes such rules and routes when it restarts, for example during `netplan apply` or a package update. Then guests lose the internet and the controller stops VMs until `load` runs again. Add a file in `/etc/systemd/networkd.conf.d/` with these lines. `load` and the installer refuse the uplink until both are set:
+- when it runs systemd-networkd, keep routing that networkd did not make. By default networkd removes such rules and routes when it restarts, for example during `netplan apply` or a package update. Then guests lose the internet and the controller stops VMs until `load` runs again. Add a file in `/etc/systemd/networkd.conf.d/` with these lines. `load` and the installer refuse the uplink until both are set, and while any line in the networkd settings sets either one otherwise, even in a file that a later one overrides. They also refuse a setting that is continued onto another line with a backslash:
 
   ```ini
   [Network]

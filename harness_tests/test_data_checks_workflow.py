@@ -35,11 +35,22 @@ CHECKS = {
     "secret-scan": "Secret scan (Gitleaks)",
 }
 DATA_RUNNER = "${{ fromJSON(needs.route.outputs.data-runner) }}"
-SECRETS = re.compile(r"\bsecrets\s*(\.|\[)")
+SECRETS = re.compile(r"\bsecrets\b", re.IGNORECASE)
 
 
 def workflow(text: str | None = None) -> dict:
     return yaml.safe_load(text if text is not None else (WORKFLOWS / "data-checks.yml").read_text())
+
+
+def reads_secrets(node: object, condition: bool = False) -> bool:
+    """Whether any expression names the secrets context. An if is one even without braces,
+    and context names ignore case."""
+    if isinstance(node, dict):
+        return any(reads_secrets(value, key == "if") for key, value in node.items())
+    if isinstance(node, list):
+        return any(reads_secrets(item) for item in node)
+    text = str(node)
+    return (condition or "${{" in text) and SECRETS.search(text) is not None
 
 
 def checks_problems(data: dict) -> list[str]:
@@ -75,8 +86,18 @@ def checks_problems(data: dict) -> list[str]:
                 "${{ github.workflow_sha }}"
             ):
                 problems.append(f"{job} checkout ref")
-            if uses.startswith("actions/checkout@") and step["with"].get("persist-credentials"):
+            if uses.startswith("actions/checkout@") and (
+                step["with"].get("persist-credentials") is not False
+            ):
                 problems.append(f"{job} persists credentials")
+    # A skipped step leaves its job green, so the step that decides it has no condition.
+    for job, script in [(job, "data_lane.py") for job in CHECKS] + [("gate", "gate.py")]:
+        command = f"python3 -I trusted/ci/{script} "
+        found = [s for s in jobs.get(job, {}).get("steps", []) if command in s.get("run", "")]
+        if not found or any("if" in step for step in found):
+            problems.append(f"{job} can skip {script}")
+    if reads_secrets(data):
+        problems.append("reads secrets")
     if data.get("permissions") != {}:
         problems.append("default permissions")
     return problems
@@ -138,12 +159,6 @@ def test_only_a_pull_request_into_the_default_branch_checks_thresholds():
     )
     gate = jobs["gate"]["steps"][1]["run"]
     assert 'if [ "$EVENT" != pull_request_target ] || [ "$BASE" != "$DEFAULT" ]; then' in gate
-
-
-def test_no_job_reads_a_secret():
-    text = (WORKFLOWS / "data-checks.yml").read_text()
-    assert not SECRETS.search(text)
-    assert SECRETS.search("x: ${{ secrets['A'] }}") and SECRETS.search("${{ secrets.A }}")
 
 
 def test_each_check_installs_the_pinned_uv_never_setup_uv():
@@ -220,6 +235,34 @@ def persisted_credentials(jobs):
     jobs["thresholds"]["steps"][0]["with"]["persist-credentials"] = True
 
 
+def run_step(jobs, job, script):
+    return next(step for step in jobs[job]["steps"] if script in step.get("run", ""))
+
+
+def skipped_check_step(jobs):
+    run_step(jobs, "lint", "data_lane.py")["if"] = False
+
+
+def skipped_gate_script(jobs):
+    run_step(jobs, "gate", "gate.py")["if"] = "${{ false }}"
+
+
+def default_credentials(jobs):
+    del jobs["thresholds"]["steps"][0]["with"]["persist-credentials"]
+
+
+def whole_secrets_context(jobs):
+    jobs["route"]["env"] = {"ALL": "${{ toJSON(secrets) }}"}
+
+
+def one_secret(jobs):
+    jobs["route"]["env"] = {"ONE": "${{ SECRETS['A'] }}"}
+
+
+def secret_in_a_condition(jobs):
+    jobs["gate"]["if"] = "always() && secrets.A"
+
+
 VARIANTS = [
     fixed_runner,
     gate_checkout_on_main,
@@ -229,6 +272,12 @@ VARIANTS = [
     dropped_check,
     wrong_check,
     persisted_credentials,
+    skipped_check_step,
+    skipped_gate_script,
+    default_credentials,
+    whole_secrets_context,
+    one_secret,
+    secret_in_a_condition,
 ]
 
 
