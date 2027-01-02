@@ -1,0 +1,110 @@
+# The code lane's checks and unit tests, for ci.yml to call.
+# The runner group of the VM pool can be limited to selected workflows at refs/heads/main.
+# Only jobs written in a selected workflow then get the pool, so a pull request that edits
+# its own copy of a caller can't reach it. See issue #125. Nothing calls this file yet.
+# A fork can still call this file, and chooses the inputs. So each job here sends a fork's
+# pull request to a GitHub-hosted runner, whatever runner the caller asks for.
+name: Code checks
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+    outputs:
+      coverage-id:
+        value: ${{ jobs.unit.outputs.coverage-id }}
+      attempt:
+        value: ${{ jobs.unit.outputs.attempt }}
+
+permissions: {}
+
+# A called workflow gets neither the caller's defaults nor its env.
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_NO_CACHE: "1"
+
+jobs:
+  code:
+    name: ${{ matrix.name }}
+    runs-on: >-
+      ${{ fromJSON(startsWith(github.event_name, 'pull_request')
+      && github.event.pull_request.head.repo.full_name != github.repository
+      && '"ubuntu-24.04"' || inputs.runner) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Type check (mypy), check: type }
+          - { name: Example configuration check, check: config --example }
+    steps:
+      - &job-home
+        name: Create a fresh home and temporary directory
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+          import tempfile
+
+          root = os.environ["RUNNER_TEMP"]
+          home = tempfile.mkdtemp(prefix="engsys-home-", dir=root)
+          temp = tempfile.mkdtemp(prefix="engsys-tmp-", dir=root)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"HOME={home}", file=env)
+              print(f"TMPDIR={temp}", file=env)
+          PYTHON
+      - &subject
+        name: Check out the commit under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - &setup-uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - &dependencies
+        run: uv sync --locked --dev
+      # CHECK is a command and its arguments, such as "config --example", so it splits.
+      - env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          # shellcheck disable=SC2086
+          uv run --locked engsys $CHECK
+
+  unit:
+    name: Unit tests
+    runs-on: >-
+      ${{ fromJSON(startsWith(github.event_name, 'pull_request')
+      && github.event.pull_request.head.repo.full_name != github.repository
+      && '"ubuntu-24.04"' || inputs.runner) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      coverage-id: ${{ steps.upload.outputs.artifact-id }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - *job-home
+      - *subject
+      - *setup-uv
+      - *dependencies
+      # The threshold is checked only by the Coverage job. The evidence is uploaded even
+      # when a test fails, and Coverage then still runs, so a shortfall is reported too.
+      - name: Tests under coverage
+        run: uv run --locked engsys unit --report "$RUNNER_TEMP/engsys-coverage.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/engsys-coverage.json
+          if-no-files-found: error
+          retention-days: 7
