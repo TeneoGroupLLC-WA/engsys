@@ -67,7 +67,8 @@ def test_a_called_job_does_what_the_job_in_ci_does(name, job):
     original, copy = as_input(ci["jobs"][job]), dict(called["jobs"][job])
     for key in ("runs-on", "needs", "if"):
         original.pop(key, None)
-        copy.pop(key, None)
+    # A called job keeps no "needs" or "if" of its own: a skipped job doesn't fail the call.
+    del copy["runs-on"]
     assert copy == original
     assert (called["env"], called["defaults"]) == (ci["env"], ci["defaults"])
 
