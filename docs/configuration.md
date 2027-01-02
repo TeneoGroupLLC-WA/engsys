@@ -83,7 +83,7 @@ Each pool `<POOL>` in `ENGSYS_PRESSURE_POOLS` has its own ladder settings, named
 
 ### Fallback monitor
 
-The [fallback monitor](ci-cd.md#the-monitor) runs on the monitoring host. `install/install_monitor.py --env-file <file> --apply` installs it from these settings and `ENGSYS_METRICS_TEXTFILE_DIR`, or the deploy service does from `/etc/engsys/deploy/monitor.env`. The installer copies only `ENGSYS_MONITOR_` keys to the root-only `/etc/engsys/monitor/settings.env`. Write each workflow as `owner/name:file.yml`, comma-separated.
+The [fallback monitor](ci-cd.md#the-monitor) runs on the monitoring host. To install it from these settings and `ENGSYS_METRICS_TEXTFILE_DIR`, run `PYTHONPATH=src python3 -B -m install.install_monitor --env-file <file> --apply` from the root of an engsys checkout, as an ordinary operator: the installer invokes sudo itself. Leave out `--apply` to preview. The deploy service also installs it, from `/etc/engsys/deploy/monitor.env`. The installer copies only `ENGSYS_MONITOR_` keys to the root-only `/etc/engsys/monitor/settings.env`. Write each workflow as `owner/name:file.yml`, comma-separated.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
