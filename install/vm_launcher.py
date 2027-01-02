@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import tarfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,9 @@ QEMU = "/usr/bin/qemu-system-x86_64"
 QEMU_IMG = "/usr/bin/qemu-img"
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
+JOURNALCTL = "/usr/bin/journalctl"
+# A VM can end before its last console line reaches the journal.
+CONSOLE_TRIES = 5
 BRIDGE_TOOL = "/usr/sbin/bridge"
 KVM = Path("/dev/kvm")
 PROC = Path("/proc")
@@ -194,15 +198,18 @@ def group_readable(path: Path, gid: int) -> bool:
         return False
 
 
-def seed(name: str, config: str, network: dict[str, object]) -> bytes:
+def seed(name: str, config: str, network: dict[str, object], test: str = "") -> bytes:
     """Build the seed disk: a tar archive the guest reads from its second disk."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-        for member, text in (
+        members = [
             ("engsys/name", name + "\n"),
             ("engsys/jitconfig", config + "\n"),
             ("engsys/network.json", json.dumps(network, sort_keys=True) + "\n"),
-        ):
+        ]
+        if test:
+            members.append(("engsys/test", test + "\n"))
+        for member, text in members:
             data = text.encode()
             info = tarfile.TarInfo(member)
             info.size, info.mode, info.mtime = len(data), 0o600, 0
@@ -326,6 +333,7 @@ class QemuLauncher:
         memberships: Callable[[str, int], list[int]] = os.getgrouplist,
         users: Callable[[int], pwd.struct_passwd] = pwd.getpwuid,
         device_check: Callable[[LaunchSettings], None] = check_kvm,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.settings = settings
         self.device_check = device_check
@@ -339,6 +347,7 @@ class QemuLauncher:
         self.storage = storage
         self.memberships = memberships
         self.users = users
+        self.sleep = sleep
 
     def directory(self, slot: int) -> Path:
         return self.settings.root / str(slot)
@@ -380,7 +389,14 @@ class QemuLauncher:
         return self.network_check(self.settings.network)
 
     def start(
-        self, slot: int, name: str, config: str, memory_mib: int, disk_gib: int, image: Path
+        self,
+        slot: int,
+        name: str,
+        config: str,
+        memory_mib: int,
+        disk_gib: int,
+        image: Path,
+        test: str = "",
     ) -> None:
         problems = self.network_problems()
         if problems:
@@ -437,7 +453,7 @@ class QemuLauncher:
         disk_seed = directory / SEED_NAME
         descriptor = os.open(disk_seed, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(seed(name, config, self.settings.network.guest(slot)))
+            handle.write(seed(name, config, self.settings.network.guest(slot), test))
         for path in (directory, disk, disk_seed):
             self.chown(path, uid, gid)
         disk.chmod(0o600)
@@ -496,6 +512,20 @@ class QemuLauncher:
             raise OSError(f"The result of {unit(slot)} is unknown: {result.stderr.strip()}")
         # A unit that ended cleanly is unloaded at once, and an unloaded unit shows success.
         return result.stdout.strip() or "success"
+
+    def console_holds(self, slot: int, line: str, since: float) -> bool:
+        """Whether the slot's VM printed the line on its console since the given time."""
+        journal = (JOURNALCTL, f"--namespace={LOG_NAMESPACE}")
+        for attempt in range(CONSOLE_TRIES):
+            if attempt:
+                self.sleep(1)
+            self.run((*journal, "--sync"))
+            output = self.require(
+                *journal, f"--unit={unit(slot)}", f"--since=@{int(since)}", "--output=cat"
+            )
+            if line in output:
+                return True
+        return False
 
     def stop(self, slot: int) -> None:
         """Stop the VM and delete its tap device, overlay, and seed. Safe to repeat."""

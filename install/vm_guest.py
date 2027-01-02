@@ -11,6 +11,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -41,6 +43,11 @@ DEVICE_WAIT_SEC = 60
 NAME = re.compile(r"engsys-vm-[a-z0-9-]{1,12}_[0-9]{1,2}-[0-9a-f]{1,32}")
 MAC = re.compile(r"52:54:00:e5:00:[0-9a-f]{2}")
 LIMIT = 1 << 20
+TOKEN = re.compile(r"[0-9a-f]{32}")
+# The controller looks for this line and the request's token on the console.
+TEST_PASSED = "engsys-vm-test-passed"
+GITHUB = "api.github.com"
+CONNECT_SEC = 30
 
 Runner = Callable[[Sequence[str]], int]
 
@@ -57,10 +64,12 @@ class Seed:
     gateway: ipaddress.IPv4Address
     resolvers: tuple[ipaddress.IPv4Address, ...]
     mac: str
+    # For a test boot, the request's token. No job runs then.
+    test: str = ""
 
 
 def read_seed(path: Path = SEED) -> Seed:
-    """Read and validate the three seed files from the tar archive on the seed disk."""
+    """Read and validate the seed files from the tar archive on the seed disk."""
     files: dict[str, bytes] = {}
     with path.open("rb") as device, tarfile.open(fileobj=device, mode="r:") as archive:
         for member in archive:
@@ -87,7 +96,10 @@ def read_seed(path: Path = SEED) -> Seed:
         raise SeedError(f"The seed disk has invalid network settings: {error}") from error
     if gateway not in address.network or not 1 <= len(resolvers) <= 3 or not MAC.fullmatch(mac):
         raise SeedError("The seed disk has inconsistent network settings.")
-    return Seed(name, config, address, gateway, resolvers, mac)
+    test = files.get("engsys/test", b"").decode("ascii", "replace").strip()
+    if "engsys/test" in files and not TOKEN.fullmatch(test):
+        raise SeedError("The seed disk has an invalid test token.")
+    return Seed(name, config, address, gateway, resolvers, mac, test)
 
 
 def wait(ready: Callable[[], object], sleep: Callable[[float], None]) -> object:
@@ -203,6 +215,26 @@ def grow(run: Runner) -> None:
         run((RESIZE2FS, "/dev/vda1"))
 
 
+def reach(host: str = GITHUB) -> None:
+    """Open a verified TLS connection to the host, and close it."""
+    context = ssl.create_default_context()
+    with (
+        socket.create_connection((host, 443), timeout=CONNECT_SEC) as plain,
+        context.wrap_socket(plain, server_hostname=host),
+    ):
+        pass
+
+
+def check_image(seed: Seed, run: Runner, connect: Callable[[], None]) -> None:
+    """The test boot: start the runner program only to print its version, and reach GitHub."""
+    listener = str(RUNNER / "bin" / "Runner.Listener")
+    require(
+        run, TIMEOUT, str(ENGINE_START_SEC), RUNUSER, "-u", ACCOUNT, "--", listener, "--version"
+    )
+    connect()
+    print(f"{TEST_PASSED} {seed.test}", flush=True)
+
+
 def main(
     argv: list[str] | None = None,
     run: Runner = execute,
@@ -211,6 +243,7 @@ def main(
     resolv: Path = RESOLV,
     sleep: Callable[[float], None] = time.sleep,
     watch: MemoryWatch | None = None,
+    connect: Callable[[], None] = reach,
 ) -> int:
     del argv
     status = 1
@@ -225,6 +258,10 @@ def main(
         # Start the container engine only now, so it sees the guest's address and resolvers.
         # Bound the wait: a stalled engine must not keep the guest from powering off.
         require(run, TIMEOUT, str(ENGINE_START_SEC), SYSTEMCTL, "start", *CONTAINER_UNITS)
+        if seed.test:
+            check_image(seed, run, connect)
+            # The finally clause below still powers the guest off.
+            return 0
         print(f"Starting runner {seed.name}.", flush=True)
         watch.start()
         status = run(
