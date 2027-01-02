@@ -580,7 +580,7 @@ def test_networkd_must_keep_routing_it_did_not_make(network, text, ok):
         assert problems == [
             "systemd-networkd would remove the uplink's routing: set"
             " ManageForeignRoutingPolicyRules=no and ManageForeignRoutes=no in a"
-            " networkd.conf.d file."
+            " networkd.conf.d file, and remove any line that sets either otherwise."
         ]
     host.fail[(net.SYSTEMD_ANALYZE,)] = (1, "not found")
     assert net.uplink_conflicts(network, host) == [
@@ -660,6 +660,7 @@ def test_the_gateway_must_be_reachable_directly_on_the_uplink(network, hop):
     [
         ("activating", True, None),
         ("reloading", True, None),
+        ("refreshing", True, None),
         ("failed", False, None),
         ("", False, "The state of systemd-networkd could not be read."),
         ("unknown", False, "The state of systemd-networkd could not be read."),
@@ -675,19 +676,77 @@ def test_networkd_state_decides_whether_its_settings_matter(network, state, chec
     assert read is checked
 
 
+def test_networkd_is_asked_about_its_own_unit_and_settings_file(network):
+    host = Host()
+    host.networkd = KEEP
+    assert net.uplink_conflicts(network, host) == []
+    assert (net.SYSTEMCTL, "is-active", "systemd-networkd.service") in host.calls
+    assert (net.SYSTEMD_ANALYZE, "cat-config", "systemd/networkd.conf") in host.calls
+
+
+OFF = "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n"
+
+
 @pytest.mark.parametrize(
     ("text", "ok"),
     [
         # A drop-in without a section header does not inherit the previous file's section.
+        ("# /a.conf\n[Network]\n# /b.conf\n" + OFF, False),
+        # A comment that ends with a backslash does not swallow the next line.
+        (KEEP + "# a note \\\nManageForeignRoutes=yes\n", False),
+        (KEEP + "; a note \\\nManageForeignRoutes=yes\n", False),
+        # A comment that looks like a file header does not hide an override.
+        (KEEP + "# /a note\nManageForeignRoutes=yes\n", False),
+        # An override counts wherever it is, and an empty value restores the default.
+        ("[Network]\nManageForeignRoutes=yes\n" + KEEP, False),
+        (KEEP + "[DHCPv4]\nManageForeignRoutes=yes\n", False),
+        (KEEP + "ManageForeignRoutes=\n", False),
+        ("[Network]\n" + OFF + "# a note \\\n", True),
+        (KEEP + "SpeedMeter=yes\n", True),
+        # Another setting does not end the search for the two.
+        ("[Network]\nSpeedMeter=yes\n" + OFF, True),
+        # A comment of either kind may end with a backslash.
+        (KEEP + "; a note \\\n", True),
+        # Only a line in brackets names a section.
+        ("[Network]\nLogTarget=a]\n" + OFF, True),
+        # The value is everything after the first "=".
+        (KEEP + "ManageForeignRoutes=yes=no\n", False),
+        # Every spelling of off that the check accepts.
+        (KEEP.replace("= no", "= 0"), True),
+        (KEEP.replace("= no", "= off"), True),
+        # systemd keeps a non-breaking space, so this is no comment and it swallows a line.
         (
-            "# /a.conf\n[Network]\n# /b.conf\nManageForeignRoutingPolicyRules=no\n"
+            "[Network]\nManageForeignRoutingPolicyRules=no\n\u00a0# note\\\n"
             "ManageForeignRoutes=no\n",
             False,
         ),
-        ("[Network]\nManageForeignRoutingPolicyRules=\\\n  no\nManageForeignRoutes=no\n", True),
+        # Only a newline ends a line, not another Unicode line separator.
+        (
+            "[Network]\nManageForeignRoutingPolicyRules=no\n# note\u2028ManageForeignRoutes=no\n",
+            False,
+        ),
+        # A non-breaking space is part of the value or the name that it touches.
+        (KEEP + "ManageForeignRoutes=no\u00a0\n", False),
+        (KEEP + "ManageForeignRoutes\u00a0=yes\n", True),
     ],
 )
-def test_networkd_parsing_follows_files_and_continued_lines(network, text, ok):
+def test_networkd_settings_are_refused_in_doubt(network, text, ok):
     host = Host()
     host.networkd = text
     assert (net.uplink_conflicts(network, host) == []) is ok
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ManageForeignRoutingPolicyRules=\\\n  no",
+        "ManageForeignRoutes\\\n=yes",
+        "LogLevel=debug\\\n# a note\nSpeedMeter=yes",
+    ],
+)
+def test_networkd_settings_with_a_continued_line_are_refused(network, line):
+    host = Host()
+    host.networkd = KEEP + line + "\n"
+    assert net.uplink_conflicts(network, host) == [
+        "The systemd-networkd settings have a continued line: write each setting on one line."
+    ]
