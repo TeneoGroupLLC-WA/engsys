@@ -19,7 +19,7 @@ from engsys.mutation import (
     run,
     strip_exemptions,
 )
-from engsys.scope import changed_functions, changed_sources, exemption_marks, ranged_lines
+from engsys.scope import changed_functions, changed_sources, exemption_marks
 from engsys.workspace import git, snapshot_commit
 
 SOURCE = Path("src/engsys")
@@ -605,40 +605,43 @@ def test_a_file_with_overloads_counts_its_exemptions_in_full(tmp_path):
     ]
 
 
-def test_ranged_lines_cover_each_range_and_an_open_one_to_the_end():
-    lines = [b"a", b"# pragma: no mutate start", b"b", b"# pragma: no mutate end", b"c"]
-    assert ranged_lines(lines) == {2, 3, 4}
-    assert ranged_lines([b"a", b"# pragma: no mutate end", b"# pragma: no mutate start", b"b"]) == {
-        3,
-        4,
+MARKED = b"def a(x):\n    return x + 1\n\n\ndef b(x):\n    return x + 2\n"
+BLOCK = b"# pragma: no mutate block\n"
+
+
+def test_a_moved_block_marker_selects_the_function_that_it_no_longer_covers():
+    before = b"import math\n\n" + BLOCK + MARKED
+    after = b"import math\n\n" + MARKED.replace(b"def b", BLOCK + b"def b")
+    assert changed_functions(before, after) == {("", "a")}
+
+
+def test_a_range_marker_inside_a_string_covers_nothing():
+    source = b'x = """\n# pragma: no mutate start\n"""\n' + MARKED
+    assert exemption_marks(source) == {("", "a"): "[][]", ("", "b"): "[][]"}
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"])
+def test_the_engine_s_lines_match_the_function_s_lines_with_each_line_ending(newline):
+    source = (b"# pragma: no mutate start\n" + MARKED).replace(
+        b"\ndef b", b"# pragma: no mutate end\ndef b"
+    )
+    assert exemption_marks(source.replace(b"\n", newline)) == {
+        ("", "a"): "[][0, 1]",
+        ("", "b"): "[][]",
     }
-    assert ranged_lines([b"a", b"b"]) == set()
 
 
 @pytest.mark.parametrize(
-    "line",
+    "source",
     [
-        b"x = 1  # pragma: no mutate start",  # inline: a line exemption to the engine
-        b"X  # pragma: no mutate start",  # inline after code that starts with X
-        b"# a note on no mutate start",  # not a pragma
-        b"# pragma: no mutate - keep start",  # start is not the first word
-        b"# pragma: no mutate Start",  # the engine's words are lowercase
-        b"# pragma: no mutate Xstart",  # only colons and spaces come before the word
+        b"# pragma: no mutate start\n" + MARKED,  # the engine refuses an open range
+        b"# coding: latin-1\n# \xe9 no mutate\n" + MARKED,  # the engine reads UTF-8 only
     ],
 )
-def test_ranged_lines_read_only_the_engine_s_range_markers(line):
-    end = b"    # pragma: no mutate end"
-    assert ranged_lines([b"a", line, b"b", end, b"c"]) == set()
-    start = b"  # pragma: no mutate: start, why not no mutate end"
-    assert ranged_lines([b"a", start, b"b", end]) == {2, 3, 4}
-    # The engine reads text: a nonbreaking space is a space, and a byte order mark is skipped.
-    spaced = "# pragma: no mutate\u00a0start".encode()
-    assert ranged_lines([b"a", spaced, b"b", end]) == {2, 3, 4}
-    assert ranged_lines(["\ufeff# pragma: no mutate start".encode(), b"b", end]) == {1, 2, 3}
-    assert ranged_lines([b"# pragma: no mutate start \xff", b"b", end]) == {1, 2, 3}
-    # A bare or reasoned exemption inside a range neither opens nor closes one.
-    bare = [b"# pragma: no mutate", b"# pragma: no mutate - why"]
-    assert ranged_lines([start, *bare, b"b", end, *bare]) == {1, 2, 3, 4, 5}
+def test_a_file_whose_exemptions_the_engine_cannot_read_is_scored_whole(source):
+    with pytest.raises(EvidenceError, match="cannot read the exemption comments"):
+        exemption_marks(source)
+    assert changed_functions(source, source) == "the module does not parse"
 
 
 def test_exemption_marks_give_each_function_its_comments_and_range_lines():
@@ -651,7 +654,7 @@ def test_exemption_marks_give_each_function_its_comments_and_range_lines():
     )
     assert exemption_marks(source) == {
         ("", "f"): "[][0, 1]",
-        ("K", "m"): "[(1, b'return 2  # pragma: no mutate - kept')][]",
+        ("K", "m"): "[(1, b'return 2  # pragma: no mutate - kept')][1]",
     }
 
 
@@ -689,3 +692,35 @@ def test_a_new_file_counts_every_exemption_that_it_has(tmp_path):
     assert exemptions(root, "functions", base, head, root) == [
         "src/engsys/fresh.py x_a: 1 mutants; reason: new"
     ]
+
+
+# Each move or growth of an exemption here must change the marks, so the function is scored.
+UNSAFE_EDITS = {
+    "moved_between_closing_brackets": (
+        b"def f(x):\n    a = (\n        x + 1\n    )  # pragma: no mutate\n"
+        b"    b = x * 2\n    return a + b\n",
+        b"def f(x):\n    a = x + 1\n    b = (\n        x * 2\n"
+        b"    )  # pragma: no mutate\n    return a + b\n",
+    ),
+    "leaves_a_pair_of_brackets": (
+        b"def f(x):\n    (\n    # pragma: no mutate block\n    print(x + 1)\n    )\n",
+        b"def f(x):\n    # pragma: no mutate block\n    print(x + 1)\n",
+    ),
+    "moved_between_lines_with_a_hash_in_a_string": (
+        b'def f(x):\n    # pragma: no mutate block\n    y = "#a" + x\n    y = "#b" + x\n'
+        b"    return y\n",
+        b'def f(x):\n    y = (\n        "#a" + x)\n    # pragma: no mutate block\n'
+        b'    y = "#b" + x\n    return y\n',
+    ),
+    "outer_range_grows_over_it": (
+        b"# pragma: no mutate start\n# pragma: no mutate end\n"
+        b"def f(x):  # pragma: no mutate\n    return x + 1\n",
+        b"# pragma: no mutate start\n"
+        b"def f(x):  # pragma: no mutate\n    return x + 1\n# pragma: no mutate end\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("before, after", UNSAFE_EDITS.values(), ids=UNSAFE_EDITS)
+def test_an_exemption_that_moves_or_grows_selects_the_function(before, after):
+    assert changed_functions(before, after) == {("", "f")}

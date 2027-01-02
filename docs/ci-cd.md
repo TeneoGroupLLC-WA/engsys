@@ -189,7 +189,7 @@ These Actions variables set the layout:
 
 Each must be a positive whole number, or the guard fails. A planning job on a GitHub-hosted runner, which never runs the code under test, plans the run with the default branch's planner, reading the commit's files as data, and outputs the job list:
 
-- With no mutants in scope, the plan records a verified empty scope, no mutation job starts, and the merge job passes.
+- With no mutants in scope, the plan records a verified empty scope and no mutation job starts. The merge job passes when the run scores only changed code, and fails when the run scores all of the code, where an empty plan means that something is wrong.
 - Otherwise, shards = mutants ÷ `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD`, rounded down, at least one, and at most shards per job × `ENGSYS_MUTATION_MAX_JOBS`. Every mutant goes to exactly one shard.
 - Jobs = shards ÷ shards per job, rounded up.
 
