@@ -268,7 +268,9 @@ jobs:
           --merge-base "$BASE"
 
   gate:
-    name: File checks gate
+    # A release's gate has its own name, which no push, weekly or manual run can post. The
+    # script's --name stays: it picks the jobs that the gate requires.
+    name: ${{ github.base_ref == 'prod' && 'Release file checks gate' || 'File checks gate' }}
     needs: [route, lint, format, static-analysis, dependency-audit, secret-scan, thresholds]
     if: ${{ always() }}
     runs-on: ubuntu-24.04

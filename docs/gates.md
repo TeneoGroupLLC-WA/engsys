@@ -81,7 +81,7 @@ These tables show what each check does on the three events. "Runs" means that th
 | `Dependency vulnerabilities (pip-audit)` | Makes sure that no locked dependency has a known vulnerability. It reads the lockfile and installs nothing. | Runs | Runs | Runs |
 | `Secret scan (Gitleaks)` | Finds passwords, keys and tokens. On a pull request it scans the files and each of the pull request's commits, so that a secret that a later commit removed is still found. On another event it scans the whole history. | Runs | Runs | Runs |
 | `Protected changes` | Fails if the change lowers or removes a threshold in `ci/gates.toml`, or adds, edits, deletes or renames a path in `main`'s `ci/protected.toml`, unless a person whom the repository names for this approved the current commit | Runs | Skipped, because a push carries changes that already passed it | Skipped, for the same reason |
-| `File checks gate` | Passes only if every job above passed, or was skipped where the table allows it | Runs | Runs | Runs |
+| `File checks gate` | Passes only if every job above passed, or was skipped where the table allows it. On a release its name is `Release file checks gate`. | Runs | Runs | Runs |
 
 ### Tests and quality gate
 
@@ -97,7 +97,7 @@ These tables show what each check does on the three events. "Runs" means that th
 | `Mutation test plan` | Lists the mutants to test. A mutant is a copy of the code with one small change, for example `<` in place of `<=`. On a pull request into `main`, it lists only the mutants in the changed functions, and never more than the diff. A change to the tests, the test settings or the lockfile adds none, and neither does a deleted file or an import at a module's top level. When a module's code outside its functions changes, it lists that one whole file, and says why. On a release its name is `Full mutation test plan`, and it lists every mutant. | Runs, changed functions | Skipped | Runs, every mutant |
 | `Mutation tests (part n)` | Runs the tests against each mutant. A test that fails against a mutant kills it. The plan splits the mutants into parts that run at the same time. | Runs. Skipped when the plan has no mutants. | Skipped | Runs |
 | `Mutation score threshold` | Makes sure that the tests killed at least 85% of the mutants, and that every planned mutant has exactly one result. On a pull request into `main`, it also passes when only one mutant survives and the pull request exempts no mutant, whatever the score, because one mutant can sink the score of a tiny change. A timeout or a crash is not a survivor. It names every mutant left and every exemption that the pull request adds, with its reason, even when it passes. It names that mutant for the reviewer. A release gets no such allowance | Runs | Skipped | Runs |
-| `Tests and quality gate` | Passes only if every job above passed, or was skipped where the table allows it | Runs | Runs | Runs |
+| `Tests and quality gate` | Passes only if every job above passed, or was skipped where the table allows it. On a release its name is `Release tests gate`. | Runs | Runs | Runs |
 
 A push to `main` runs no mutation, because each change already scored its own functions in its pull request, and the release scores everything before `prod` gets it. The push run warns early when a merge broke something. Nothing waits for it.
 
@@ -112,7 +112,7 @@ A release also needs one check that only the promotion App can post: `engsys / m
 
 The check reruns when either workflow's run is rerun or finishes, so the check always follows the newest result. A pull request into `prod` from a fork gets `Refuse a fork's release`, which fails it.
 
-Gate names can be imitated, because any workflow can give a job the name `File checks gate`. The App's check closes that gap: it accepts only `main`'s reviewed tip as the head, so any job with a gate's name on that commit is reviewed code.
+On a release, each gate job has its own check name, `Release file checks gate` and `Release tests gate`, which no push, weekly or manual run posts. Gate names can still be imitated, because any workflow can give a job any of these names. The App's check closes that gap: it accepts only `main`'s reviewed tip as the head, so any job with a gate's name on that commit is reviewed code.
 
 ### The weekly run
 

@@ -18,6 +18,11 @@ GATES = [
     ("ci.yml", "Tests and quality gate", {"plan", "mutation", "score"}),
     ("data-checks.yml", "File checks gate", {"thresholds"}),
 ]
+# The check name of each gate on a release, which only a pull request into prod can post.
+RELEASE_GATES = {
+    "Tests and quality gate": "Release tests gate",
+    "File checks gate": "Release file checks gate",
+}
 
 MATRICES = {
     ("ci.yml", "code"): ["Type check (mypy)", "Example configuration check"],
@@ -89,7 +94,10 @@ def test_gates_need_every_job_and_use_the_gate_script(name, check, may_skip):
     assert sorted(needs) == sorted(job for job in jobs if job != "gate")
     text = (WORKFLOWS / name).read_text()
     gate = text.split("\n  gate:\n", 1)[1]
-    assert f"name: {check}" in gate and "if: ${{ always() }}" in gate
+    assert yaml.safe_load(text)["jobs"]["gate"]["name"] == (
+        f"${{{{ github.base_ref == 'prod' && '{RELEASE_GATES[check]}' || '{check}' }}}}"
+    )
+    assert "if: ${{ always() }}" in gate
     assert "python3 -I trusted/ci/gate.py" in gate and "expected" not in gate
     assert set(re.findall(r"--may-skip (\w+)", gate)) == may_skip
     assert set(needs) == gate_script().REQUIRED[check]
@@ -322,8 +330,9 @@ def test_promotion_verifier_expects_every_ci_yml_job():
     text = (WORKFLOWS / "ci.yml").read_text()
     names = set(re.findall(r"^    name: (.+)$", text, re.MULTILINE))
     names |= set(re.findall(r"- \{ name: ([^,]+), check:", text))
-    # The plan job's name says whether the run was full; the verifier expects the full one.
-    names |= {"Full mutation test plan"}
+    # The plan and gate jobs' names say whether the run was a release; the verifier expects
+    # the release's names.
+    names |= {"Full mutation test plan", RELEASE_GATES["Tests and quality gate"]}
     assert {name for name in names if "${{" not in name} == verifier.EXPECTED
 
 
@@ -407,3 +416,14 @@ def test_the_report_refuses_other_runs_and_runs_only_mains_script():
         "sparse-checkout-cone-mode": False,
     }
     assert script["run"] == "python3 -I trusted/ci/report_failure.py"
+
+
+def test_promotion_verifier_expects_every_file_check_job():
+    spec = importlib.util.spec_from_file_location(
+        "verify_promotion", ROOT / "ci" / "verify_promotion.py"
+    )
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    names = {job["name"] for key, job in jobs("data-checks.yml").items() if key != "gate"}
+    names |= {RELEASE_GATES["File checks gate"]}
+    assert names == verifier.FILE_CHECK_JOBS

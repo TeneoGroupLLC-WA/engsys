@@ -66,7 +66,7 @@ EXPECTED = frozenset(
         "Coverage threshold",
         "Full mutation test plan",
         "Mutation score threshold",
-        "Tests and quality gate",
+        "Release tests gate",
     }
 )
 # The jobs of a release's run of data-checks.yml, the file checks, that must all succeed.
@@ -79,13 +79,13 @@ FILE_CHECK_JOBS = frozenset(
         "Dependency vulnerabilities (pip-audit)",
         "Secret scan (Gitleaks)",
         "Protected changes",
-        "File checks gate",
+        "Release file checks gate",
     }
 )
 # A mutation job is skipped when the plan has no mutants. Mutation score still runs.
 MAY_SKIP = re.compile(r"Mutation tests( \(.*\))?")
 # Protected changes runs only on a pull request into the default branch, so a release
-# skips it, and File checks gate allows that skip.
+# skips it, and Release file checks gate allows that skip.
 FILE_CHECKS_MAY_SKIP = re.compile(r"Protected changes")
 # Each lane's workflow, the event of a release's run of it, its expected jobs, and the jobs
 # that may be skipped.
