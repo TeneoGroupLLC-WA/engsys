@@ -380,8 +380,13 @@ def uplink_routes(run: Runner) -> list[dict[str, object]]:
 
 
 def own(route: dict[str, object]) -> bool:
-    """Whether engsys made a route in the uplink's table: a default route with its tag."""
-    return route.get("protocol") == UPLINK_PROTOCOL and route.get("dst") == "default"
+    """Whether engsys made a route in the uplink's table: a default route with its tag and no
+    TOS. A delete that names no TOS leaves a route that has one, so that route is not ours."""
+    return (
+        route.get("protocol") == UPLINK_PROTOCOL
+        and route.get("dst") == "default"
+        and "tos" not in route
+    )
 
 
 def own_routes(run: Runner) -> list[dict[str, object]]:

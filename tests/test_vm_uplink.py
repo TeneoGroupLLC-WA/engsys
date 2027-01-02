@@ -292,7 +292,6 @@ def test_uplink_problems_without_an_uplink_report_only_our_leftovers():
         (Host([RULE], None), "routing table does not hold exactly its default route"),
         (Host([RULE], [dict(ROUTE, gateway="172.16.3.9")]), "does not hold exactly its"),
         (Host([RULE], [dict(ROUTE, dev="eth9")]), "does not hold exactly its default route"),
-        (Host([RULE], [dict(ROUTE, tos="0x10")]), "does not hold exactly its default route"),
         (Host([RULE], [ROUTE, dict(ROUTE, gateway="172.16.3.9")]), "does not hold exactly its"),
     ],
 )
@@ -497,7 +496,13 @@ result = {"loaded": net.check(network, net.execute, forwarding, state),
 sh("ip", "rule", "delete", "priority", "4774", "iif", "engsys-vmbr", "protocol", "77")
 result["lost"] = net.check(network, net.execute, forwarding, state)
 net.load(network, net.execute, forwarding, state)
+sh("ip", "route", "add", "default", "via", "192.0.2.1", "dev", "uplink0", "table", "4774",
+   "proto", "77", "tos", "0x10")
+result["tos"] = net.uplink_problems(network, net.execute)
 net.unload(net.execute, state)
+result["routes"] = subprocess.run(
+    ["ip", "route", "show", "table", "4774"], capture_output=True, text=True
+).stdout
 result["left"] = subprocess.run(["ip", "rule"], capture_output=True, text=True).stdout
 print(json.dumps(result))
 """
@@ -531,6 +536,9 @@ def test_load_check_and_unload_on_a_real_kernel():
     assert "The routing rule that sends guest traffic to the uplink is wrong." in result["lost"]
     assert "fwmark 0x9 lookup 99" in result["left"]
     assert "engsys-vmbr" not in result["left"]
+    # A real kernel reports the TOS, and unload removes our route and leaves that one.
+    assert any("needs alone" in problem for problem in result["tos"])
+    assert result["routes"].count("default") == 1 and "tos" in result["routes"]
 
 
 def test_uplink_conflicts_need_the_gateway_on_the_uplink_and_no_other_table_user(network):
@@ -619,6 +627,21 @@ def test_another_services_route_in_the_uplink_table_is_refused(network):
     with pytest.raises(net.NetworkError, match="needs alone"):
         net.route_uplink(network, host)
     assert changes(host) == []
+
+
+def test_a_tagged_route_with_a_tos_is_not_ours(network):
+    tos = dict(ROUTE, tos="0x10")
+    host = Host([RULE], [tos])
+    needs_alone = f"Another service has routes in table {TABLE}, which the uplink needs alone."
+    assert needs_alone in net.uplink_problems(network, host)
+    # Refused before any change: a delete that names no TOS could not remove the route.
+    with pytest.raises(net.NetworkError, match="needs alone"):
+        net.route_uplink(network, host)
+    assert changes(host) == []
+    # Removing the uplink takes our rule away and leaves the route.
+    net.route_uplink(net.parse(PLAIN), host)
+    assert host.rules == [] and host.routes == [tos]
+    assert net.uplink_problems(net.parse(PLAIN), host) == []
 
 
 def test_default_routes_in_other_tables_and_multipath_routes_count(network):
