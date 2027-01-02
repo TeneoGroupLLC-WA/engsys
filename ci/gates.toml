@@ -3,3 +3,11 @@
 [thresholds]
 coverage = 90
 mutation = 85
+
+# The size check's limits (gate 1) and the generated files, which it does not count. Only
+# list a file that a tool writes whole.
+[size]
+production_lines = 400
+production_files = 10
+total_lines = 1000
+generated = ["ci/checks/uv.lock", "uv.lock"]

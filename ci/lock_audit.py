@@ -32,22 +32,42 @@ def normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def references(package: dict[str, object]) -> set[str]:
-    """Return the names of the packages that this package's dependency lists name."""
+def source_key(source: object) -> str:
+    """Return a source table in one form, so that two can be compared."""
+    if not isinstance(source, dict):
+        raise LockError("A source is not a table.")
+    return repr(sorted(source.items()))
+
+
+def references(package: dict[str, object]) -> set[tuple[str, str | None, str | None]]:
+    """Return the packages that this package's dependency lists name.
+
+    uv adds the version and the source to an entry when the name alone does not say which
+    package it means. Each is returned as the normalized name, and the version and source or
+    None. The name and the version are checked, because errors print them.
+    """
     lists: list[object] = [package.get("dependencies", [])]
     for key in ("optional-dependencies", "dev-dependencies"):
         groups = package.get(key, {})
         if not isinstance(groups, dict):
             raise LockError("A package's dependency groups are not a table.")
         lists.extend(groups.values())
-    found: set[str] = set()
+    found: set[tuple[str, str | None, str | None]] = set()
     for entries in lists:
         if not isinstance(entries, list):
             raise LockError("A package's dependencies are not a list.")
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                 raise LockError("A dependency entry has no name.")
-            found.add(normalized(entry["name"]))
+            name, version, source = entry["name"], entry.get("version"), entry.get("source")
+            if not NAME.fullmatch(name):
+                raise LockError("A dependency entry has an invalid name.")
+            if version is not None and (
+                not isinstance(version, str) or not VERSION.fullmatch(version)
+            ):
+                raise LockError("A dependency entry has an invalid version.")
+            origin = None if source is None else source_key(source)
+            found.add((normalized(name), version, origin))
     return found
 
 
@@ -72,12 +92,17 @@ def hashes(package: dict[str, object]) -> list[str]:
     return sorted(set(found))
 
 
+def label(name: str, version: str | None) -> str:
+    return name if version is None else f"{name}=={version}"
+
+
 def requirements(text: str) -> list[str]:
     """Return one hashed ``name==version`` requirement per registry package.
 
     A uv lockfile always lists the project itself, so a file without exactly one project
     entry is refused rather than read as having nothing to audit. Every dependency that
-    an entry names must have its own entry, so a file cannot drop the packages it uses.
+    an entry names must have its own entry, with the version and source that it names, so a
+    file cannot drop the packages it uses.
     """
     try:
         data = tomllib.loads(text)
@@ -88,16 +113,18 @@ def requirements(text: str) -> list[str]:
         raise LockError("The lockfile has no package list.")
     lines: dict[tuple[str, str], str] = {}
     projects = 0
-    listed: set[str] = set()
-    wanted: set[str] = set()
+    listed: dict[str, list[tuple[object, str]]] = {}
+    wanted: set[tuple[str, str | None, str | None]] = set()
     for package in packages:
         if not isinstance(package, dict):
             raise LockError("A lockfile package is not a table.")
         name, version, source = package.get("name"), package.get("version"), package.get("source")
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise LockError("A lockfile package has an invalid name.")
-        listed.add(normalized(name))
         wanted |= references(package)
+        entries = listed.setdefault(normalized(name), [])
+        if source is not None:
+            entries.append((version, source_key(source)))
         if source in PROJECT_SOURCES:
             projects += 1
             continue
@@ -109,8 +136,18 @@ def requirements(text: str) -> list[str]:
         lines[(name.lower(), version)] = f"{name}=={version} {pins}"
     if projects != 1:
         raise LockError("The lockfile must list exactly one project entry.")
-    if wanted - listed:
-        raise LockError("A dependency has no package entry: " + ", ".join(sorted(wanted - listed)))
+    missing = sorted(
+        {
+            label(name, version)
+            for name, version, source in wanted
+            if not any(
+                version in (None, has) and source in (None, origin)
+                for has, origin in listed.get(name, [])
+            )
+        }
+    )
+    if missing:
+        raise LockError("A dependency has no package entry: " + ", ".join(missing))
     return [lines[key] for key in sorted(lines)]
 
 

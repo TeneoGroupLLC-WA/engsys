@@ -112,9 +112,24 @@ def test_placed_matches_what_the_installer_prepares():
     code = Path(runtime.__file__).read_text()
     assert files[data / "runtime.py"] == (code, "0640", "ci-group")
     assert files[data / "plan.json"] == (install_runner.plan(spec), "0640", "ci-group")
-    assert len(files) == len(rendered) + 3
-    timer = f"{spec.unit}-watch.timer"
-    assert files[install_runner.SYSTEMD / timer][1:] == ("0644", "root")
+    # Every destination, written out: a file put anywhere else leaves systemd running the old one.
+    systemd = Path("/etc/systemd/system")
+    unit = "engsys-example-org"
+    control = Path("/etc/engsys/runners/example-org")
+    assert {path: (mode, group) for path, (_, mode, group) in files.items()} == {
+        systemd / f"{unit}.service": ("0644", "root"),
+        systemd / f"{unit}-egress.service": ("0644", "root"),
+        systemd / f"{unit}-watch.service": ("0644", "root"),
+        systemd / f"{unit}-watch.timer": ("0644", "root"),
+        journal / "retention.conf": ("0644", "root"),
+        control / "reserve.sh": ("0750", "ci-group"),
+        control / "runtime.json": ("0640", "ci-group"),
+        control / "runtime.py": ("0640", "ci-group"),
+        control / "plan.json": ("0640", "ci-group"),
+    }
+    # And each unit's file holds that unit's text.
+    for name in (f"{unit}-egress.service", f"{unit}-watch.service", f"{unit}-watch.timer"):
+        assert files[systemd / name][0] == rendered[name]
 
 
 def test_egress_uses_the_listener_table_and_account(monkeypatch):

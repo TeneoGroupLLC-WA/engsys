@@ -321,6 +321,70 @@ def test_lock_requirements_refuse_unsafe_entries(change, message):
         lock_audit.requirements(text)
 
 
+def beta_entry(qualifiers):
+    return LOCK.replace('dev = [{ name = "beta" }]', f'dev = [{{ name = "beta", {qualifiers} }}]')
+
+
+PYPI = 'source = { registry = "https://pypi.org/simple" }'
+
+
+def test_lock_requirements_accept_the_listed_version_and_source():
+    for qualifiers in ('version = "2.0"', PYPI, f'version = "2.0", {PYPI}'):
+        assert len(lock_audit.requirements(beta_entry(qualifiers))) == 2
+    # Two versions of one package, each named by its own entry.
+    second = f'[[package]]\nname = "beta"\nversion = "1.0"\n{PYPI}\n'
+    second += f'wheels = [{{ hash = "{WHEEL}" }}]\n'
+    both = beta_entry('version = "2.0" }, { name = "Beta", version = "1.0"') + second
+    assert len(lock_audit.requirements(both)) == 3
+
+
+@pytest.mark.parametrize(
+    ("qualifiers", "message"),
+    [
+        ('version = "1.0"', "no package entry: beta==1.0$"),
+        (f'version = "1.0", {PYPI}', "no package entry: beta==1.0$"),
+        ('source = { registry = "https://mirror.example" }', "no package entry: beta$"),
+        ('version = "2.0", source = { editable = "." }', "no package entry: beta==2.0$"),
+        ("version = 2", "entry has an invalid version"),
+        ('version = "1\\nforged"', "entry has an invalid version"),
+        ('source = "pypi"', "source is not a table"),
+    ],
+)
+def test_lock_requirements_refuse_a_dependency_that_is_not_listed(qualifiers, message):
+    with pytest.raises(lock_audit.LockError, match=message):
+        lock_audit.requirements(beta_entry(qualifiers))
+
+
+def test_lock_requirements_do_not_print_an_invalid_dependency_name():
+    text = LOCK.replace('dev = [{ name = "beta" }]', 'dev = [{ name = "x\\n::error::forged" }]')
+    with pytest.raises(lock_audit.LockError) as caught:
+        lock_audit.requirements(text)
+    assert str(caught.value) == "A dependency entry has an invalid name."
+
+
+def test_lock_requirements_name_every_missing_package_from_each_dependency_list():
+    lists = (
+        'dependencies = [{ name = "gamma" }]\noptional-dependencies = { x = [{ name = "delta" }] }'
+    )
+    text = LOCK.replace('name = "beta"\n', f'name = "beta"\n{lists}\n')
+    with pytest.raises(lock_audit.LockError) as caught:
+        lock_audit.requirements(text)
+    assert str(caught.value) == "A dependency has no package entry: delta, gamma"
+
+
+@pytest.mark.parametrize(
+    ("qualifiers", "message"),
+    [
+        ("version = 2", "A dependency entry has an invalid version."),
+        ('source = "pypi"', "A source is not a table."),
+    ],
+)
+def test_lock_requirements_explain_an_invalid_dependency(qualifiers, message):
+    with pytest.raises(lock_audit.LockError) as caught:
+        lock_audit.requirements(beta_entry(qualifiers))
+    assert str(caught.value) == message
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [
