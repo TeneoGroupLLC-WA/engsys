@@ -490,26 +490,41 @@ def networkd_problems(run: Runner) -> list[str]:
     shown = run((SYSTEMD_ANALYZE, "cat-config", "systemd/networkd.conf"))
     if shown.returncode:
         return ["The systemd-networkd settings could not be read."]
-    values: dict[str, str] = {}
+    # Refuse in doubt rather than work out which value wins: both settings must be off in
+    # a [Network] section, and no line anywhere may set either of them otherwise.
     section = ""
-    lines = iter(shown.stdout.splitlines())
-    for raw in lines:
-        line = raw.strip()
-        # Join continued lines, as systemd does.
-        while line.endswith("\\"):
-            line = line[:-1] + " " + next(lines, "").strip()
+    off: set[str] = set()
+    overridden = False
+    # systemd ends a line and strips it at these characters only, not at other Unicode spaces.
+    for raw in shown.stdout.split("\n"):
+        line = raw.strip(" \t\r")
         if line.startswith("# /"):
             # cat-config starts each file with its path: sections do not carry over.
             section = ""
-        elif line.startswith("[") and line.endswith("]"):
+        if not line or line.startswith(("#", ";")):
+            # systemd skips a comment line, even one that ends with a backslash.
+            continue
+        if line.endswith("\\"):
+            return [
+                "The systemd-networkd settings have a continued line: write each setting on"
+                " one line."
+            ]
+        if line.startswith("[") and line.endswith("]"):
             section = line[1:-1]
-        elif section == "Network" and "=" in line and not line.startswith(("#", ";")):
-            key, _, value = line.partition("=")
-            values[key.strip()] = value.strip()
-    if any(values.get(key, "").lower() not in ("no", "false", "0", "off") for key in NETWORKD_KEEP):
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip(" \t\r")
+        if key not in NETWORKD_KEEP:
+            continue
+        if value.strip(" \t\r").lower() not in ("no", "false", "0", "off"):
+            overridden = True
+        elif section == "Network":
+            off.add(key)
+    if overridden or off != set(NETWORKD_KEEP):
         return [
             "systemd-networkd would remove the uplink's routing: set"
-            f" {'=no and '.join(NETWORKD_KEEP)}=no in a networkd.conf.d file."
+            f" {'=no and '.join(NETWORKD_KEEP)}=no in a networkd.conf.d file, and remove any"
+            " line that sets either otherwise."
         ]
     return []
 
