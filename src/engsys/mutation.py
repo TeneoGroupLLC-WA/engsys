@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -38,6 +39,7 @@ from .scope import (
     exemption_marks,
     inside,
     read_settings,
+    renamed_functions,
 )
 from .workspace import checkout_identity, git, snapshot, snapshot_commit
 
@@ -531,6 +533,10 @@ def event_scope(root: Path, environ: dict[str, str]) -> tuple[str, str | None]:
     raise EvidenceError(f"No mutation scope is defined for the {event or 'unknown'} event.")
 
 
+# What a mutant changes, as mutant_changes describes it.
+Change = tuple[tuple[str, ...], int, int, tuple[str, ...]]
+
+
 def strip_exemptions(source: str, keep: Collection[int] = ()) -> str:
     """Blank every exemption comment, as the engine reads them, keeping each line's length.
 
@@ -593,8 +599,8 @@ def exemptions(root: Path, scope: str, base: str, revision: str, trusted: Path) 
     """Name each function in a pull request's scope that gains exempted mutants.
 
     The engine counts the mutants with and without the exemption comments, so the count is
-    the engine's own, whatever form the comment takes. An exemption that the function had
-    at the base does not count.
+    the engine's own, whatever form the comment takes. An exempted mutant that the function,
+    or the function it was renamed from, had at the base does not count.
     """
     from mutmut.utils.format_utils import make_mutant_key
 
@@ -605,8 +611,8 @@ def exemptions(root: Path, scope: str, base: str, revision: str, trusted: Path) 
         name = path.as_posix()
         source = git(root, "show", f"{revision}:{name}").decode("utf-8")
         removed = exempted(name, source)
-        # A function whose exemption comments did not change keeps the exemptions that it
-        # had. One whose comments changed in any way counts all of them. A base that the
+        # A function whose exemption comments did not change keeps as many exemptions as it
+        # had. One whose comments changed keeps those of the same mutants. A base that the
         # engine cannot read counts as having none.
         had = git(root, "--literal-pathspecs", "ls-tree", "--name-only", base, "--", name).strip()
         old = git(root, "show", f"{base}:{name}") if had else b""
@@ -619,12 +625,21 @@ def exemptions(root: Path, scope: str, base: str, revision: str, trusted: Path) 
         try:
             earlier = exemption_marks(old) if old else {}
             before = exempted(name, old.decode("utf-8")) if old else Counter()
+            renamed = renamed_functions(old, source.encode("utf-8")) if old else {}
         except Exception:  # noqa: BLE001 - any failure on the base counts it as none
-            earlier, before = {}, Counter()
-        for owner, function in marks:
-            key = make_mutant_key(function, owner or None)
-            if marks[(owner, function)] == earlier.get((owner, function)):
-                removed[key] = max(removed[key] - before[key], 0)
+            earlier, before, renamed = {}, Counter(), {}
+        for identity, mark in marks.items():
+            origin = renamed.get(identity, identity)
+            if origin not in earlier:
+                continue
+            key = make_mutant_key(identity[1], identity[0] or None)
+            was = make_mutant_key(origin[1], origin[0] or None)
+            if mark == earlier[origin]:
+                removed[key] = max(removed[key] - before[was], 0)
+            elif removed[key]:
+                now = exempted_changes(name, source)[key]
+                then = exempted_changes(name, old.decode("utf-8")).get(was, Counter())
+                removed[key] = (now - then).total()
         gained = sorted(key for key in removed if removed[key] > 0)
         why = reasons(name, source) if gained else {}
         found.extend(
@@ -647,6 +662,59 @@ def exempted(name: str, source: str) -> Counter[str]:
         for text in (source, strip_exemptions(source))
     )
     return every - kept
+
+
+def exempted_changes(name: str, source: str) -> dict[str, Counter[Change]]:
+    """Return what each exempted mutant changes, for each function."""
+    kept, every = (mutant_changes(name, text) for text in (source, strip_exemptions(source)))
+    return {key: changes - kept.get(key, Counter()) for key, changes in every.items()}
+
+
+def mutant_changes(name: str, source: str) -> dict[str, Counter[Change]]:
+    """Describe each mutant by the lines that it changes, whatever the function's name.
+
+    The lines are the syntax tree's, so comments and layout add nothing. The change is all
+    between the first and the last line that differ. Its first line also carries which one it
+    is of the lines with the same text, and how many there are.
+    """
+    from mutmut.mutation.file_mutation import mutate_file_contents
+
+    result = mutate_file_contents(name, source)
+    functions = {
+        node.name: node
+        for node in ast.walk(ast.parse(result.code))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+
+    def lines(function: str) -> list[str]:
+        node = functions[function]
+        node.name = "_"
+        return ast.unparse(node).split("\n")
+
+    found: dict[str, Counter[Change]] = {}
+    originals: dict[str, list[str]] = {}
+    for mutant in result.mutant_names:
+        key = mutant.rpartition("__mutmut_")[0]
+        if key not in originals:
+            originals[key] = lines(f"{key}__mutmut_orig")
+        old, new = originals[key], lines(mutant)
+        first = common_start(old, new)
+        after = common_start(old[first:][::-1], new[first:][::-1])
+        anchor = old[first : first + 1]
+        change = (
+            tuple(old[first : len(old) - after]),
+            old[:first].count(anchor[0]) if anchor else 0,
+            old.count(anchor[0]) if anchor else 0,
+            tuple(new[first : len(new) - after]),
+        )
+        found.setdefault(key, Counter())[change] += 1
+    return found
+
+
+def common_start(old: list[str], new: list[str]) -> int:
+    """Return how many lines the two lists share at their start."""
+    pairs = enumerate(zip(old, new, strict=False))
+    return next((index for index, (a, b) in pairs if a != b), min(len(old), len(new)))
 
 
 def exemption_groups(source: str) -> list[tuple[tuple[int, ...], str]]:

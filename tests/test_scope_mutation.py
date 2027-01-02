@@ -19,7 +19,12 @@ from engsys.mutation import (
     run,
     strip_exemptions,
 )
-from engsys.scope import changed_functions, changed_sources, exemption_marks
+from engsys.scope import (
+    changed_functions,
+    changed_sources,
+    exemption_marks,
+    renamed_functions,
+)
 from engsys.workspace import git, snapshot_commit
 
 SOURCE = Path("src/engsys")
@@ -578,6 +583,94 @@ def test_an_exemption_moved_within_a_function_counts_in_full(tmp_path):
     assert found == ["src/engsys/sample.py x_a: 2 mutants; reason: new"]
 
 
+KEPT = b"    z = x or y  # pragma: no mutate - old\n"
+BODY = b"def a(x, y):\n" + KEPT + b"    w = z and y\n    return w\n"
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        # The kept exemption moves down a line, and only its reason changes.
+        BODY.replace(KEPT, b"    y = y\n" + KEPT),
+        BODY.replace(b"- old", b"- a better reason"),
+        # The function is renamed.
+        BODY.replace(b"def a(", b"def renamed("),
+    ],
+)
+def test_an_exemption_of_the_same_mutants_does_not_count_again(tmp_path, after):
+    root, base, head = exempting_history(tmp_path, BODY, after)
+    assert exemptions(root, "functions", base, head, root) == []
+
+
+def test_a_rename_keeps_an_exemption_on_the_header_line(tmp_path):
+    before = b"def a(x=1):  # pragma: no mutate - old\n    return x\n"
+    root, base, head = exempting_history(tmp_path, before, before.replace(b"def a(", b"def b("))
+    assert exemptions(root, "functions", base, head, root) == []
+
+
+def test_an_exemption_moved_to_another_of_several_equal_lines_counts(tmp_path):
+    plain, false = b"    yield True\n", b"    yield False\n"
+    old = b"    yield True  # pragma: no mutate - old\n"
+    new = b"    yield True  # pragma: no mutate - new\n"
+    before = b"def f():\n" + plain + false + old + plain * 3
+    after = b"def f():\n" + false + new + plain * 4
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head, root) == [
+        "src/engsys/sample.py x_f: 1 mutants; reason: new"
+    ]
+
+
+def test_only_the_added_exemption_counts(tmp_path):
+    after = BODY.replace(b"w = z and y", b"w = z and y  # pragma: no mutate - new")
+    root, base, head = exempting_history(tmp_path, BODY, after)
+    assert exemptions(root, "functions", base, head, root) == [
+        "src/engsys/sample.py x_a: 2 mutants; reason: old; new"
+    ]
+
+
+def test_an_exemption_moved_to_the_same_text_on_another_line_counts(tmp_path):
+    line = b"    z = x or y\n"
+    marked = b"    z = x or y  # pragma: no mutate - old\n"
+    before = b"def a(x, y):\n" + marked + line + b"    return z\n"
+    after = b"def a(x, y):\n" + line + marked + b"    return z\n"
+    root, base, head = exempting_history(tmp_path, before, after)
+    assert exemptions(root, "functions", base, head, root) == [
+        "src/engsys/sample.py x_a: 2 mutants; reason: old"
+    ]
+
+
+def test_a_renamed_method_keeps_its_exemption(tmp_path):
+    before = b"class K:\n    def m(self, x, y):\n    " + KEPT + b"        return z\n"
+    root, base, head = exempting_history(tmp_path, before, before.replace(b"def m(", b"def n("))
+    assert exemptions(root, "functions", base, head, root) == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # Two removed functions could each be the source, or two new ones could claim it.
+        (b"def a(x):\n    return x\ndef b(x):\n    return x\n", b"def c(x):\n    return x\n"),
+        (b"def a(x):\n    return x\n", b"def b(x):\n    return x\ndef c(x):\n    return x\n"),
+        # A copy of a function that stays, a changed body, and another class.
+        (b"def a(x):\n    return x\n", b"def a(x):\n    return x\ndef b(x):\n    return x\n"),
+        (b"def a(x):\n    return x\n", b"def b(x):\n    return -x\n"),
+        (
+            b"class K:\n    def a(self):\n        return 1\n",
+            b"class L:\n    def b(self):\n        return 1\n",
+        ),
+    ],
+)
+def test_only_a_plain_rename_is_a_rename(before, after):
+    assert renamed_functions(before, after) == {}
+
+
+def test_a_rename_is_matched_to_its_source():
+    assert renamed_functions(
+        b"def a(x):\n    return x\n\n\ndef k():\n    pass\n",
+        b"def k():\n    pass\n\n\ndef b(x):\n    return x\n",
+    ) == {("", "b"): ("", "a")}
+
+
 def test_a_base_that_the_engine_cannot_read_counts_as_having_no_exemptions(tmp_path):
     before = b"def a(x):\n    # pragma: no mutate start\n    return x\n"
     after = b"def a(x):\n    z = x  # pragma: no mutate - one\n    return z\n"
@@ -724,3 +817,65 @@ UNSAFE_EDITS = {
 @pytest.mark.parametrize("before, after", UNSAFE_EDITS.values(), ids=UNSAFE_EDITS)
 def test_an_exemption_that_moves_or_grows_selects_the_function(before, after):
     assert changed_functions(before, after) == {("", "f")}
+
+
+@pytest.mark.parametrize("value", [None, [1], ["a", None]])
+def test_a_plan_names_only_strings(value):
+    with pytest.raises(EvidenceError) as raised:
+        mutation.names(value)
+    assert str(raised.value) == "The mutation plan is malformed."
+
+
+def test_a_plan_field_must_be_text():
+    with pytest.raises(EvidenceError) as raised:
+        mutation.text({"run": 1}, "run")
+    assert str(raised.value) == "The mutation plan is malformed."
+
+
+def test_a_shard_runs_in_its_own_copy_of_the_source(tmp_path):
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+    seen = []
+
+    def invoke(workspace, arguments):
+        seen.append((workspace.name, workspace.parent.name, (workspace / "file").read_text()))
+        return 2
+
+    with pytest.raises(EvidenceError, match="exit code 2"):
+        mutation.run_shard(tmp_path, sample_plan((("a",),)), 0, invoke)
+    name, parent, content = seen[0]
+    assert (name, content) == ("source", "x")
+    assert parent.startswith("engsys-shard-")
+
+
+def test_a_report_is_verified_against_a_plan_built_in_a_temporary_folder(tmp_path, monkeypatch):
+    seen = []
+
+    def plan(root, directory, scope, base, shards, trusted):
+        seen.append((directory.name, shards))
+        return "plan"
+
+    monkeypatch.setattr(mutation, "make_plan", plan)
+    monkeypatch.setattr(mutation, "verify_report", lambda report, plan: plan)
+    assert mutation.score_report(tmp_path, {"shards": 2}, "full", None, tmp_path) == "plan"
+    assert seen[0][0].startswith("engsys-verify-mutation-")
+    assert seen[0][1] == 2
+
+
+def test_an_unexplained_exemption_says_so(tmp_path):
+    after = BODY.replace(b"  # pragma: no mutate - old", b"").replace(
+        b"w = z and y", b"w = z and y  # pragma: no mutate"
+    )
+    root, base, head = exempting_history(tmp_path, BODY.replace(b"- old", b""), after)
+    assert exemptions(root, "functions", base, head, root) == [
+        "src/engsys/sample.py x_a: 2 mutants; reason: no reason given"
+    ]
+
+
+def test_a_new_exemption_before_a_kept_one_counts_alone(tmp_path):
+    first = b"def first(x, y):\n    return x or y\n"
+    kept = b"\n\ndef second(x, y):\n    return x and y  # pragma: no mutate - kept\n"
+    new = first.replace(b"x or y", b"x or y  # pragma: no mutate - new")
+    root, base, head = exempting_history(tmp_path, first + kept, new + kept)
+    assert exemptions(root, "files", base, head, root) == [
+        "src/engsys/sample.py x_first: 1 mutants; reason: new"
+    ]
