@@ -345,7 +345,7 @@ def test_the_expected_jobs_are_ci_ymls():
         "Coverage threshold",
         "Full mutation test plan",
         "Mutation score threshold",
-        "Tests and quality gate",
+        "Release tests gate",
     }
 
 
@@ -761,3 +761,24 @@ def test_a_release_may_skip_only_the_threshold_check_of_its_file_checks():
     # The code lane may not skip it, nor the file lane a mutation job.
     with pytest.raises(vp.VerifyError, match="Mutation tests: skipped"):
         vp.verify(github(checked=file_jobs(**{"Mutation tests": "skipped"})), ENV)
+
+
+@pytest.mark.parametrize(
+    ("jobs", "release_name", "other_name"),
+    [
+        (all_jobs, "Release tests gate", "Tests and quality gate"),
+        (file_jobs, "Release file checks gate", "File checks gate"),
+    ],
+)
+def test_a_release_needs_its_own_gate_names(jobs, release_name, other_name):
+    expected, may_skip = (
+        (vp.EXPECTED, vp.MAY_SKIP)
+        if jobs is all_jobs
+        else (vp.FILE_CHECK_JOBS, vp.FILE_CHECKS_MAY_SKIP)
+    )
+    found = jobs()
+    assert vp.job_problems(found, expected, may_skip) == []
+    renamed = [
+        item | {"name": other_name} if item["name"] == release_name else item for item in found
+    ]
+    assert vp.job_problems(renamed, expected, may_skip) == [f"{release_name}: missing"]

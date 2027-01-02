@@ -346,7 +346,9 @@ jobs:
           uv run --locked --project ../trusted engsys mutation-merge "$@"
 
   gate:
-    name: Tests and quality gate
+    # A release's gate has its own name, which no push, weekly or manual run can post. The
+    # script's --name stays: it picks the jobs that the gate requires.
+    name: ${{ github.base_ref == 'prod' && 'Release tests gate' || 'Tests and quality gate' }}
     needs: [route, code, unit, coverage, plan, mutation, score]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
