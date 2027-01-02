@@ -135,7 +135,7 @@ Runner groups enforce the routing on GitHub's side, apart from the guard:
 - Host-pool workflows are never reusable. Each host-pool job also fails at once unless `github.event_name` is one its workflow allows, so a call from another workflow cannot use it.
 - The VM pool's group lists its enrolled repositories and allows all of their workflows, because pull request runs use merge refs that a workflow restriction would not match. Release jobs never use it.
 
-Check before enforcing that a `pull_request_target` run matches its exact workflow entry. Use a test pull request from a branch of the same repository, with no [fallback](#fallback) active, and confirm that its data job ran on the host pool. A fork's pull request and a fallback send every job to GitHub-hosted runners, so such a run passes even when the entry is wrong.
+Before you rely on the restriction, check that a `pull_request_target` run matches its exact workflow entry. Compare the entry with the workflow's path and the default branch, and turn the group's workflow restriction on. Then open a test pull request from a branch of the same repository, with no [fallback](#fallback) active, and confirm that its data job started on the host pool. If the job stays queued, the entry is wrong. With the restriction off, the job reaches the pool whatever the entry says. A fork's pull request and a fallback send every job to GitHub-hosted runners. Neither case tests the entry.
 
 ## Data-only lane
 

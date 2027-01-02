@@ -753,6 +753,9 @@ def test_threshold_main_needs_its_arguments(args, message, capsys):
 
 def test_threshold_main_describes_its_arguments(monkeypatch, capsys):
     monkeypatch.setenv("COLUMNS", "100")
+    # Either one makes argparse color the help.
+    monkeypatch.delenv("PYTHON_COLORS", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
     with pytest.raises(SystemExit):
         thresholds.main(["--help"])
     assert capsys.readouterr().out == HELP
