@@ -363,13 +363,16 @@ def test_console_holds_flushes_and_retries(make_launcher, found_at):
 def installer_fakes(monkeypatch, reply, active=True, digest=DIGEST):
     commands, written = [], []
 
-    def command(*args, stdin=None, **kwargs):
+    def command(*args, **kwargs):
         commands.append(args)
-        if stdin:
-            written.append(json.loads(stdin))
         return ""
 
+    def publish(source, target, mode):
+        commands.append(("publish", str(target), mode))
+        written.append(json.loads(source.read_text()))
+
     monkeypatch.setattr(installer, "command", command)
+    monkeypatch.setattr(installer, "publish", publish)
     monkeypatch.setattr(installer, "controller_active", lambda: active)
     monkeypatch.setattr(installer, "installed_digest", lambda path: digest)
     monkeypatch.setattr(installer, "installed_text", lambda path: reply())
@@ -387,7 +390,7 @@ def test_the_installer_asks_waits_and_withdraws(monkeypatch, tmp_path, capsys):
     naps = []
     installer.test_image(image, naps.append, lambda: 0, TOKEN)
     assert written == [{"image": str(image), "sha256": DIGEST, "token": TOKEN}]
-    assert commands[0][:3] == ("install", "-m", "0600")
+    assert commands[0] == ("publish", str(vm.TEST), "0600")
     assert commands[-1] == ("rm", "-f", "--", str(vm.TEST))
     assert len(naps) == 2 and "Test boot passed" in capsys.readouterr().out
 

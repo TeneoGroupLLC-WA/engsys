@@ -283,16 +283,10 @@ def test_image(
     answer = vm_controller.TEST.with_name(vm_controller.TEST.name + ".result")
     deadline = clock() + TEST_WAIT_SEC
     try:
-        command(
-            "install",
-            "-m",
-            "0600",
-            "/dev/stdin",
-            str(vm_controller.TEST),
-            stdin=request,
-            sudo=True,
-            capture=True,
-        )
+        with TemporaryDirectory(prefix="engsys-vm-") as folder:
+            staged = Path(folder) / "test"
+            staged.write_text(request, encoding="utf-8")
+            publish(staged, vm_controller.TEST, mode="0600")
         while True:
             try:
                 found = json.loads(installed_text(answer))
